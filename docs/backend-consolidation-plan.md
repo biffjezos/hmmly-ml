@@ -41,6 +41,18 @@ already work this way), and scriptonait lets the user choose CPU inference so
 it runs beside GPU training. The production server still refuses to start
 without a GPU unless CPU is explicitly configured.
 
+### 3a. Trait design: object-safe async
+
+`ModelRuntime::create_trainer` and `create_inference` return `Box<dyn Trainer>`
+and `Box<dyn InferenceEngine>`, so the draft's plain `async fn` in those traits
+does not work. `Trainer` and `InferenceEngine` use the `async-trait` crate.
+`ModelRuntime` itself is synchronous. Runtimes report a truthful
+`CapabilityReport` and device requirements; an unsuitable device is refused
+with `UnsupportedDevice`, never worked around. `hmmly-compute` is seeded from scriptonait's existing crate
+(`ComputeBackend`, `DeviceRequirements`, `DeviceInfo`, `ComputeError`,
+`ComputeDevice`, `ComputeActor`); the runtime is built on it, and scriptonait
+deletes its in-tree copy when it adopts the released crate.
+
 ### 4. Kernels per GPU class (CUDA)
 
 `hmmly-compute-cuda` owns architecture detection and NVRTC compilation of
@@ -58,15 +70,17 @@ FP32 master weights with reduced-precision compute in the trainer.
 ### 5. Adoption rule
 
 A trait or crate counts as done only when a real caller uses it. Today
-`hmmly-ml-core` defines `Trainer`, `InferenceEngine` and `ModelRuntime` but
-nothing implements them, and scriptonait's GPU actor dispatches with enums
+scriptonait's `hmmly-ml-core` defines `Trainer`, `InferenceEngine` and
+`ModelRuntime` but nothing implements them (section 2 splits it into
+`hmmly-ml-artifact` and `hmmly-ml-runtime`; the split replaces `hmmly-ml-core`,
+which is deleted once callers move), and scriptonait's GPU actor dispatches with enums
 instead. Each phase ends with the old path deleted, not kept beside the new one.
 
 ### 6. Status in scriptonait (2026-12-17)
 
 | Draft phase | Status |
 |---|---|
-| 1. ML contract | Crate exists (`hmmly-ml-core`); traits not implemented by anything. |
+| 1. ML contract | `hmmly-ml-core` exists, to be replaced by `hmmly-ml-artifact` + `hmmly-ml-runtime` (in `hmmly-ml`); traits not implemented by anything. |
 | 2. Compute | `hmmly-compute` and `hmmly-compute-cuda` exist; wgpu not extracted (`llm-gpu` still app-local); executor still inside `llm-server`. |
 | 3. Session/job | Not started. Event replay exists but without sequence ids. |
 | 4. Model plugins | `hmmly-ml-llm` holds the CUDA trainer and model; tokenizer, corpus and training loop still in `llm-core`. |

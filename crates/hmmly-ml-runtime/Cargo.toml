@@ -1,0 +1,20 @@
+[package]
+name = "hmmly-ml-runtime"
+description = "ModelRuntime, Trainer, InferenceEngine and capability report. No HTTP, no GPU vendor code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hmmly-compute.workspace = true
+hmmly-ml-artifact.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Only used to drive futures in tests; not part of the public API.
+futures-executor = "0.3"
+
+[lints]
+workspace = true

@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hmmly-compute",
+    "crates/hmmly-compute-cpu",
+    "crates/hmmly-executor",
+    "crates/hmmly-ml-artifact",
+    "crates/hmmly-ml-runtime",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+async-trait = "0.1"
+hmmly-compute = { path = "crates/hmmly-compute" }
+hmmly-compute-cpu = { path = "crates/hmmly-compute-cpu" }
+hmmly-ml-artifact = { path = "crates/hmmly-ml-artifact" }
