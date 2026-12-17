@@ -1,0 +1,14 @@
+[package]
+name = "hmmly-compute-wgpu"
+description = "wgpu compute device (Vulkan, Metal, DX12) that refuses software adapters."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hmmly-compute.workspace = true
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl"] }
+
+[lints]
+workspace = true
