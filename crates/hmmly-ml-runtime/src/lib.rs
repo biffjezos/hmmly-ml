@@ -5,7 +5,7 @@
 //! (`Box<dyn Trainer>`).
 
 use async_trait::async_trait;
-use hmmly_compute::{ComputeDevice, DeviceRequirements};
+use hmmly_compute::{ComputeDevice, DType, DeviceRequirements};
 use hmmly_ml_artifact::ModelArtifact;
 
 /// Runtime errors.
@@ -152,16 +152,16 @@ pub trait ModelRuntime: Send + Sync {
 /// Check a device against a runtime's requirements. Returns an error, never falls back.
 ///
 /// A device passes if it satisfies at least one entry. Anything that cannot be
-/// verified from [`hmmly_compute::DeviceInfo`] is refused, not passed: a
-/// required minimum memory with unknown device memory, and `supports_f32`
-/// (the device contract has no data-type information yet; step 2 adds it).
+/// verified from the device is refused, not passed: a required minimum memory
+/// with unknown device memory, and `supports_f32` unless the device lists
+/// [`DType::F32`] in [`ComputeDevice::dtypes`] (the default list is empty).
 ///
 /// # Errors
 /// [`RuntimeError::UnsupportedDevice`] when no requirement entry is met.
 pub fn check_device(requirements: &[DeviceRequirements], device: &dyn ComputeDevice) -> Result<()> {
     let info = device.info();
     let ok = requirements.iter().any(|req| {
-        !req.supports_f32
+        (!req.supports_f32 || device.dtypes().contains(&DType::F32))
             && device.supports(*req)
             && req
                 .minimum_memory_bytes
@@ -195,6 +195,16 @@ mod tests {
     impl ComputeDevice for Dev {
         fn info(&self) -> &DeviceInfo {
             &self.0
+        }
+    }
+
+    struct DevF32(Dev);
+    impl ComputeDevice for DevF32 {
+        fn info(&self) -> &DeviceInfo {
+            self.0.info()
+        }
+        fn dtypes(&self) -> &[DType] {
+            &[DType::F32]
         }
     }
 
@@ -285,6 +295,15 @@ mod tests {
     fn unverifiable_f32_requirement_is_refused() {
         let r = [DeviceRequirements::cuda_f32()];
         assert!(check_device(&r, &dev(ComputeBackend::Cuda, Some(100))).is_err());
+    }
+
+    #[test]
+    fn f32_requirement_passes_only_when_device_lists_f32() {
+        let r = [DeviceRequirements::cuda_f32()];
+        let listed = DevF32(dev(ComputeBackend::Cuda, Some(100)));
+        assert!(check_device(&r, &listed).is_ok());
+        let wrong_backend = DevF32(dev(ComputeBackend::Wgpu, Some(100)));
+        assert!(check_device(&r, &wrong_backend).is_err());
     }
 
     #[test]

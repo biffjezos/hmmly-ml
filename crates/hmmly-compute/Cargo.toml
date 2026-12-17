@@ -10,15 +10,5 @@ publish.workspace = true
 [lib]
 crate-type = ["rlib"]
 
-# STEP-2 DEBT, remove before tag: lib.rs is scriptonait's crate taken over as
-# is (undocumented, not pedantic-clean). Only `missing_docs` and the clippy
-# `pedantic` group are relaxed for this crate; everything else matches the
-# workspace lint set (workspace = true cannot be combined with overrides).
-[lints.rust]
-unsafe_code = "forbid"
-missing_docs = "allow"
-
-[lints.clippy]
-pedantic = { level = "allow", priority = -1 }
-module_name_repetitions = "allow"
-missing_errors_doc = "allow"
+[lints]
+workspace = true

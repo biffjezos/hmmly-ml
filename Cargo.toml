@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/hmmly-compute", "crates/hmmly-ml-artifact", "crates/hmmly-ml-runtime"]
+members = [
+    "crates/hmmly-compute",
+    "crates/hmmly-compute-cpu",
+    "crates/hmmly-executor",
+    "crates/hmmly-ml-artifact",
+    "crates/hmmly-ml-runtime",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,4 +30,5 @@ sha2 = "0.10"
 thiserror = "2"
 async-trait = "0.1"
 hmmly-compute = { path = "crates/hmmly-compute" }
+hmmly-compute-cpu = { path = "crates/hmmly-compute-cpu" }
 hmmly-ml-artifact = { path = "crates/hmmly-ml-artifact" }

@@ -9,19 +9,41 @@ use std::fmt;
 /// The execution backend selected for a model operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputeBackend {
+    /// Native CUDA.
     Cuda,
+    /// Vulkan, Metal, DX12 or WebGPU through wgpu.
     Wgpu,
+    /// Explicitly chosen CPU execution (reference and user-selected work).
+    /// Never selected silently as a fallback.
+    Cpu,
+}
+
+/// Numeric data types a device can compute with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DType {
+    /// 32-bit float.
+    F32,
+    /// 16-bit float.
+    F16,
+    /// bfloat16.
+    Bf16,
 }
 
 /// The minimum capabilities a runtime needs from a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceRequirements {
+    /// Required backend.
     pub backend: ComputeBackend,
+    /// Minimum device memory in bytes, if any. A device with unknown memory
+    /// cannot satisfy a requirement that sets a minimum.
     pub minimum_memory_bytes: Option<u64>,
+    /// Whether the runtime computes in f32.
     pub supports_f32: bool,
 }
 
 impl DeviceRequirements {
+    /// CUDA with f32 support and no memory minimum.
+    #[must_use]
     pub const fn cuda_f32() -> Self {
         Self {
             backend: ComputeBackend::Cuda,
@@ -34,20 +56,30 @@ impl DeviceRequirements {
 /// Stable, model-independent information about an initialized device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
+    /// Backend implementing the device.
     pub backend: ComputeBackend,
+    /// Device index within its backend.
     pub ordinal: u32,
+    /// Human-readable device name.
     pub name: String,
+    /// Total device memory in bytes, if known.
     pub total_memory_bytes: Option<u64>,
 }
 
 /// Errors shared by compute adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComputeError {
+    /// Device or context initialization failed.
     Initialization(String),
+    /// Kernel compilation failed.
     Compilation(String),
+    /// Device allocation failed.
     Allocation(String),
+    /// Host/device transfer failed.
     Transfer(String),
+    /// Kernel launch failed.
     Launch(String),
+    /// The request is not supported by this device.
     Unsupported(String),
 }
 
@@ -69,7 +101,15 @@ impl std::error::Error for ComputeError {}
 /// Intentionally small: the model plugin owns its buffers and kernel
 /// dispatch; the server owns scheduling and never receives vendor handles.
 pub trait ComputeDevice: Send + Sync {
+    /// Static information about the device.
     fn info(&self) -> &DeviceInfo;
+    /// Data types this device can compute with. The default is empty, so a
+    /// device that does not report its types fails closed.
+    fn dtypes(&self) -> &[DType] {
+        &[]
+    }
+    /// Whether this device is of the required backend. Memory and data types
+    /// are checked by the caller (see `dtypes` and `DeviceInfo`).
     fn supports(&self, requirements: DeviceRequirements) -> bool {
         self.info().backend == requirements.backend
     }
@@ -84,136 +124,5 @@ mod tests {
         let requirements = DeviceRequirements::cuda_f32();
         assert_eq!(requirements.backend, ComputeBackend::Cuda);
         assert!(requirements.supports_f32);
-    }
-}
-
-/// Error returned when the shared compute owner stops accepting work.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ActorError {
-    Startup(String),
-    Stopped,
-}
-
-impl fmt::Display for ActorError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Startup(message) => write!(f, "compute actor startup failed: {message}"),
-            Self::Stopped => write!(f, "compute actor has stopped"),
-        }
-    }
-}
-
-impl std::error::Error for ActorError {}
-
-type ActorJob<T> = Box<dyn FnOnce(&mut T) + Send + 'static>;
-
-/// A single-owner thread for a device and all resources created from it.
-///
-/// Device handles stay inside the owner thread. Callers submit operations
-/// and receive plain results; they never obtain mutable access to the
-/// device itself. A long-running training operation naturally excludes
-/// other work until it returns, preserving serialized GPU ownership.
-pub struct ComputeActor<T: Send + 'static> {
-    tx: std::sync::mpsc::Sender<ActorJob<T>>,
-}
-
-impl<T: Send + 'static> Clone for ComputeActor<T> {
-    fn clone(&self) -> Self {
-        Self {
-            tx: self.tx.clone(),
-        }
-    }
-}
-
-impl<T: Send + 'static> ComputeActor<T> {
-    pub fn spawn(
-        name: impl Into<String>,
-        initialize: impl FnOnce() -> Result<T, String> + Send + 'static,
-    ) -> Result<Self, ActorError> {
-        let (tx, rx) = std::sync::mpsc::channel::<ActorJob<T>>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                let mut device = match initialize() {
-                    Ok(device) => {
-                        let _ = ready_tx.send(Ok(()));
-                        device
-                    }
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                        return;
-                    }
-                };
-                while let Ok(job) = rx.recv() {
-                    job(&mut device);
-                }
-            })
-            .map_err(|error| ActorError::Startup(error.to_string()))?;
-        ready_rx
-            .recv()
-            .map_err(|_| ActorError::Stopped)?
-            .map_err(ActorError::Startup)?;
-        Ok(Self { tx })
-    }
-
-    pub fn call<R: Send + 'static>(
-        &self,
-        operation: impl FnOnce(&mut T) -> R + Send + 'static,
-    ) -> Result<R, ActorError> {
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        self.tx
-            .send(Box::new(move |device| {
-                let _ = reply_tx.send(operation(device));
-            }))
-            .map_err(|_| ActorError::Stopped)?;
-        reply_rx.recv().map_err(|_| ActorError::Stopped)
-    }
-}
-
-#[cfg(test)]
-mod actor_tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn actor_serializes_operations_on_its_owner_thread() {
-        let owner = Arc::new(Mutex::new(None));
-        let owner_for_init = Arc::clone(&owner);
-        let actor = ComputeActor::spawn("compute-test-owner", move || {
-            *owner_for_init.lock().unwrap() = Some(std::thread::current().id());
-            Ok::<_, String>(0usize)
-        })
-        .unwrap();
-
-        let owner_id = owner.lock().unwrap().unwrap();
-        let first_owner = owner_id;
-        let first = actor
-            .call(move |value| {
-                assert_eq!(std::thread::current().id(), first_owner);
-                *value += 1;
-                *value
-            })
-            .unwrap();
-        let second_owner = owner_id;
-        let second = actor
-            .call(move |value| {
-                assert_eq!(std::thread::current().id(), second_owner);
-                *value += 1;
-                *value
-            })
-            .unwrap();
-        assert_eq!((first, second), (1, 2));
-    }
-
-    #[test]
-    fn actor_propagates_initialization_failure() {
-        let error = match ComputeActor::<()>::spawn("compute-test-failure", || {
-            Err("no supported GPU".to_string())
-        }) {
-            Ok(_) => panic!("initialization should fail"),
-            Err(error) => error,
-        };
-        assert_eq!(error, ActorError::Startup("no supported GPU".into()));
     }
 }
