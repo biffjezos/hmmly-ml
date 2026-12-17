@@ -13,6 +13,8 @@ pub enum OpError {
     ShapeMismatch,
     /// A shape product overflows `usize`.
     Overflow,
+    /// The output buffer could not be allocated.
+    Allocation,
 }
 
 impl std::fmt::Display for OpError {
@@ -20,6 +22,7 @@ impl std::fmt::Display for OpError {
         match self {
             Self::ShapeMismatch => write!(f, "slice length does not match shape"),
             Self::Overflow => write!(f, "shape product overflows"),
+            Self::Allocation => write!(f, "output buffer allocation failed"),
         }
     }
 }
@@ -69,7 +72,8 @@ impl ComputeDevice for CpuDevice {
 ///
 /// # Errors
 /// [`OpError::ShapeMismatch`] if a slice does not match its shape;
-/// [`OpError::Overflow`] if a shape product overflows.
+/// [`OpError::Overflow`] if a shape product overflows;
+/// [`OpError::Allocation`] if the output buffer cannot be allocated.
 pub fn matmul_f32(
     lhs: &[f32],
     rhs: &[f32],
@@ -83,7 +87,10 @@ pub fn matmul_f32(
     if lhs.len() != lhs_len || rhs.len() != rhs_len {
         return Err(OpError::ShapeMismatch);
     }
-    let mut out = vec![0.0_f32; out_len];
+    let mut out: Vec<f32> = Vec::new();
+    out.try_reserve_exact(out_len)
+        .map_err(|_| OpError::Allocation)?;
+    out.resize(out_len, 0.0);
     for row in 0..rows {
         for k in 0..inner {
             let value = lhs[row * inner + k];
@@ -137,6 +144,17 @@ mod tests {
         assert_eq!(
             matmul_f32(&[], &[], usize::MAX, 2, 1),
             Err(OpError::Overflow)
+        );
+    }
+
+    #[test]
+    fn matmul_huge_empty_product_fails_instead_of_aborting() {
+        // inner = 0: both inputs are empty, so the shape checks pass, but the
+        // output would be 2^62 elements.
+        let huge = 1_usize << 31;
+        assert_eq!(
+            matmul_f32(&[], &[], huge, 0, huge),
+            Err(OpError::Allocation)
         );
     }
 

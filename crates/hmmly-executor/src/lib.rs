@@ -1,8 +1,9 @@
 //! Single-owner executor thread for a device and all resources created from it.
 //!
-//! Generic scheduling only: no backend and no vendor types. Moved unchanged from
-//! scriptonait's `hmmly-compute` (`ComputeActor`, `ActorError`), plus
-//! [`ComputeActor::try_call`], which refuses new work while the owner is busy.
+//! Generic scheduling only: no backend and no vendor types. Moved from
+//! scriptonait's `hmmly-compute` (`ComputeActor`, `ActorError`), plus busy
+//! accounting for every submitted operation and [`ComputeActor::try_call`],
+//! which refuses new work while the owner is busy.
 
 use std::fmt;
 use std::sync::Arc;
@@ -30,6 +31,16 @@ impl fmt::Display for ActorError {
 }
 
 impl std::error::Error for ActorError {}
+
+/// Holds one unit of pending work; releases it on drop, so the slot is freed
+/// when the job finishes, panics, or is dropped without ever running.
+struct PendingSlot(Arc<AtomicUsize>);
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 type ActorJob<T> = Box<dyn FnOnce(&mut T) + Send + 'static>;
 
@@ -122,22 +133,23 @@ impl<T: Send + 'static> ComputeActor<T> {
         self.send(operation)
     }
 
-    /// Sends a job whose pending slot is already counted; undoes it on failure.
+    /// Sends a job whose pending slot is already counted. The slot is released
+    /// by [`PendingSlot`] on every path.
     fn send<R: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut T) -> R + Send + 'static,
     ) -> Result<R, ActorError> {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        let pending = Arc::clone(&self.pending);
+        let slot = PendingSlot(Arc::clone(&self.pending));
         let sent = self.tx.send(Box::new(move |device| {
             let result = operation(device);
             // Free the slot before replying, so a caller that has its result
             // never observes a stale busy state.
-            pending.fetch_sub(1, Ordering::SeqCst);
+            drop(slot);
             let _ = reply_tx.send(result);
         }));
         if sent.is_err() {
-            self.pending.fetch_sub(1, Ordering::SeqCst);
+            // The unsent job (and its slot) is dropped with the error.
             return Err(ActorError::Stopped);
         }
         reply_rx.recv().map_err(|_| ActorError::Stopped)
@@ -208,5 +220,15 @@ mod actor_tests {
         release_tx.send(()).unwrap();
         handle.join().unwrap();
         assert_eq!(actor.try_call(|v| *v).unwrap(), 0);
+    }
+
+    #[test]
+    fn panicking_operation_stops_the_actor_and_does_not_leave_it_busy() {
+        let actor = ComputeActor::spawn("compute-test-panic", || Ok::<_, String>(0usize)).unwrap();
+        let result = actor.call(|_| -> usize { panic!("operation failed") });
+        assert_eq!(result.unwrap_err(), ActorError::Stopped);
+        // Not Busy forever: the slot was released, the actor reports Stopped.
+        assert_eq!(actor.try_call(|v| *v).unwrap_err(), ActorError::Stopped);
+        assert_eq!(actor.call(|v| *v).unwrap_err(), ActorError::Stopped);
     }
 }
