@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/hmmly-compute",
     "crates/hmmly-compute-cpu",
+    "crates/hmmly-compute-cuda",
+    "crates/hmmly-compute-wgpu",
     "crates/hmmly-executor",
     "crates/hmmly-ml-artifact",
     "crates/hmmly-ml-runtime",

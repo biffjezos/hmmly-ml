@@ -1,0 +1,14 @@
+[package]
+name = "hmmly-compute-cuda"
+description = "Native CUDA device, stream and NVRTC kernel lifecycle for HMMly runtimes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hmmly-compute.workspace = true
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-12090", "dynamic-loading"] }
+
+[lints]
+workspace = true
