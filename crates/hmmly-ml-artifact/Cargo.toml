@@ -1,0 +1,16 @@
+[package]
+name = "hmmly-ml-artifact"
+description = "Versioned, content-hashed model artifact envelope. No traits, no runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
