@@ -413,6 +413,15 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     result.map_err(storage)
 }
 
+fn artifact_exists(conn: &Connection, id: &ArtifactId, version: u32) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = ?1 AND version = ?2)",
+        params![id.as_str(), version],
+        |row| row.get(0),
+    )
+    .map_err(storage)
+}
+
 #[async_trait]
 impl ArtifactStore for SqliteStore {
     async fn put_artifact(
@@ -426,23 +435,20 @@ impl ArtifactStore for SqliteStore {
             return Err(SessionError::TooLarge);
         }
         let hash = content_hash(bytes);
-        // The content file needs no database lock, and identical bytes
-        // share one file (same name), so writing it first is harmless. A
-        // crash before the row leaves an unreferenced file, never a row
-        // without content.
+        // A refused put must change nothing, files included: look first
+        // (short lock), write the content file without the lock, then look
+        // again inside the transaction that inserts the row. Only a crash or
+        // a true race between two puts of one id can leave an unreferenced
+        // file, never a row without content. Identical bytes share one file.
+        if artifact_exists(&self.lock(), id, version)? {
+            return Err(SessionError::AlreadyExists);
+        }
         write_atomically(&self.artifact_path(&hash), bytes)?;
         let mut conn = self.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = ?1 AND version = ?2)",
-                params![id.as_str(), version],
-                |row| row.get(0),
-            )
-            .map_err(storage)?;
-        if exists {
+        if artifact_exists(&tx, id, version)? {
             return Err(SessionError::AlreadyExists);
         }
         tx.execute(
@@ -781,6 +787,37 @@ mod tests {
             block_on(store.get_artifact(&id, 3)),
             Err(SessionError::NotFound)
         );
+    }
+
+    fn artifact_files(root: &Path) -> usize {
+        let Ok(shards) = fs::read_dir(root) else {
+            return 0;
+        };
+        shards
+            .map(|shard| fs::read_dir(shard.unwrap().path()).unwrap().count())
+            .sum()
+    }
+
+    #[test]
+    fn a_refused_put_adds_no_file() {
+        let dir = TempDir::new();
+        let store = open(&dir, LIMITS);
+        let root = dir.path().join("art");
+        let id = ArtifactId::parse("model-1").unwrap();
+        block_on(store.put_artifact(&id, 1, b"weights")).unwrap();
+        assert_eq!(artifact_files(&root), 1);
+        for bytes in [&b"other"[..], b"weights", b"more"] {
+            assert_eq!(
+                block_on(store.put_artifact(&id, 1, bytes)),
+                Err(SessionError::AlreadyExists)
+            );
+        }
+        let over = vec![7_u8; 1025];
+        assert_eq!(
+            block_on(store.put_artifact(&id, 2, &over)),
+            Err(SessionError::TooLarge)
+        );
+        assert_eq!(artifact_files(&root), 1, "nothing but the first file");
     }
 
     #[test]
