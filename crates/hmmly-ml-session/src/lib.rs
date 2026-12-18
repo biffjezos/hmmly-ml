@@ -70,6 +70,11 @@ pub enum SessionError {
     DetailTooLong,
     /// The job is in a terminal state and cannot be given a lease.
     JobTerminal,
+    /// The storage backend failed, or what it holds is damaged. The cause is
+    /// not part of the error (it can name paths or internals).
+    Storage,
+    /// An artifact is larger than the store accepts.
+    TooLarge,
 }
 
 impl fmt::Display for SessionError {
@@ -92,6 +97,8 @@ impl fmt::Display for SessionError {
             Self::Conflict => write!(f, "the job changed since it was loaded"),
             Self::DetailTooLong => write!(f, "detail text is too long"),
             Self::JobTerminal => write!(f, "the job is in a terminal state"),
+            Self::Storage => write!(f, "storage failure"),
+            Self::TooLarge => write!(f, "artifact is too large"),
         }
     }
 }
@@ -149,11 +156,16 @@ id_type!(
     WorkerId
 );
 
+id_type!(
+    /// Identifies an artifact.
+    ArtifactId
+);
+
 /// An immutable artifact a job read or produced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactRef {
     /// Artifact identifier.
-    pub id: String,
+    pub id: ArtifactId,
     /// Artifact version.
     pub version: u32,
     /// Hex SHA-256 of the payload (corruption detection, not authentication).
@@ -487,6 +499,19 @@ pub enum EventKind {
     ArtifactProduced(ArtifactRef),
 }
 
+impl EventKind {
+    /// Checks the event's own limits (the progress detail length). Stores
+    /// call this before they keep an event.
+    pub fn validate(&self) -> Result<()> {
+        if let Self::Progress { detail, .. } = self
+            && detail.len() > MAX_DETAIL_BYTES
+        {
+            return Err(SessionError::DetailTooLong);
+        }
+        Ok(())
+    }
+}
+
 /// One entry of a session's event log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
@@ -522,11 +547,7 @@ impl EventLog {
     /// Appends an event and returns its sequence number. The oldest event is
     /// dropped when the log is full.
     pub fn append(&mut self, job: &JobId, kind: EventKind) -> Result<u64> {
-        if let EventKind::Progress { detail, .. } = &kind
-            && detail.len() > MAX_DETAIL_BYTES
-        {
-            return Err(SessionError::DetailTooLong);
-        }
+        kind.validate()?;
         let seq = self.next_seq;
         self.next_seq = seq.checked_add(1).ok_or(SessionError::Conflict)?;
         if self.events.len() == self.capacity {
@@ -588,6 +609,27 @@ pub trait SessionStore: Send + Sync {
         after: u64,
         limit: usize,
     ) -> Result<Vec<Event>>;
+}
+
+/// Where immutable artifact bytes are kept. An artifact is identified by id
+/// and version; its content hash is computed by the store.
+#[async_trait]
+pub trait ArtifactStore: Send + Sync {
+    /// Stores `bytes` as version `version` of artifact `id`. Versions are
+    /// immutable: storing an existing id and version is
+    /// [`SessionError::AlreadyExists`], even with the same bytes. Larger than
+    /// the store's limit is [`SessionError::TooLarge`]. Returns the
+    /// reference with the SHA-256 the store computed.
+    async fn put_artifact(
+        &self,
+        id: &ArtifactId,
+        version: u32,
+        bytes: &[u8],
+    ) -> Result<ArtifactRef>;
+
+    /// Reads an artifact and verifies its hash; damaged content is
+    /// [`SessionError::Storage`], a missing one [`SessionError::NotFound`].
+    async fn get_artifact(&self, id: &ArtifactId, version: u32) -> Result<Vec<u8>>;
 }
 
 /// A reference [`SessionStore`] in memory. Its job and log maps are

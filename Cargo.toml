@@ -9,6 +9,7 @@ members = [
     "crates/hmmly-ml-artifact",
     "crates/hmmly-ml-runtime",
     "crates/hmmly-ml-session",
+    "crates/hmmly-ml-store-sqlite",
 ]
 
 [workspace.package]
@@ -35,3 +36,4 @@ async-trait = "0.1"
 hmmly-compute = { path = "crates/hmmly-compute" }
 hmmly-compute-cpu = { path = "crates/hmmly-compute-cpu" }
 hmmly-ml-artifact = { path = "crates/hmmly-ml-artifact" }
+hmmly-ml-session = { path = "crates/hmmly-ml-session" }
