@@ -467,6 +467,25 @@ impl Job {
         Ok(job)
     }
 
+    /// Extends the lease of `holder` (who must hold it with `token` at
+    /// `now_ms`) by `ttl_ms` from now, and bumps the version. This is a
+    /// worker's heartbeat; the token does not change.
+    pub fn renew_lease(
+        &self,
+        holder: &WorkerId,
+        token: u64,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Self> {
+        let mut job = self.clone();
+        job.lease
+            .as_mut()
+            .ok_or(SessionError::NotLeaseHolder)?
+            .renew(holder, token, now_ms, ttl_ms)?;
+        job.version = job.version.checked_add(1).ok_or(SessionError::Conflict)?;
+        Ok(job)
+    }
+
     /// Checks that `holder` with `token` holds this job's lease at `now_ms`.
     pub fn authorize(&self, holder: &WorkerId, token: u64, now_ms: u64) -> Result<()> {
         self.lease
@@ -497,6 +516,11 @@ pub enum EventKind {
     },
     /// The job produced an artifact.
     ArtifactProduced(ArtifactRef),
+    /// A worker was granted the job's lease (the token is not in the event).
+    LeaseGranted {
+        /// The worker.
+        worker: WorkerId,
+    },
 }
 
 impl EventKind {
@@ -958,6 +982,38 @@ mod tests {
         assert_eq!(
             cancelled.grant_lease(&w1, 0, 1_000),
             Err(SessionError::JobTerminal)
+        );
+    }
+
+    #[test]
+    fn renew_lease_extends_only_for_the_holder_and_bumps_the_version() {
+        let w1 = worker("w1");
+        let queued = job().apply(Action::Enqueue).unwrap();
+        let leased = queued.grant_lease(&w1, 0, 1_000).unwrap();
+        let renewed = leased.renew_lease(&w1, 1, 500, 1_000).unwrap();
+        assert_eq!(renewed.lease().map(|l| l.expires_at_ms), Some(1_500));
+        assert_eq!(renewed.last_token(), 1);
+        assert_eq!(renewed.version(), leased.version() + 1);
+        assert_eq!(
+            leased.renew_lease(&worker("w2"), 1, 500, 1_000),
+            Err(SessionError::NotLeaseHolder)
+        );
+        assert_eq!(
+            leased.renew_lease(&w1, 2, 500, 1_000),
+            Err(SessionError::NotLeaseHolder)
+        );
+        assert_eq!(
+            leased.renew_lease(&w1, 1, 1_000, 1_000),
+            Err(SessionError::LeaseExpired)
+        );
+        assert_eq!(
+            queued.renew_lease(&w1, 1, 0, 1_000),
+            Err(SessionError::NotLeaseHolder),
+            "no lease at all"
+        );
+        assert_eq!(
+            leased.renew_lease(&w1, 1, 10, 0),
+            Err(SessionError::InvalidTtl)
         );
     }
 
