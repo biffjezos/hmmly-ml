@@ -1,6 +1,6 @@
 [package]
 name = "hmmly-ml-server"
-description = "Thin Axum router for hmmly-ml: authentication seam, per-owner scoped ids, CORS, request limits and the common session, job and artifact routes."
+description = "Thin Axum router for hmmly-ml: authentication seam, per-owner scoped ids, request limits and the common session, job and artifact routes."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

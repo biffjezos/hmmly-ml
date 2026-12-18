@@ -1,6 +1,6 @@
 //! Thin Axum router for hmmly-ml: the common session, job and artifact
-//! routes with fail-closed authentication, per-owner scoped ids,
-//! configured CORS and request limits.
+//! routes with fail-closed authentication, per-owner scoped ids and
+//! request limits.
 //!
 //! This crate wires [`hmmly_ml_session`] traits to HTTP. It holds no model
 //! code, no database and no token parser:
@@ -21,12 +21,15 @@
 //!   the `/v1/worker/...` routes, and their worker id is their
 //!   authenticated subject, never a value from the request body. They name
 //!   jobs by the `key` a job view shows its owner; how a worker learns it
-//!   (queue, dispatcher) is the application's.
+//!   (queue, dispatcher) is the application's. Their artifact routes sit under
+//!   the job and need its fencing token (`x-lease-token`): the server checks
+//!   the lease, then uses the job owner's id prefix taken from the job itself,
+//!   so a worker can touch only what its leased job's owner owns.
 //! - **No capability leaks.** Job views never carry the lease or its fencing
 //!   token; only the worker that was granted a lease sees its token.
 //! - **Fail closed.** A bad [`Config`] is an error, not a default. Request
-//!   bodies are capped. CORS is an exact allow-list of origins and is off
-//!   when the list is empty.
+//!   bodies are capped. There is no CORS: a bearer token must not live in
+//!   a web page, so browser apps reach this API through their own backend.
 //!
 //! Not here: rate limits, quotas and concurrent-job limits (put them in
 //! front, at the reverse proxy or in an extra layer), TLS, and token
@@ -42,11 +45,8 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::header::{
-    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_MAX_AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ORIGIN, VARY,
-};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -57,6 +57,9 @@ use hmmly_ml_session::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The header a worker sends its fencing token in on artifact routes.
+pub const LEASE_TOKEN: HeaderName = HeaderName::from_static("x-lease-token");
+
 /// The longest bearer token accepted, in bytes.
 pub const MAX_TOKEN_BYTES: usize = 4096;
 
@@ -65,8 +68,8 @@ pub const MAX_TOKEN_BYTES: usize = 4096;
 pub enum PrincipalKind {
     /// A person's session: may use the `/v1/...` routes on what they own.
     User,
-    /// A worker or another service: may use the `/v1/worker/...` routes and
-    /// the artifact routes. Its subject is its worker id.
+    /// A worker or another service: may use only the `/v1/worker/...`
+    /// routes. Its subject is its worker id.
     Service,
 }
 
@@ -114,9 +117,6 @@ pub struct Config {
     pub max_body_bytes: usize,
     /// The most events one events request returns.
     pub max_events_per_request: usize,
-    /// Browser origins allowed by CORS, exactly (`https://app.example`,
-    /// scheme and host and optional port, no path, no `*`). Empty: CORS off.
-    pub cors_allowed_origins: Vec<String>,
 }
 
 /// A refused [`Config`].
@@ -124,46 +124,23 @@ pub struct Config {
 pub enum ConfigError {
     /// A limit is zero.
     ZeroLimit,
-    /// An origin is not `http(s)://host[:port]` without path or wildcard.
-    BadOrigin(String),
 }
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ZeroLimit => write!(f, "a limit must be at least 1"),
-            Self::BadOrigin(origin) => write!(f, "bad CORS origin {origin:?}"),
         }
     }
 }
 
 impl std::error::Error for ConfigError {}
 
-fn valid_origin(origin: &str) -> bool {
-    let Some(rest) = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest.len() <= 253
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
-        && !rest.starts_with(['.', '-', ':'])
-}
-
 impl Config {
     /// Checks the settings.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.max_body_bytes == 0 || self.max_events_per_request == 0 {
             return Err(ConfigError::ZeroLimit);
-        }
-        for origin in &self.cors_allowed_origins {
-            if !valid_origin(origin) {
-                return Err(ConfigError::BadOrigin(origin.clone()));
-            }
         }
         Ok(())
     }
@@ -211,7 +188,9 @@ struct AppState {
     config: Arc<Config>,
 }
 
-/// An error response: a status and a fixed code, never internal detail.
+/// An error response from this crate's own checks: a status and a fixed
+/// code, never internal detail. (Axum's own rejections of malformed JSON,
+/// paths or queries keep Axum's plain-text bodies.)
 struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -331,15 +310,16 @@ pub fn router(services: Services, config: Config) -> Result<Router, ConfigError>
             "/v1/artifacts/{id}/{version}",
             put(put_artifact).get(get_artifact),
         )
+        .route(
+            "/v1/worker/jobs/{job}/artifacts/{id}/{version}",
+            put(worker_put_artifact).get(worker_get_artifact),
+        )
         .layer(DefaultBodyLimit::max(state.config.max_body_bytes))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate));
     Ok(Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .merge(protected)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            cors_and_headers,
-        ))
+        .layer(middleware::from_fn(safety_headers))
         .with_state(state))
 }
 
@@ -371,47 +351,9 @@ async fn authenticate(State(state): State<AppState>, mut request: Request, next:
     next.run(request).await
 }
 
-fn origin_of(headers: &HeaderMap) -> Option<&str> {
-    headers.get(ORIGIN)?.to_str().ok()
-}
-
-async fn cors_and_headers(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    let origin = origin_of(request.headers()).map(str::to_owned);
-    let allowed = origin
-        .as_deref()
-        .is_some_and(|o| state.config.cors_allowed_origins.iter().any(|a| a == o));
-    let preflight = request.method() == Method::OPTIONS && origin.is_some();
-    let mut response = if preflight {
-        if allowed {
-            let mut response = StatusCode::NO_CONTENT.into_response();
-            let headers = response.headers_mut();
-            headers.insert(
-                ACCESS_CONTROL_ALLOW_METHODS,
-                HeaderValue::from_static("GET, POST, PUT"),
-            );
-            headers.insert(
-                ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("authorization, content-type"),
-            );
-            headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
-            response
-        } else {
-            StatusCode::FORBIDDEN.into_response()
-        }
-    } else {
-        next.run(request).await
-    };
+async fn safety_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    if origin.is_some() {
-        headers.append(VARY, HeaderValue::from_static("Origin"));
-    }
-    if allowed
-        && let Some(value) = origin
-            .as_deref()
-            .and_then(|o| HeaderValue::from_str(o).ok())
-    {
-        headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
-    }
     headers.insert(
         HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
@@ -596,6 +538,11 @@ async fn worker_lease(
 ) -> ApiResult<Json<LeaseGrant>> {
     let worker = worker(&principal)?;
     let before = load_job_for_worker(&state, &job).await?;
+    // Only work that is waiting (or running, for a takeover) takes a lease:
+    // a worker cannot sit on a job that was never queued.
+    if !matches!(before.state(), JobState::Queued | JobState::Running) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "illegal_transition"));
+    }
     let after = before.grant_lease(&worker, state.services.clock.now_ms(), body.ttl_ms)?;
     state
         .services
@@ -670,17 +617,35 @@ async fn worker_progress(
     Ok(Json(JobView::of(&after)))
 }
 
-/// The stored artifact id: scoped to the subject for users; services name
-/// stored ids directly.
-fn artifact_key(principal: &Principal, id: &str) -> ApiResult<ArtifactId> {
-    let stored = match principal.kind {
-        PrincipalKind::User => scope(&principal.subject, id),
-        PrincipalKind::Service => {
-            worker(principal)?;
-            id.to_owned()
-        }
-    };
-    ArtifactId::parse(&stored).map_err(id_error)
+/// The stored artifact id of a user: scoped to the subject.
+fn user_artifact_key(principal: &Principal, id: &str) -> ApiResult<ArtifactId> {
+    ArtifactId::parse(&scope(user(principal)?, id)).map_err(id_error)
+}
+
+/// The stored artifact id of a worker: the prefix comes from the job's own
+/// stored id, never from the caller, and only after the worker's lease on
+/// that job is checked. An id with a colon still stays under the prefix.
+async fn worker_artifact_key(
+    state: &AppState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    job: &str,
+    id: &str,
+) -> ApiResult<ArtifactId> {
+    let worker = worker(principal)?;
+    let token = headers
+        .get(LEASE_TOKEN)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid_token"))?;
+    let job = load_job_for_worker(state, job).await?;
+    job.authorize(&worker, token, state.services.clock.now_ms())?;
+    let (prefix, _) = job
+        .id()
+        .as_str()
+        .split_once(':')
+        .ok_or(SessionError::Storage)?;
+    ArtifactId::parse(&format!("{prefix}:{id}")).map_err(id_error)
 }
 
 #[derive(Serialize)]
@@ -688,20 +653,19 @@ struct ArtifactView {
     id: String,
     version: u32,
     content_hash: String,
-    key: String,
 }
 
-async fn put_artifact(
-    State(state): State<AppState>,
-    axum::Extension(principal): axum::Extension<Principal>,
-    Path((id, version)): Path<(String, u32)>,
-    body: Bytes,
+async fn store_artifact(
+    state: &AppState,
+    key: &ArtifactId,
+    id: String,
+    version: u32,
+    body: &[u8],
 ) -> ApiResult<(StatusCode, Json<ArtifactView>)> {
-    let key = artifact_key(&principal, &id)?;
     let reference = state
         .services
         .artifacts
-        .put_artifact(&key, version, &body)
+        .put_artifact(key, version, body)
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -709,18 +673,12 @@ async fn put_artifact(
             id,
             version,
             content_hash: reference.content_hash,
-            key: key.as_str().to_owned(),
         }),
     ))
 }
 
-async fn get_artifact(
-    State(state): State<AppState>,
-    axum::Extension(principal): axum::Extension<Principal>,
-    Path((id, version)): Path<(String, u32)>,
-) -> ApiResult<Response> {
-    let key = artifact_key(&principal, &id)?;
-    let bytes = state.services.artifacts.get_artifact(&key, version).await?;
+async fn fetch_artifact(state: &AppState, key: &ArtifactId, version: u32) -> ApiResult<Response> {
+    let bytes = state.services.artifacts.get_artifact(key, version).await?;
     Ok((
         [(
             CONTENT_TYPE,
@@ -729,6 +687,46 @@ async fn get_artifact(
         bytes,
     )
         .into_response())
+}
+
+async fn put_artifact(
+    State(state): State<AppState>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path((id, version)): Path<(String, u32)>,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<ArtifactView>)> {
+    let key = user_artifact_key(&principal, &id)?;
+    store_artifact(&state, &key, id, version, &body).await
+}
+
+async fn get_artifact(
+    State(state): State<AppState>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path((id, version)): Path<(String, u32)>,
+) -> ApiResult<Response> {
+    let key = user_artifact_key(&principal, &id)?;
+    fetch_artifact(&state, &key, version).await
+}
+
+async fn worker_put_artifact(
+    State(state): State<AppState>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    headers: HeaderMap,
+    Path((job, id, version)): Path<(String, String, u32)>,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<ArtifactView>)> {
+    let key = worker_artifact_key(&state, &principal, &headers, &job, &id).await?;
+    store_artifact(&state, &key, id, version, &body).await
+}
+
+async fn worker_get_artifact(
+    State(state): State<AppState>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    headers: HeaderMap,
+    Path((job, id, version)): Path<(String, String, u32)>,
+) -> ApiResult<Response> {
+    let key = worker_artifact_key(&state, &principal, &headers, &job, &id).await?;
+    fetch_artifact(&state, &key, version).await
 }
 
 #[cfg(test)]
@@ -811,8 +809,6 @@ mod tests {
         clock: Arc<FakeClock>,
     }
 
-    const ORIGIN_OK: &str = "https://app.example";
-
     fn principal(subject: &str, kind: PrincipalKind) -> Principal {
         Principal {
             subject: subject.to_owned(),
@@ -845,7 +841,6 @@ mod tests {
             Config {
                 max_body_bytes,
                 max_events_per_request: 50,
-                cors_allowed_origins: vec![ORIGIN_OK.to_owned()],
             },
         )
         .unwrap();
@@ -905,6 +900,27 @@ mod tests {
             .body(Body::from(bytes))
             .unwrap();
         send(h, request).await
+    }
+
+    /// A worker's artifact request on `job` (a stored job key). `lease` is
+    /// the fencing token header, if any.
+    async fn worker_artifact(
+        h: &Harness,
+        method: &str,
+        bearer: &str,
+        job: &str,
+        lease: Option<&str>,
+        (id, version): (&str, u32),
+        bytes: &[u8],
+    ) -> Reply {
+        let mut builder = HttpRequest::builder()
+            .method(method)
+            .uri(format!("/v1/worker/jobs/{job}/artifacts/{id}/{version}"))
+            .header(AUTHORIZATION, format!("Bearer {bearer}"));
+        if let Some(lease) = lease {
+            builder = builder.header(LEASE_TOKEN, lease);
+        }
+        send(h, builder.body(Body::from(bytes.to_vec())).unwrap()).await
     }
 
     /// The stored id of alice's job `j1`, as workers name it.
@@ -1010,7 +1026,6 @@ mod tests {
         let ok = Config {
             max_body_bytes: 1,
             max_events_per_request: 1,
-            cors_allowed_origins: vec!["https://a.example".into(), "http://localhost:3000".into()],
         };
         assert_eq!(ok.validate(), Ok(()));
         let mut zero = ok.clone();
@@ -1019,25 +1034,6 @@ mod tests {
         zero = ok.clone();
         zero.max_events_per_request = 0;
         assert_eq!(zero.validate(), Err(ConfigError::ZeroLimit));
-        for bad in [
-            "*",
-            "https://*.example",
-            "https://a.example/",
-            "https://a.example/path",
-            "ftp://a.example",
-            "a.example",
-            "https://",
-            "https://a b",
-            "https://.a",
-        ] {
-            let mut config = ok.clone();
-            config.cors_allowed_origins = vec![bad.to_owned()];
-            assert_eq!(
-                config.validate(),
-                Err(ConfigError::BadOrigin(bad.to_owned())),
-                "{bad}"
-            );
-        }
     }
 
     #[tokio::test]
@@ -1407,28 +1403,119 @@ mod tests {
             (dup.status, dup.code()),
             (StatusCode::CONFLICT, "already_exists".to_owned())
         );
-        // A service names the stored id (the `key` the owner was shown); it
-        // cannot guess it from the owner's own id.
-        let key = up.json()["key"].as_str().unwrap().to_owned();
-        assert_eq!(key, scope("alice", "model-1"));
-        let guessed = call(&h, "GET", "/v1/artifacts/model-1/1", "w1-token", None).await;
-        assert_eq!(guessed.status, StatusCode::NOT_FOUND);
-        let service = call(
-            &h,
-            "GET",
-            &format!("/v1/artifacts/{key}/1"),
-            "w1-token",
-            None,
-        )
-        .await;
-        assert_eq!(service.status, StatusCode::OK);
-        let produced = upload(&h, "/v1/artifacts/ckpt/1", "w1-token", b"c".to_vec()).await;
-        assert_eq!(produced.status, StatusCode::CREATED);
+        // A service has no business on the user route, read or write.
+        let read = call(&h, "GET", "/v1/artifacts/model-1/1", "w1-token", None).await;
+        assert_eq!(read.status, StatusCode::FORBIDDEN);
+        let write = upload(&h, "/v1/artifacts/ckpt/1", "w1-token", b"c".to_vec()).await;
+        assert_eq!(write.status, StatusCode::FORBIDDEN);
         // Bad ids and missing versions.
         let bad = call(&h, "GET", "/v1/artifacts/a%20b/1", "alice-token", None).await;
         assert_eq!(bad.status, StatusCode::BAD_REQUEST);
         let missing = call(&h, "GET", "/v1/artifacts/model-1/9", "alice-token", None).await;
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_worker_reaches_artifacts_only_through_its_lease_and_in_the_owners_namespace() {
+        let h = harness();
+        make_job(&h).await;
+        let job = scope("alice", "j1");
+        let put = |who: &'static str, lease: Option<&'static str>, id: &'static str| {
+            let (h, job) = (&h, job.clone());
+            async move { worker_artifact(h, "PUT", who, &job, lease, (id, 1), b"from-worker").await }
+        };
+        // A job that was never queued takes no lease.
+        let early = lease(&h, "w1-token", 1_000).await;
+        assert_eq!(
+            (early.status, early.code()),
+            (StatusCode::CONFLICT, "illegal_transition".to_owned())
+        );
+        enqueue(&h).await;
+        // Bob has an artifact and a job of his own.
+        let bobs = upload(&h, "/v1/artifacts/secret/1", "bob-token", b"bobs".to_vec()).await;
+        assert_eq!(bobs.status, StatusCode::CREATED);
+        let bob_job = call(
+            &h,
+            "POST",
+            "/v1/sessions/s9/jobs",
+            "bob-token",
+            Some(json!({"job_id": "jb", "kind": "Training"})),
+        )
+        .await;
+        assert_eq!(bob_job.status, StatusCode::CREATED);
+        let bob_key = scope("bob", "jb");
+        // No lease yet, a missing header, a wrong token: nothing is written.
+        assert_eq!(put("w1-token", Some("1"), "out").await.code(), "lease_lost");
+        assert_eq!(put("w1-token", None, "out").await.code(), "invalid_token");
+        assert_eq!(
+            put("w1-token", Some("x"), "out").await.code(),
+            "invalid_token"
+        );
+        assert_eq!(lease(&h, "w1-token", 1_000).await.json()["token"], 1);
+        assert_eq!(put("w1-token", Some("9"), "out").await.code(), "lease_lost");
+        assert_eq!(put("w2-token", Some("1"), "out").await.code(), "lease_lost");
+        // Users and unknown jobs never get in.
+        assert_eq!(
+            put("alice-token", Some("1"), "out").await.status,
+            StatusCode::FORBIDDEN
+        );
+        let other_job =
+            worker_artifact(&h, "PUT", "w1-token", &bob_key, Some("1"), ("out", 1), b"x").await;
+        assert_eq!(
+            other_job.code(),
+            "lease_lost",
+            "w1 holds no lease on Bob's job"
+        );
+        let gone = call(&h, "GET", "/v1/artifacts/out/1", "alice-token", None).await;
+        assert_eq!(gone.status, StatusCode::NOT_FOUND, "nothing was written");
+        // The holder writes into the job owner's namespace, and the owner
+        // reads it as an ordinary artifact.
+        let ok = put("w1-token", Some("1"), "out").await;
+        assert_eq!(ok.status, StatusCode::CREATED, "{:?}", ok.json());
+        assert!(ok.json().get("key").is_none());
+        let owner = call(&h, "GET", "/v1/artifacts/out/1", "alice-token", None).await;
+        assert_eq!(owner.body, b"from-worker");
+        let back = worker_artifact(&h, "GET", "w1-token", &job, Some("1"), ("out", 1), b"").await;
+        assert_eq!(back.body, b"from-worker");
+        // A colon in the id does not leave the owner's prefix: it cannot
+        // name or squat Bob's namespace, and Bob's own ids stay free.
+        let squat_id = scope("bob", "secret");
+        let squat = worker_artifact(
+            &h,
+            "PUT",
+            "w1-token",
+            &job,
+            Some("1"),
+            (&squat_id, 1),
+            b"evil",
+        )
+        .await;
+        assert_eq!(squat.status, StatusCode::CREATED);
+        let steal =
+            worker_artifact(&h, "GET", "w1-token", &job, Some("1"), ("secret", 1), b"").await;
+        assert_eq!(
+            steal.status,
+            StatusCode::NOT_FOUND,
+            "Bob's secret is not under Alice's prefix"
+        );
+        let bobs_read = call(&h, "GET", "/v1/artifacts/secret/1", "bob-token", None).await;
+        assert_eq!(bobs_read.body, b"bobs", "Bob's bytes are untouched");
+        let bobs_new = upload(&h, "/v1/artifacts/out/1", "bob-token", b"bob-out".to_vec()).await;
+        assert_eq!(
+            bobs_new.status,
+            StatusCode::CREATED,
+            "no squatting of Bob's ids"
+        );
+        // An expired lease cuts it off, reads and writes alike.
+        h.clock.0.store(2_000, Ordering::Relaxed);
+        assert_eq!(
+            put("w1-token", Some("1"), "late").await.code(),
+            "lease_lost"
+        );
+        let late = worker_artifact(&h, "GET", "w1-token", &job, Some("1"), ("out", 1), b"").await;
+        assert_eq!(late.code(), "lease_lost");
+        let none = call(&h, "GET", "/v1/artifacts/late/1", "alice-token", None).await;
+        assert_eq!(none.status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -1446,72 +1533,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cors_is_an_exact_allow_list() {
+    async fn there_is_no_cors_and_every_response_has_safety_headers() {
         let h = harness();
-        let get = |origin: Option<&str>| {
-            let mut builder = HttpRequest::get("/healthz");
-            if let Some(origin) = origin {
-                builder = builder.header(ORIGIN, origin);
-            }
-            builder.body(Body::empty()).unwrap()
-        };
-        let allowed = send(&h, get(Some(ORIGIN_OK))).await;
-        assert_eq!(
-            allowed.headers.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
-            ORIGIN_OK
-        );
-        assert_eq!(allowed.headers.get(VARY).unwrap(), "Origin");
-        for other in [
-            "https://evil.example",
-            "https://app.example.evil.com",
-            "http://app.example",
-            "null",
-        ] {
-            let reply = send(&h, get(Some(other))).await;
-            assert!(
-                reply.headers.get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
-                "{other}"
-            );
-            assert_eq!(reply.headers.get(VARY).unwrap(), "Origin");
-        }
-        let none = send(&h, get(None)).await;
-        assert!(none.headers.get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
-        assert!(none.headers.get(VARY).is_none());
-        // Every response carries the safety headers, errors included.
-        let denied = call(&h, "GET", "/v1/jobs/j1", "", None).await;
-        assert_eq!(
-            denied.headers.get("x-content-type-options").unwrap(),
-            "nosniff"
-        );
-        assert_eq!(denied.headers.get(CACHE_CONTROL).unwrap(), "no-store");
-
-        let preflight = |origin: &str| {
-            HttpRequest::builder()
-                .method("OPTIONS")
-                .uri("/v1/jobs/j1/actions")
-                .header(ORIGIN, origin)
-                .header("access-control-request-method", "POST")
+        for uri in ["/healthz", "/v1/jobs/j1"] {
+            let request = HttpRequest::get(uri)
+                .header("origin", "https://app.example")
                 .body(Body::empty())
-                .unwrap()
-        };
-        let ok = send(&h, preflight(ORIGIN_OK)).await;
-        assert_eq!(ok.status, StatusCode::NO_CONTENT);
-        assert_eq!(
-            ok.headers.get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
-            ORIGIN_OK
-        );
-        assert_eq!(
-            ok.headers.get(ACCESS_CONTROL_ALLOW_METHODS).unwrap(),
-            "GET, POST, PUT"
-        );
-        assert_eq!(
-            ok.headers.get(ACCESS_CONTROL_ALLOW_HEADERS).unwrap(),
-            "authorization, content-type"
-        );
-        assert!(ok.headers.get("access-control-allow-credentials").is_none());
-        let no = send(&h, preflight("https://evil.example")).await;
-        assert_eq!(no.status, StatusCode::FORBIDDEN);
-        assert!(no.headers.get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+                .unwrap();
+            let reply = send(&h, request).await;
+            assert!(
+                !reply
+                    .headers
+                    .keys()
+                    .any(|name| name.as_str().starts_with("access-control-")),
+                "{uri}"
+            );
+            assert_eq!(
+                reply.headers.get("x-content-type-options").unwrap(),
+                "nosniff"
+            );
+            assert_eq!(reply.headers.get(CACHE_CONTROL).unwrap(), "no-store");
+        }
+        // A preflight is not answered: it needs a token like any request.
+        let preflight = HttpRequest::builder()
+            .method("OPTIONS")
+            .uri("/v1/jobs/j1/actions")
+            .header("origin", "https://app.example")
+            .header("access-control-request-method", "POST")
+            .body(Body::empty())
+            .unwrap();
+        let reply = send(&h, preflight).await;
+        assert!(reply.status.is_client_error());
+        assert!(reply.headers.get("access-control-allow-origin").is_none());
     }
 
     #[test]
@@ -1529,7 +1582,6 @@ mod tests {
             Config {
                 max_body_bytes: 0,
                 max_events_per_request: 1,
-                cors_allowed_origins: vec![],
             },
         );
         assert_eq!(result.err(), Some(ConfigError::ZeroLimit));
