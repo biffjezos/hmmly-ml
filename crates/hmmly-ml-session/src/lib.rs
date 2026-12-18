@@ -68,6 +68,8 @@ pub enum SessionError {
     Conflict,
     /// A detail text is longer than [`MAX_DETAIL_BYTES`].
     DetailTooLong,
+    /// The job is in a terminal state and cannot be given a lease.
+    JobTerminal,
 }
 
 impl fmt::Display for SessionError {
@@ -89,6 +91,7 @@ impl fmt::Display for SessionError {
             Self::NotFound => write!(f, "not found"),
             Self::Conflict => write!(f, "the job changed since it was loaded"),
             Self::DetailTooLong => write!(f, "detail text is too long"),
+            Self::JobTerminal => write!(f, "the job is in a terminal state"),
         }
     }
 }
@@ -327,22 +330,21 @@ impl Lease {
 }
 
 /// A job within a session.
+///
+/// The fields are private: a job changes only through [`Job::apply`],
+/// [`Job::apply_as_worker`] and [`Job::grant_lease`], so the transition
+/// table, the terminal states and the lease rule cannot be bypassed by
+/// building a job by hand. (Deserializing a stored job is trusted: stores
+/// must only hand back what they were given.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
-    /// Job identifier.
-    pub id: JobId,
-    /// The session it belongs to.
-    pub session: SessionId,
-    /// What it does.
-    pub kind: JobKind,
-    /// Its state.
-    pub state: JobState,
-    /// Increases by one on every change; used for compare-and-swap.
-    pub version: u64,
-    /// Largest fencing token ever issued for this job.
-    pub last_token: u64,
-    /// The current lease, if any.
-    pub lease: Option<Lease>,
+    id: JobId,
+    session: SessionId,
+    kind: JobKind,
+    state: JobState,
+    version: u64,
+    last_token: u64,
+    lease: Option<Lease>,
 }
 
 impl Job {
@@ -358,6 +360,48 @@ impl Job {
             last_token: 0,
             lease: None,
         }
+    }
+
+    /// Job identifier.
+    #[must_use]
+    pub fn id(&self) -> &JobId {
+        &self.id
+    }
+
+    /// The session it belongs to.
+    #[must_use]
+    pub fn session(&self) -> &SessionId {
+        &self.session
+    }
+
+    /// What it does.
+    #[must_use]
+    pub fn kind(&self) -> JobKind {
+        self.kind
+    }
+
+    /// Its state.
+    #[must_use]
+    pub fn state(&self) -> JobState {
+        self.state
+    }
+
+    /// Increases by one on every change; used for compare-and-swap.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Largest fencing token ever issued for this job.
+    #[must_use]
+    pub fn last_token(&self) -> u64 {
+        self.last_token
+    }
+
+    /// The current lease, if any.
+    #[must_use]
+    pub fn lease(&self) -> Option<&Lease> {
+        self.lease.as_ref()
     }
 
     /// Applies a controller action (one a worker's lease is not needed for)
@@ -394,9 +438,16 @@ impl Job {
         Ok(job)
     }
 
-    /// Grants `lease` to this job (see [`Lease::acquire`]) and bumps the
-    /// version.
-    pub fn with_lease(&self, lease: Lease) -> Result<Self> {
+    /// Grants `holder` the lease at `now_ms` for `ttl_ms` (see
+    /// [`Lease::acquire`]) and bumps the version. The token is always
+    /// `last_token + 1` and an unexpired lease of another holder is
+    /// respected. Terminal jobs are refused. This is the only way a lease
+    /// is installed.
+    pub fn grant_lease(&self, holder: &WorkerId, now_ms: u64, ttl_ms: u64) -> Result<Self> {
+        if self.state.is_terminal() {
+            return Err(SessionError::JobTerminal);
+        }
+        let lease = Lease::acquire(self.lease.as_ref(), self.last_token, holder, now_ms, ttl_ms)?;
         let mut job = self.clone();
         job.last_token = lease.token;
         job.lease = Some(lease);
@@ -523,6 +574,11 @@ pub trait SessionStore: Send + Sync {
     /// Stores `job` and appends `event` if the stored job's version is
     /// exactly `job.version - 1`; otherwise [`SessionError::Conflict`].
     /// Returns the event's sequence number.
+    ///
+    /// Stores trust that `job` was produced by this crate's methods
+    /// ([`Job::apply`], [`Job::apply_as_worker`], [`Job::grant_lease`]) from
+    /// the stored job: the transition table and the lease rule are enforced
+    /// there, not in the store, and the store checks only the version.
     async fn commit(&self, job: &Job, event: EventKind) -> Result<u64>;
 
     /// Events of `session` after `after`, at most `limit`.
@@ -534,7 +590,8 @@ pub trait SessionStore: Send + Sync {
     ) -> Result<Vec<Event>>;
 }
 
-/// A reference [`SessionStore`] in memory.
+/// A reference [`SessionStore`] in memory. Its job and log maps are
+/// unbounded (only each log's length is capped).
 pub struct MemoryStore {
     capacity: usize,
     inner: Mutex<Inner>,
@@ -723,8 +780,7 @@ mod tests {
         let queued = job().apply(Action::Enqueue).unwrap();
         assert_eq!(queued.version, 2);
         let w1 = worker("w1");
-        let lease = Lease::acquire(None, 0, &w1, 1_000, 5_000).unwrap();
-        let leased = queued.with_lease(lease).unwrap();
+        let leased = queued.grant_lease(&w1, 1_000, 5_000).unwrap();
         let running = leased
             .apply_as_worker(Action::Start, &w1, 1, 1_001)
             .unwrap();
@@ -819,8 +875,7 @@ mod tests {
             queued.apply_as_worker(Action::Start, &w1, 1, 0),
             Err(SessionError::NotLeaseHolder)
         );
-        let lease = Lease::acquire(None, 0, &w1, 0, 1_000).unwrap();
-        let leased = queued.with_lease(lease).unwrap();
+        let leased = queued.grant_lease(&w1, 0, 1_000).unwrap();
         // Wrong token, wrong worker, expired: refused.
         assert!(leased.apply_as_worker(Action::Start, &w1, 9, 1).is_err());
         assert!(
@@ -836,6 +891,32 @@ mod tests {
         // Cancel needs no lease.
         assert!(!Action::Cancel.needs_lease());
         assert!(leased.apply(Action::Cancel).is_ok());
+    }
+
+    #[test]
+    fn grant_lease_keeps_tokens_growing_and_refuses_terminal_jobs() {
+        let w1 = worker("w1");
+        let w2 = worker("w2");
+        let queued = job().apply(Action::Enqueue).unwrap();
+        let first = queued.grant_lease(&w1, 0, 1_000).unwrap();
+        assert_eq!(first.last_token(), 1);
+        assert_eq!(first.version(), queued.version() + 1);
+        assert_eq!(
+            first.grant_lease(&w2, 500, 1_000),
+            Err(SessionError::LeaseHeld),
+            "another holder's live lease is respected"
+        );
+        let second = first.grant_lease(&w2, 1_000, 1_000).unwrap();
+        assert_eq!(second.last_token(), 2, "takeover advances the token");
+        assert_eq!(second.lease().map(|l| l.token), Some(2));
+        let again = second.grant_lease(&w2, 1_001, 1_000).unwrap();
+        assert_eq!(again.last_token(), 3, "re-grant also advances");
+        assert_eq!(queued.grant_lease(&w1, 0, 0), Err(SessionError::InvalidTtl));
+        let cancelled = again.apply(Action::Cancel).unwrap();
+        assert_eq!(
+            cancelled.grant_lease(&w1, 0, 1_000),
+            Err(SessionError::JobTerminal)
+        );
     }
 
     #[test]
@@ -928,8 +1009,7 @@ mod tests {
         assert_eq!(seq, 2);
 
         let w1 = worker("w1");
-        let lease = Lease::acquire(None, queued.last_token, &w1, 0, 1_000).unwrap();
-        let leased = queued.with_lease(lease).unwrap();
+        let leased = queued.grant_lease(&w1, 0, 1_000).unwrap();
         block_on(store.commit(&leased, progress(0))).unwrap();
         let running = leased.apply_as_worker(Action::Start, &w1, 1, 1).unwrap();
         block_on(store.commit(
