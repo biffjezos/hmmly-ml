@@ -418,10 +418,10 @@ name = "hmmly-ml-store-sqlite"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "hmmly-ml-artifact",
  "hmmly-ml-session",
  "rusqlite",
  "serde_json",
- "sha2",
 ]
 
 [[package]]

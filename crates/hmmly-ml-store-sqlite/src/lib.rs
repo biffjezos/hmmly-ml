@@ -16,6 +16,12 @@
 //! - **Schema**: `PRAGMA user_version` is checked; a database written by a
 //!   newer version is refused.
 //!
+//! An existing database file and artifact directory keep their permissions;
+//! only new ones are created private (Unix). Identical bytes share one
+//! content file, so a future garbage collector must count references per
+//! file. A crash can leave `.tmp-*` files in an artifact shard directory;
+//! they are never read and are safe to delete when no process is writing.
+//!
 //! The calls are blocking: each takes a mutex and runs `SQLite` or file I/O
 //! inside the async method. They are short, but a server should run them on
 //! a blocking-capable thread rather than on a latency-sensitive reactor.
@@ -29,12 +35,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
+use hmmly_ml_artifact::content_hash;
 use hmmly_ml_session::{
     ArtifactId, ArtifactRef, ArtifactStore, Event, EventKind, Job, JobId, JobState, SessionError,
     SessionId, SessionStore,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, SessionError>;
 
@@ -117,7 +123,7 @@ impl SqliteStore {
         }
         private_dir(artifact_root)?;
         let existed = db_path.exists();
-        let conn = Connection::open(db_path).map_err(storage)?;
+        let mut conn = Connection::open(db_path).map_err(storage)?;
         #[cfg(unix)]
         if !existed {
             use std::os::unix::fs::PermissionsExt;
@@ -131,20 +137,24 @@ impl SqliteStore {
             .map_err(storage)?;
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(storage)?;
-        let version: i64 = conn
+        // The version is read inside the write transaction, so two
+        // processes opening a fresh database cannot both create the schema.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let version: i64 = tx
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(storage)?;
         match version {
             0 => {
-                let tx = conn.unchecked_transaction().map_err(storage)?;
                 tx.execute_batch(SCHEMA).map_err(storage)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                     .map_err(storage)?;
-                tx.commit().map_err(storage)?;
             }
             SCHEMA_VERSION => {}
             _ => return Err(SessionError::Storage),
         }
+        tx.commit().map_err(storage)?;
         Ok(Self {
             conn: Mutex::new(conn),
             artifact_root: artifact_root.to_owned(),
@@ -317,6 +327,9 @@ impl SessionStore for SqliteStore {
         limit: usize,
     ) -> Result<Vec<Event>> {
         let conn = self.lock();
+        // One read transaction, so the oldest-seq check and the rows come
+        // from the same snapshot even with other processes writing.
+        let conn = conn.unchecked_transaction().map_err(storage)?;
         let known: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
@@ -372,10 +385,6 @@ impl SessionStore for SqliteStore {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn hex_sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
 /// Writes `bytes` to `path` through a temporary file in the same directory,
 /// so a reader never sees a partial file. Identical content under the same
 /// name (the hash) is replaced harmlessly.
@@ -385,10 +394,14 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = dir.join(format!(".tmp-{}-{unique}", std::process::id()));
     let result = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temp, path)
@@ -412,7 +425,12 @@ impl ArtifactStore for SqliteStore {
         if size > self.limits.max_artifact_bytes {
             return Err(SessionError::TooLarge);
         }
-        let hash = hex_sha256(bytes);
+        let hash = content_hash(bytes);
+        // The content file needs no database lock, and identical bytes
+        // share one file (same name), so writing it first is harmless. A
+        // crash before the row leaves an unreferenced file, never a row
+        // without content.
+        write_atomically(&self.artifact_path(&hash), bytes)?;
         let mut conn = self.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -427,9 +445,6 @@ impl ArtifactStore for SqliteStore {
         if exists {
             return Err(SessionError::AlreadyExists);
         }
-        // File first, then the row: a crash in between leaves an unreferenced
-        // content-addressed file, never a row without content.
-        write_atomically(&self.artifact_path(&hash), bytes)?;
         tx.execute(
             "INSERT INTO artifacts (id, version, hash, size) VALUES (?1, ?2, ?3, ?4)",
             params![id.as_str(), version, hash, to_i64(size)?],
@@ -470,7 +485,7 @@ impl ArtifactStore for SqliteStore {
         file.take(size.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(storage)?;
-        if u64::try_from(bytes.len()).map_err(storage)? != size || hex_sha256(&bytes) != hash {
+        if u64::try_from(bytes.len()).map_err(storage)? != size || content_hash(&bytes) != hash {
             return Err(SessionError::Storage);
         }
         Ok(bytes)
@@ -844,9 +859,20 @@ mod tests {
     fn the_database_and_artifact_directory_are_private_on_unix() {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new();
-        let _store = open(&dir, LIMITS);
+        let store = open(&dir, LIMITS);
         let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(dir.path().join("db.sqlite")), 0o600);
         assert_eq!(mode(dir.path().join("art")), 0o700);
+        // The write-ahead log and shared-memory files follow the database.
+        for suffix in ["-wal", "-shm"] {
+            let extra = dir.path().join(format!("db.sqlite{suffix}"));
+            assert!(extra.exists(), "{suffix}");
+            assert_eq!(mode(extra), 0o600, "{suffix}");
+        }
+        let id = ArtifactId::parse("m").unwrap();
+        let reference = block_on(store.put_artifact(&id, 1, b"weights")).unwrap();
+        let file = store.artifact_path(&reference.content_hash);
+        assert_eq!(mode(file.clone()), 0o600);
+        assert_eq!(mode(file.parent().unwrap().to_path_buf()), 0o700);
     }
 }
