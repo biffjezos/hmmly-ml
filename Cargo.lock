@@ -369,6 +369,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmmly-ml-session"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

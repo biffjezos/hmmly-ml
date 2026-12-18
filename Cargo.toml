@@ -8,6 +8,7 @@ members = [
     "crates/hmmly-executor",
     "crates/hmmly-ml-artifact",
     "crates/hmmly-ml-runtime",
+    "crates/hmmly-ml-session",
 ]
 
 [workspace.package]
