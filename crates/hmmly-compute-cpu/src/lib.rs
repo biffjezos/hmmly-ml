@@ -4,6 +4,8 @@
 //! deliberately. It is the reference that GPU kernels are checked against and
 //! the device for user-chosen CPU inference.
 
+mod blocked;
+
 use hmmly_compute::{ComputeBackend, ComputeDevice, DType, DeviceInfo};
 
 /// Errors from the reference operations.
@@ -99,7 +101,10 @@ pub struct MatmulShape {
 ///
 /// Every output element is the sum over `inner` in ascending order with one
 /// accumulator, whatever the transpose flags, so the four flag combinations
-/// give bit-identical results for the same logical operands.
+/// give bit-identical results for the same logical operands. The kernel is
+/// blocked and packed (register tiles, vector lanes across output columns,
+/// never across `inner`), which changes the speed and not one bit of the
+/// result.
 ///
 /// # Errors
 /// [`OpError::ShapeMismatch`] if a slice does not match its shape;
@@ -123,22 +128,7 @@ pub fn matmul_f32(
     out.try_reserve_exact(out_len)
         .map_err(|_| OpError::Allocation)?;
     out.resize(out_len, 0.0);
-    for row in 0..rows {
-        for k in 0..inner {
-            let a_at = match a_op {
-                Transpose::No => row * inner + k,
-                Transpose::Yes => k * rows + row,
-            };
-            let value = a[a_at];
-            for col in 0..cols {
-                let b_at = match b_op {
-                    Transpose::No => k * cols + col,
-                    Transpose::Yes => col * inner + k,
-                };
-                out[row * cols + col] += value * b[b_at];
-            }
-        }
-    }
+    blocked::multiply(a, a_op, b, b_op, shape, &mut out)?;
     Ok(out)
 }
 
@@ -263,6 +253,109 @@ mod tests {
             ),
             Err(OpError::Allocation)
         );
+    }
+
+    /// The plain triple loop the blocked kernel must equal bit for bit.
+    fn reference(
+        a: &[f32],
+        a_op: Transpose,
+        b: &[f32],
+        b_op: Transpose,
+        shape: MatmulShape,
+    ) -> Vec<f32> {
+        let MatmulShape { rows, inner, cols } = shape;
+        let mut out = vec![0.0f32; rows * cols];
+        for row in 0..rows {
+            for k in 0..inner {
+                let value = match a_op {
+                    Transpose::No => a[row * inner + k],
+                    Transpose::Yes => a[k * rows + row],
+                };
+                for col in 0..cols {
+                    let b_value = match b_op {
+                        Transpose::No => b[k * cols + col],
+                        Transpose::Yes => b[col * inner + k],
+                    };
+                    out[row * cols + col] += value * b_value;
+                }
+            }
+        }
+        out
+    }
+
+    /// Values of mixed sign and magnitude, so a changed summation order shows
+    /// up in the low bits.
+    fn mixed(len: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let unit = f32::from(u16::try_from(state >> 16).unwrap()) / 65_536.0 - 0.5;
+                let scale = f32::from(u8::try_from((state >> 8) & 3).unwrap()) * 8.0 + 0.25;
+                unit * scale
+            })
+            .collect()
+    }
+
+    /// Equal bit for bit; two NaNs count as equal (Miri varies NaN payloads).
+    fn same_bits(want: &[f32], got: &[f32]) -> bool {
+        want.len() == got.len()
+            && want
+                .iter()
+                .zip(got)
+                .all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
+    }
+
+    #[test]
+    fn blocked_kernel_equals_the_plain_loop_bit_for_bit() {
+        let ops = [Transpose::No, Transpose::Yes];
+        // Rows below, at and above the register tile and the row block; inner
+        // below, at and above the k block; columns around the lane count.
+        // Miri runs a smaller grid of the same kinds of shapes: it is slow.
+        let (all_rows, all_inner, all_cols): (&[usize], &[usize], &[usize]) = if cfg!(miri) {
+            (&[1, 5, 9], &[7, 13], &[1, 9, 19])
+        } else {
+            (
+                &[1, 2, 3, 4, 5, 8, 9, 17],
+                &[1, 2, 5, 6, 7, 12, 13, 25],
+                &[1, 3, 7, 8, 9, 16, 19],
+            )
+        };
+        for &rows in all_rows {
+            for &inner in all_inner {
+                for &cols in all_cols {
+                    let s = shape(rows, inner, cols);
+                    let a = mixed(rows * inner, 1 + u32::try_from(rows * inner).unwrap());
+                    let b = mixed(inner * cols, 7 + u32::try_from(inner * cols).unwrap());
+                    for a_op in ops {
+                        for b_op in ops {
+                            let want = reference(&a, a_op, &b, b_op, s);
+                            let got = matmul_f32(&a, a_op, &b, b_op, s).unwrap();
+                            assert!(
+                                same_bits(&want, &got),
+                                "{rows}x{inner}x{cols} {a_op:?} {b_op:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_kernel_keeps_non_finite_values_in_their_own_elements() {
+        let (rows, inner, cols) = (5, 7, 9);
+        let mut a = mixed(rows * inner, 3);
+        let mut b = mixed(inner * cols, 4);
+        a[inner + 2] = f32::INFINITY; // row 1
+        b[3 * cols + 4] = f32::NAN; // k = 3, column 4
+        let s = shape(rows, inner, cols);
+        let want = reference(&a, Transpose::No, &b, Transpose::No, s);
+        let got = matmul_f32(&a, Transpose::No, &b, Transpose::No, s).unwrap();
+        assert!(same_bits(&want, &got));
+        // Only the element that sees the NaN in column 4 is NaN in row 0.
+        assert!(got[4].is_nan());
+        assert!(got[3].is_finite());
     }
 
     #[test]
