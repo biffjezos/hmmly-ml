@@ -8,8 +8,13 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+mod bench;
 mod machine;
 
+pub use bench::{
+    BenchConfig, BenchError, BenchResult, Benchmark, MAX_ID_BYTES, MAX_ITERATIONS, MAX_SHAPE_DIMS,
+    Throughput, is_valid_id, median_ms,
+};
 pub use machine::{
     AdapterKind, BackendCaps, DeviceFeature, DeviceLimits, DeviceReport, HostInfo, MachineReport,
     Reason, ReasonCode, Role,
