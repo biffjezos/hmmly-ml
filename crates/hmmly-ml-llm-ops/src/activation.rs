@@ -16,9 +16,9 @@
 
 use std::fmt;
 
-use hmmly_compute_cpu::OpError;
+use hmmly_compute_cpu::{OpError, reserve_f32};
 
-use crate::num::{reserve, usize_to_f32};
+use crate::num::usize_to_f32;
 
 /// `RMSNorm` forward. `x` is `[rows, dim]`, `gain` is `[dim]`. Returns
 /// `(y, inv_rms)`; `inv_rms` (one scalar per row) must be kept for the
@@ -38,8 +38,8 @@ pub fn rmsnorm_fwd(
     if dim == 0 || x.len() != len || gain.len() != dim {
         return Err(OpError::ShapeMismatch);
     }
-    let mut y = reserve(len)?;
-    let mut inv_rms = reserve(rows)?;
+    let mut y = reserve_f32(len)?;
+    let mut inv_rms = reserve_f32(rows)?;
     for row in x.chunks_exact(dim) {
         let mean_square = row.iter().map(|v| v * v).sum::<f32>() / usize_to_f32(dim);
         let n = 1.0 / (mean_square + eps).sqrt();
@@ -65,8 +65,8 @@ pub fn rmsnorm_bwd(
     if dim == 0 || dy.len() != len || x.len() != len || gain.len() != dim || inv_rms.len() != rows {
         return Err(OpError::ShapeMismatch);
     }
-    let mut dx = reserve(len)?;
-    let mut dgain = reserve(dim)?;
+    let mut dx = reserve_f32(len)?;
+    let mut dgain = reserve_f32(dim)?;
     dgain.resize(dim, 0.0);
     let rows_iter = x.chunks_exact(dim).zip(dy.chunks_exact(dim)).zip(inv_rms);
     for ((x_row, dy_row), &n) in rows_iter {

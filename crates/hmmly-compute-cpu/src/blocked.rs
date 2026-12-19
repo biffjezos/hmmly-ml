@@ -13,7 +13,7 @@
 //! (on shapes that cross both borders) and a small blocking that crosses the
 //! borders cheaply, also under Miri.
 
-use crate::{MatmulShape, OpError, Transpose, zeroed};
+use crate::{MatmulShape, OpError, Transpose, zeroed_f32};
 
 /// Rows of the register tile.
 const MR: usize = 4;
@@ -81,8 +81,8 @@ pub(crate) fn multiply(
     // Packing buffers sized for the largest block this product uses.
     let k_max = k_block.min(shape.inner);
     let rows_max = row_block.min(shape.rows).next_multiple_of(MR);
-    let mut a_pack = zeroed(rows_max * k_max)?;
-    let mut b_pack = zeroed(k_max * NR)?;
+    let mut a_pack = zeroed_f32(rows_max * k_max)?;
+    let mut b_pack = zeroed_f32(k_max * NR)?;
     for k0 in (0..shape.inner).step_by(k_block) {
         let kc = k_block.min(shape.inner - k0);
         for r0 in (0..shape.rows).step_by(row_block) {
@@ -201,7 +201,7 @@ fn skinny(
     out: &mut [f32],
 ) -> Result<(), OpError> {
     let MatmulShape { rows, inner, cols } = shape;
-    let mut a_row = zeroed(inner)?;
+    let mut a_row = zeroed_f32(inner)?;
     for (row, out_row) in out.chunks_exact_mut(cols).enumerate().take(rows) {
         for (k, slot) in a_row.iter_mut().enumerate() {
             *slot = a_at(a, a_op, shape, row, k);
