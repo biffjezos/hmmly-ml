@@ -7,26 +7,38 @@
 //! registers while `k` runs, operands are packed so the inner loops read
 //! contiguous memory, and the lanes of a vector run across output columns,
 //! never across `k`. No fused multiply-add and no second accumulator.
+//!
+//! The block sizes are a parameter ([`Blocking`]): `matmul_f32` passes
+//! [`Blocking::PRODUCTION`], and the tests run both the production values
+//! (on shapes that cross both borders) and a small blocking that crosses the
+//! borders cheaply, also under Miri.
 
-use crate::{MatmulShape, OpError, Transpose};
+use crate::{MatmulShape, OpError, Transpose, zeroed};
 
 /// Rows of the register tile.
 const MR: usize = 4;
 /// Columns of the register tile; the lanes of the inner loop.
 const NR: usize = 8;
-/// Rows of `A` packed at once (a multiple of `MR`). The tests use a small
-/// value so their shapes cross block borders cheaply, also under Miri.
-const MC: usize = if cfg!(test) { 8 } else { 128 };
-/// Length of `inner` handled per pass; the output is accumulated across
-/// passes in ascending order. Small in the tests, like `MC`.
-const KC: usize = if cfg!(test) { 6 } else { 256 };
+/// The block sizes of a product.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Blocking {
+    /// Rows of `A` packed at once; a multiple of `MR`.
+    mc: usize,
+    /// Length of `inner` handled per pass; the output is accumulated across
+    /// passes in ascending order.
+    kc: usize,
+}
 
-/// A zeroed buffer, or [`OpError::Allocation`].
-fn zeroed(len: usize) -> Result<Vec<f32>, OpError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| OpError::Allocation)?;
-    v.resize(len, 0.0);
-    Ok(v)
+impl Blocking {
+    /// The sizes `matmul_f32` uses.
+    pub(crate) const PRODUCTION: Self = Self::new(128, 256);
+
+    /// Block sizes; `mc` must be a non-zero multiple of `MR` and `kc` non-zero
+    /// (checked when a constant is built, so a wrong one does not compile).
+    pub(crate) const fn new(mc: usize, kc: usize) -> Self {
+        assert!(mc > 0 && mc.is_multiple_of(MR) && kc > 0);
+        Self { mc, kc }
+    }
 }
 
 /// Element `(row, k)` of `op(a)`; `rows` and `inner` are the product's shape.
@@ -53,8 +65,13 @@ pub(crate) fn multiply(
     b: &[f32],
     b_op: Transpose,
     shape: MatmulShape,
+    blocking: Blocking,
     out: &mut [f32],
 ) -> Result<(), OpError> {
+    let Blocking {
+        mc: row_block,
+        kc: k_block,
+    } = blocking;
     if shape.rows == 0 || shape.cols == 0 || shape.inner == 0 {
         return Ok(());
     }
@@ -62,14 +79,14 @@ pub(crate) fn multiply(
         return skinny(a, a_op, b, b_op, shape, out);
     }
     // Packing buffers sized for the largest block this product uses.
-    let k_max = KC.min(shape.inner);
-    let rows_max = MC.min(shape.rows).next_multiple_of(MR);
+    let k_max = k_block.min(shape.inner);
+    let rows_max = row_block.min(shape.rows).next_multiple_of(MR);
     let mut a_pack = zeroed(rows_max * k_max)?;
     let mut b_pack = zeroed(k_max * NR)?;
-    for k0 in (0..shape.inner).step_by(KC) {
-        let kc = KC.min(shape.inner - k0);
-        for r0 in (0..shape.rows).step_by(MC) {
-            let mc = MC.min(shape.rows - r0);
+    for k0 in (0..shape.inner).step_by(k_block) {
+        let kc = k_block.min(shape.inner - k0);
+        for r0 in (0..shape.rows).step_by(row_block) {
+            let mc = row_block.min(shape.rows - r0);
             pack_a(a, a_op, shape, (r0, mc), (k0, kc), &mut a_pack);
             for c0 in (0..shape.cols).step_by(NR) {
                 let nc = NR.min(shape.cols - c0);

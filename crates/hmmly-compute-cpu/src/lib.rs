@@ -69,6 +69,15 @@ impl ComputeDevice for CpuDevice {
     }
 }
 
+/// A buffer of `len` zeros, or [`OpError::Allocation`]: the one allocation
+/// helper of this crate.
+fn zeroed(len: usize) -> Result<Vec<f32>, OpError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| OpError::Allocation)?;
+    v.resize(len, 0.0);
+    Ok(v)
+}
+
 /// Whether a matrix operand is used as stored or transposed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transpose {
@@ -124,11 +133,16 @@ pub fn matmul_f32(
     if a.len() != a_len || b.len() != b_len {
         return Err(OpError::ShapeMismatch);
     }
-    let mut out: Vec<f32> = Vec::new();
-    out.try_reserve_exact(out_len)
-        .map_err(|_| OpError::Allocation)?;
-    out.resize(out_len, 0.0);
-    blocked::multiply(a, a_op, b, b_op, shape, &mut out)?;
+    let mut out = zeroed(out_len)?;
+    blocked::multiply(
+        a,
+        a_op,
+        b,
+        b_op,
+        shape,
+        blocked::Blocking::PRODUCTION,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -306,8 +320,25 @@ mod tests {
                 .all(|(x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()))
     }
 
+    /// Small block sizes so a few rows and values already cross the borders.
+    const SMALL: blocked::Blocking = blocked::Blocking::new(8, 6);
+
+    /// The blocked kernel with explicit block sizes.
+    fn blocked_product(
+        a: &[f32],
+        a_op: Transpose,
+        b: &[f32],
+        b_op: Transpose,
+        shape: MatmulShape,
+        blocking: blocked::Blocking,
+    ) -> Vec<f32> {
+        let mut out = zeroed(shape.rows * shape.cols).unwrap();
+        blocked::multiply(a, a_op, b, b_op, shape, blocking, &mut out).unwrap();
+        out
+    }
+
     #[test]
-    fn blocked_kernel_equals_the_plain_loop_bit_for_bit() {
+    fn small_blocking_equals_the_plain_loop_bit_for_bit() {
         let ops = [Transpose::No, Transpose::Yes];
         // Rows below, at and above the register tile and the row block; inner
         // below, at and above the k block; columns around the lane count.
@@ -330,13 +361,37 @@ mod tests {
                     for a_op in ops {
                         for b_op in ops {
                             let want = reference(&a, a_op, &b, b_op, s);
-                            let got = matmul_f32(&a, a_op, &b, b_op, s).unwrap();
+                            let got = blocked_product(&a, a_op, &b, b_op, s, SMALL);
                             assert!(
                                 same_bits(&want, &got),
                                 "{rows}x{inner}x{cols} {a_op:?} {b_op:?}"
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// The production block sizes (128 rows, 256 values of `inner`) on shapes
+    /// that cross both borders, and on few rows with `inner` above 256. Not
+    /// run under Miri (time); the small blocking above is.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn production_blocking_equals_the_plain_loop_bit_for_bit() {
+        let ops = [Transpose::No, Transpose::Yes];
+        for (rows, inner, cols) in [(130, 258, 9), (1, 300, 19), (3, 513, 8), (257, 7, 17)] {
+            let s = shape(rows, inner, cols);
+            let a = mixed(rows * inner, 11);
+            let b = mixed(inner * cols, 12);
+            for a_op in ops {
+                for b_op in ops {
+                    let want = reference(&a, a_op, &b, b_op, s);
+                    let got = matmul_f32(&a, a_op, &b, b_op, s).unwrap();
+                    assert!(
+                        same_bits(&want, &got),
+                        "{rows}x{inner}x{cols} {a_op:?} {b_op:?}"
+                    );
                 }
             }
         }
@@ -351,7 +406,7 @@ mod tests {
         b[3 * cols + 4] = f32::NAN; // k = 3, column 4
         let s = shape(rows, inner, cols);
         let want = reference(&a, Transpose::No, &b, Transpose::No, s);
-        let got = matmul_f32(&a, Transpose::No, &b, Transpose::No, s).unwrap();
+        let got = blocked_product(&a, Transpose::No, &b, Transpose::No, s, SMALL);
         assert!(same_bits(&want, &got));
         // Only the element that sees the NaN in column 4 is NaN in row 0.
         assert!(got[4].is_nan());
