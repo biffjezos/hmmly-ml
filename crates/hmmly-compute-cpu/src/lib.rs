@@ -9,7 +9,8 @@ use hmmly_compute::{ComputeBackend, ComputeDevice, DType, DeviceInfo};
 /// Errors from the reference operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpError {
-    /// A slice length does not match the given shape.
+    /// A slice length does not match the given shape, or a dimension that
+    /// must not be zero is zero.
     ShapeMismatch,
     /// A shape product overflows `usize`.
     Overflow,
@@ -67,24 +68,56 @@ impl ComputeDevice for CpuDevice {
     }
 }
 
-/// Reference row-major matrix product: `lhs` is `rows x inner`, `rhs` is
-/// `inner x cols`, the result is `rows x cols`.
+/// Whether a matrix operand is used as stored or transposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transpose {
+    /// Use the matrix as stored.
+    No,
+    /// Use the transpose of the stored matrix.
+    Yes,
+}
+
+/// The shape of a product `C[rows, cols] = A[rows, inner] * B[inner, cols]`,
+/// as the product sees its operands (after any transpose).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatmulShape {
+    /// Rows of `A` and of the result.
+    pub rows: usize,
+    /// Columns of `A` and rows of `B`: the length of every dot product.
+    pub inner: usize,
+    /// Columns of `B` and of the result.
+    pub cols: usize,
+}
+
+/// Reference row-major matrix product `C = op(a) * op(b)` where `op` is the
+/// identity or the transpose, chosen per operand. This is the only matrix
+/// product in the workspace.
+///
+/// With `shape` = `rows x inner x cols`, `a` is stored row-major as
+/// `rows x inner` for [`Transpose::No`] and as `inner x rows` for
+/// [`Transpose::Yes`]; `b` is stored as `inner x cols` for `No` and as
+/// `cols x inner` for `Yes`. The result is `rows x cols`.
+///
+/// Every output element is the sum over `inner` in ascending order with one
+/// accumulator, whatever the transpose flags, so the four flag combinations
+/// give bit-identical results for the same logical operands.
 ///
 /// # Errors
 /// [`OpError::ShapeMismatch`] if a slice does not match its shape;
 /// [`OpError::Overflow`] if a shape product overflows;
 /// [`OpError::Allocation`] if the output buffer cannot be allocated.
 pub fn matmul_f32(
-    lhs: &[f32],
-    rhs: &[f32],
-    rows: usize,
-    inner: usize,
-    cols: usize,
+    a: &[f32],
+    a_op: Transpose,
+    b: &[f32],
+    b_op: Transpose,
+    shape: MatmulShape,
 ) -> Result<Vec<f32>, OpError> {
-    let lhs_len = rows.checked_mul(inner).ok_or(OpError::Overflow)?;
-    let rhs_len = inner.checked_mul(cols).ok_or(OpError::Overflow)?;
+    let MatmulShape { rows, inner, cols } = shape;
+    let a_len = rows.checked_mul(inner).ok_or(OpError::Overflow)?;
+    let b_len = inner.checked_mul(cols).ok_or(OpError::Overflow)?;
     let out_len = rows.checked_mul(cols).ok_or(OpError::Overflow)?;
-    if lhs.len() != lhs_len || rhs.len() != rhs_len {
+    if a.len() != a_len || b.len() != b_len {
         return Err(OpError::ShapeMismatch);
     }
     let mut out: Vec<f32> = Vec::new();
@@ -93,9 +126,17 @@ pub fn matmul_f32(
     out.resize(out_len, 0.0);
     for row in 0..rows {
         for k in 0..inner {
-            let value = lhs[row * inner + k];
+            let a_at = match a_op {
+                Transpose::No => row * inner + k,
+                Transpose::Yes => k * rows + row,
+            };
+            let value = a[a_at];
             for col in 0..cols {
-                out[row * cols + col] += value * rhs[k * cols + col];
+                let b_at = match b_op {
+                    Transpose::No => k * cols + col,
+                    Transpose::Yes => col * inner + k,
+                };
+                out[row * cols + col] += value * b[b_at];
             }
         }
     }
@@ -125,26 +166,87 @@ mod tests {
         assert!(d.info().total_memory_bytes.is_none());
     }
 
+    const fn shape(rows: usize, inner: usize, cols: usize) -> MatmulShape {
+        MatmulShape { rows, inner, cols }
+    }
+
+    fn transposed(m: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+        let mut t = Vec::new();
+        for c in 0..cols {
+            for r in 0..rows {
+                t.push(m[r * cols + c]);
+            }
+        }
+        t
+    }
+
     #[test]
     fn matmul_known_result() {
         let a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]; // 2x3
         let b = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]; // 3x2
         assert_eq!(
-            matmul_f32(&a, &b, 2, 3, 2).unwrap(),
+            matmul_f32(&a, Transpose::No, &b, Transpose::No, shape(2, 3, 2)).unwrap(),
+            vec![58.0, 64.0, 139.0, 154.0]
+        );
+    }
+
+    #[test]
+    fn all_four_flag_combinations_agree_bit_for_bit() {
+        let (rows, inner, cols) = (3, 5, 4);
+        let a: Vec<f32> = (0..rows * inner)
+            .map(|i| f32::from(u8::try_from(i).unwrap()) * 0.37 - 2.0)
+            .collect();
+        let b: Vec<f32> = (0..inner * cols)
+            .map(|i| 1.5 - f32::from(u8::try_from(i).unwrap()) * 0.21)
+            .collect();
+        let a_t = transposed(&a, rows, inner);
+        let b_t = transposed(&b, inner, cols);
+        let s = shape(rows, inner, cols);
+        let nn = matmul_f32(&a, Transpose::No, &b, Transpose::No, s).unwrap();
+        let nt = matmul_f32(&a, Transpose::No, &b_t, Transpose::Yes, s).unwrap();
+        let tn = matmul_f32(&a_t, Transpose::Yes, &b, Transpose::No, s).unwrap();
+        let tt = matmul_f32(&a_t, Transpose::Yes, &b_t, Transpose::Yes, s).unwrap();
+        assert_eq!(nn.len(), rows * cols);
+        assert_eq!(nn, nt);
+        assert_eq!(nn, tn);
+        assert_eq!(nn, tt);
+    }
+
+    #[test]
+    fn transposed_operands_use_their_stored_layout() {
+        // A stored 3x2 used as its 2x3 transpose; B stored 2x3 used as 3x2.
+        let a_stored = [1.0, 4.0, 2.0, 5.0, 3.0, 6.0];
+        let b_stored = [7.0, 9.0, 11.0, 8.0, 10.0, 12.0];
+        assert_eq!(
+            matmul_f32(
+                &a_stored,
+                Transpose::Yes,
+                &b_stored,
+                Transpose::Yes,
+                shape(2, 3, 2)
+            )
+            .unwrap(),
             vec![58.0, 64.0, 139.0, 154.0]
         );
     }
 
     #[test]
     fn matmul_rejects_bad_shapes_and_overflow() {
-        assert_eq!(
-            matmul_f32(&[1.0], &[1.0, 2.0], 1, 1, 1),
-            Err(OpError::ShapeMismatch)
-        );
-        assert_eq!(
-            matmul_f32(&[], &[], usize::MAX, 2, 1),
-            Err(OpError::Overflow)
-        );
+        for (ta, tb) in [
+            (Transpose::No, Transpose::No),
+            (Transpose::No, Transpose::Yes),
+            (Transpose::Yes, Transpose::No),
+            (Transpose::Yes, Transpose::Yes),
+        ] {
+            assert_eq!(
+                matmul_f32(&[1.0], ta, &[1.0, 2.0], tb, shape(1, 1, 1)),
+                Err(OpError::ShapeMismatch)
+            );
+            assert_eq!(
+                matmul_f32(&[], ta, &[], tb, shape(usize::MAX, 2, 1)),
+                Err(OpError::Overflow)
+            );
+        }
     }
 
     #[test]
@@ -153,7 +255,13 @@ mod tests {
         // output would be 2^62 elements.
         let huge = 1_usize << 31;
         assert_eq!(
-            matmul_f32(&[], &[], huge, 0, huge),
+            matmul_f32(
+                &[],
+                Transpose::No,
+                &[],
+                Transpose::Yes,
+                shape(huge, 0, huge)
+            ),
             Err(OpError::Allocation)
         );
     }

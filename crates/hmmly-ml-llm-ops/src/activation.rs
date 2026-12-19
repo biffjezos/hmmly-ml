@@ -16,32 +16,11 @@
 
 use std::fmt;
 
+use hmmly_compute_cpu::OpError;
+
 use crate::num::usize_to_f32;
 
-/// Why a norm over `[rows, dim]` values was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpError {
-    /// A slice length does not match the given shape, or `dim` is zero.
-    ShapeMismatch,
-    /// A shape product overflows `usize`.
-    Overflow,
-    /// An output buffer could not be allocated.
-    Allocation,
-}
-
-impl fmt::Display for OpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ShapeMismatch => write!(f, "a slice does not match its shape"),
-            Self::Overflow => write!(f, "a shape product overflows"),
-            Self::Allocation => write!(f, "an output buffer could not be allocated"),
-        }
-    }
-}
-
-impl std::error::Error for OpError {}
-
-/// A zeroed-capacity vector of `len` elements, or [`OpError::Allocation`].
+/// An empty vector with room reserved for `len` elements, or [`OpError::Allocation`].
 fn reserve(len: usize) -> Result<Vec<f32>, OpError> {
     let mut v = Vec::new();
     v.try_reserve_exact(len).map_err(|_| OpError::Allocation)?;
