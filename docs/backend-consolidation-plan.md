@@ -19,7 +19,7 @@ family (hosting and running models), with the model crate itself named
 
 | Crate (new, in `hmmly-ml`) | Takes from `llm-core` | Notes |
 |---|---|---|
-| `hmmly-ml-llm-ops` | `ops` (norm, RoPE, linear, attention, loss), `rng`, activations | Reference path with analytic backward and gradient checks. No registry dependencies; path dependency on `hmmly-compute-cpu`, which owns the one matrix product (`matmul_f32`, transpose flags on both operands) and `OpError`. First, because every GPU kernel is checked against it. There is no second matmul in the workspace. |
+| `hmmly-ml-llm-ops` | `ops` (norm, RoPE, linear, attention, loss), `rng`, activations | Reference path with analytic backward and gradient checks. No direct registry dependencies (it reaches `serde` through `hmmly-compute-cpu` and `hmmly-compute`); path dependency on `hmmly-compute-cpu`, which owns the one matrix product (`matmul_f32`, transpose flags on both operands) and `OpError`. First, because every GPU kernel is checked against it. There is no second matmul in the workspace. |
 | `hmmly-ml-llm-tokenizer` | `tokenizer` | One tokenizer-kind selector with one encode/decode shape. |
 | `hmmly-ml-llm-data` | `corpus`, `prep`, `mix`, `qa`, `screenplay`, `instruct`, `json` | Text corpus handling that is tied to training; extraction from documents stays in `hmmly-media`. |
 | `hmmly-ml-llm` | `config`, `model`, `checkpoint`, `train`, `generate`, `eval`, `bf16` | Depends on the three above and on `hmmly-ml-artifact`. |

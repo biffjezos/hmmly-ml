@@ -9,8 +9,7 @@ use hmmly_compute::{ComputeBackend, ComputeDevice, DType, DeviceInfo};
 /// Errors from the reference operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpError {
-    /// A slice length does not match the given shape, or a dimension that
-    /// must not be zero is zero.
+    /// A slice length does not match the given shape.
     ShapeMismatch,
     /// A shape product overflows `usize`.
     Overflow,
