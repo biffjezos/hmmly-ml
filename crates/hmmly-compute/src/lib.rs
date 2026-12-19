@@ -6,8 +6,18 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
+mod machine;
+
+pub use machine::{
+    AdapterKind, BackendCaps, DeviceFeature, DeviceLimits, DeviceReport, HostInfo, MachineReport,
+    Reason, ReasonCode, Role,
+};
+
 /// The execution backend selected for a model operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ComputeBackend {
     /// Native CUDA.
     Cuda,
@@ -19,7 +29,8 @@ pub enum ComputeBackend {
 }
 
 /// Numeric data types a device can compute with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DType {
     /// 32-bit float.
     F32,
@@ -54,7 +65,7 @@ impl DeviceRequirements {
 }
 
 /// Stable, model-independent information about an initialized device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
     /// Backend implementing the device.
     pub backend: ComputeBackend,
@@ -108,6 +119,13 @@ pub trait ComputeDevice: Send + Sync {
     fn dtypes(&self) -> &[DType] {
         &[]
     }
+    /// Free device memory in bytes right now, if the device can tell. It
+    /// changes as work runs, so it is a query and not part of
+    /// [`DeviceReport`]; ask just before a run to check that a model fits.
+    /// The default is `None`: unknown is never reported as zero.
+    fn free_memory_bytes(&self) -> Option<u64> {
+        None
+    }
     /// Whether this device is of the required backend. Memory and data types
     /// are checked by the caller (see `dtypes` and `DeviceInfo`).
     fn supports(&self, requirements: DeviceRequirements) -> bool {
@@ -118,6 +136,24 @@ pub trait ComputeDevice: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_that_does_not_know_its_free_memory_says_none() {
+        struct Unknown(DeviceInfo);
+        impl ComputeDevice for Unknown {
+            fn info(&self) -> &DeviceInfo {
+                &self.0
+            }
+        }
+        let device = Unknown(DeviceInfo {
+            backend: ComputeBackend::Cpu,
+            ordinal: 0,
+            name: "test".to_owned(),
+            total_memory_bytes: None,
+        });
+        assert_eq!(device.free_memory_bytes(), None);
+        assert!(device.dtypes().is_empty());
+    }
 
     #[test]
     fn cuda_requirements_are_backend_specific() {
