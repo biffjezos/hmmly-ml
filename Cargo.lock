@@ -477,6 +477,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmmly-ml-llm-tokenizer"
+version = "0.1.0"
+dependencies = [
+ "hmmly-ml-llm-ops",
+]
+
+[[package]]
 name = "hmmly-ml-runtime"
 version = "0.1.0"
 dependencies = [
