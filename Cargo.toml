@@ -22,6 +22,7 @@ edition = "2024"
 rust-version = "1.91"
 publish = false
 
+# hmmly-compute-cublas restates these two tables with unsafe_code = deny; change both in the same commit.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "deny"

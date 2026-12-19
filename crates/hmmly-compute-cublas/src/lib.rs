@@ -79,6 +79,41 @@ fn call_for(a_op: Transpose, b_op: Transpose, shape: MatmulShape) -> Result<Call
     })
 }
 
+/// Validates a product and returns the cuBLAS arguments: the whole set of
+/// preconditions of the `unsafe` call except the context check, which needs
+/// device buffers. Pure, so it runs under Miri.
+///
+/// Refused: any dimension of zero (zero never benchmarks, and a zero
+/// leading dimension must not reach cuBLAS); a size product that overflows;
+/// a buffer length that is not exactly its shape; a dimension beyond cuBLAS's
+/// `int`. When this returns `Ok`, `m`, `n`, `k` and all three leading
+/// dimensions are at least 1 and fit in `i32`.
+fn plan(
+    a_op: Transpose,
+    b_op: Transpose,
+    shape: MatmulShape,
+    a_len: usize,
+    b_len: usize,
+    out_len: usize,
+) -> Result<Call, ComputeError> {
+    let MatmulShape { rows, inner, cols } = shape;
+    if rows == 0 || inner == 0 || cols == 0 {
+        return Err(ComputeError::Unsupported(
+            "a matrix dimension is zero".into(),
+        ));
+    }
+    let overflow = || ComputeError::Unsupported("a matrix size overflows".into());
+    let a_need = rows.checked_mul(inner).ok_or_else(overflow)?;
+    let b_need = inner.checked_mul(cols).ok_or_else(overflow)?;
+    let out_need = rows.checked_mul(cols).ok_or_else(overflow)?;
+    if a_len != a_need || b_len != b_need || out_len != out_need {
+        return Err(ComputeError::Unsupported(
+            "a matrix buffer does not match its shape".into(),
+        ));
+    }
+    call_for(a_op, b_op, shape)
+}
+
 fn operation(op: Transpose) -> cublasOperation_t {
     match op {
         Transpose::No => cublasOperation_t::CUBLAS_OP_N,
@@ -87,8 +122,10 @@ fn operation(op: Transpose) -> cublasOperation_t {
 }
 
 impl CublasGemm {
-    /// Binds cuBLAS to `runtime`'s default stream. `Ok(None)` when the cuBLAS
-    /// library cannot be loaded: the option is then not offered.
+    /// Binds cuBLAS to `runtime`'s default stream. `Ok(None)` when creating
+    /// the handle panics, which is what cudarc does when the cuBLAS library
+    /// cannot be loaded (any panic during this step is treated the same
+    /// way): the option is then not offered.
     pub fn new(runtime: &CudaRuntime) -> Result<Option<Self>, ComputeError> {
         let stream = runtime.default_stream();
         let Ok(created) = guarded("cuBLAS", || CudaBlas::new(stream)) else {
@@ -102,7 +139,10 @@ impl CublasGemm {
     }
 
     /// `out = op(a) * op(b)` in row-major f32 on the device, with the layout
-    /// of [`hmmly_compute_cpu::matmul_f32`]. `out` is overwritten.
+    /// of [`hmmly_compute_cpu::matmul_f32`]. `out` is overwritten. A zero
+    /// dimension, a size overflow, a buffer whose length is not exactly its
+    /// shape, a dimension beyond `i32` and a buffer from another CUDA context
+    /// are all refused before cuBLAS is called (see `plan`).
     pub fn matmul(
         &self,
         a: &CudaSlice<f32>,
@@ -112,16 +152,7 @@ impl CublasGemm {
         shape: MatmulShape,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), ComputeError> {
-        let MatmulShape { rows, inner, cols } = shape;
-        let overflow = || ComputeError::Unsupported("a matrix size overflows".into());
-        let a_len = rows.checked_mul(inner).ok_or_else(overflow)?;
-        let b_len = inner.checked_mul(cols).ok_or_else(overflow)?;
-        let out_len = rows.checked_mul(cols).ok_or_else(overflow)?;
-        if a.len() != a_len || b.len() != b_len || out.len() != out_len {
-            return Err(ComputeError::Unsupported(
-                "a matrix buffer does not match its shape".into(),
-            ));
-        }
+        let call = plan(a_op, b_op, shape, a.len(), b.len(), out.len())?;
         for context in [a.context(), b.context(), out.context()] {
             if !Arc::ptr_eq(context, &self.context) {
                 return Err(ComputeError::Unsupported(
@@ -129,16 +160,12 @@ impl CublasGemm {
                 ));
             }
         }
-        if out_len == 0 {
-            return Ok(());
-        }
-        let call = call_for(a_op, b_op, shape)?;
         self.sgemm(&call, a, b, out)
     }
 
     #[expect(
         unsafe_code,
-        reason = "cudarc's gemm is unsafe; the arguments are checked by `matmul` first"
+        reason = "cudarc's gemm is unsafe; the arguments are checked by `plan` and `matmul` first"
     )]
     fn sgemm(
         &self,
@@ -159,14 +186,16 @@ impl CublasGemm {
             beta: 0.0_f32,
             ldc: call.ld_out,
         };
-        // SAFETY: `matmul` has checked that `a`, `b` and `out` hold exactly
-        // rows*inner, inner*cols and rows*cols elements on this handle's
-        // context; the leading dimensions and m, n, k above are those
+        // SAFETY: `plan` has checked that `a`, `b` and `out` hold exactly
+        // rows*inner, inner*cols and rows*cols elements, and that m, n, k
+        // and all three leading dimensions are at least 1 and fit in `i32`;
+        // `matmul` has checked that all three belong to this handle's
+        // context. The leading dimensions and m, n, k above are those
         // shapes' widths, so cuBLAS reads and writes only inside the three
         // buffers. `out` is a distinct `&mut`, so it does not alias `a` or
         // `b`. beta is 0, so `out` is not read.
         unsafe { self.blas.gemm(config, b, a, out) }
-            .map_err(|error| ComputeError::Initialization(error.to_string()))
+            .map_err(|error| ComputeError::Launch(error.to_string()))
     }
 }
 
@@ -219,17 +248,73 @@ mod tests {
         assert_eq!((call.ld_first, call.ld_second), (4, 2));
     }
 
+    fn planned(
+        rows: usize,
+        inner: usize,
+        cols: usize,
+        lens: [usize; 3],
+    ) -> Result<Call, ComputeError> {
+        let shape = MatmulShape { rows, inner, cols };
+        plan(
+            Transpose::No,
+            Transpose::Yes,
+            shape,
+            lens[0],
+            lens[1],
+            lens[2],
+        )
+    }
+
+    fn refused(result: &Result<Call, ComputeError>, what: &str) -> bool {
+        matches!(result, Err(ComputeError::Unsupported(m)) if m.contains(what))
+    }
+
     #[test]
-    fn a_dimension_beyond_int_range_is_refused() {
-        let huge = MatmulShape {
-            rows: 1,
-            inner: 1,
-            cols: usize::try_from(i32::MAX).unwrap() + 1,
-        };
-        assert!(matches!(
-            call_for(Transpose::No, Transpose::No, huge),
-            Err(ComputeError::Unsupported(_))
-        ));
+    fn a_valid_product_is_planned() {
+        let call = planned(2, 3, 4, [6, 12, 8]).unwrap();
+        assert_eq!(
+            call,
+            call_for(Transpose::No, Transpose::Yes, SHAPE).unwrap()
+        );
+        assert!(call.m >= 1 && call.n >= 1 && call.k >= 1);
+        assert!(call.ld_first >= 1 && call.ld_second >= 1 && call.ld_out >= 1);
+    }
+
+    #[test]
+    fn each_buffer_one_element_too_long_or_too_short_is_refused() {
+        let good = [6, 12, 8];
+        for index in 0..3 {
+            for len in [good[index] - 1, good[index] + 1] {
+                let mut lens = good;
+                lens[index] = len;
+                assert!(
+                    refused(&planned(2, 3, 4, lens), "does not match"),
+                    "buffer {index} with {len} elements"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_size_product_that_overflows_is_refused() {
+        let big = usize::MAX;
+        assert!(refused(&planned(big, 2, 1, [0, 0, 0]), "overflows"));
+        assert!(refused(&planned(1, big, 2, [0, 0, 0]), "overflows"));
+        assert!(refused(&planned(big, 1, 2, [0, 0, 0]), "overflows"));
+    }
+
+    #[test]
+    fn a_dimension_beyond_int_range_is_refused_with_exact_lengths() {
+        let huge = usize::try_from(i32::MAX).unwrap() + 1;
+        let result = planned(1, 1, huge, [1, huge, huge]);
+        assert!(refused(&result, "int range"));
+    }
+
+    #[test]
+    fn a_zero_dimension_is_refused() {
+        assert!(refused(&planned(0, 3, 4, [0, 12, 0]), "is zero"));
+        assert!(refused(&planned(2, 0, 4, [0, 0, 8]), "is zero"));
+        assert!(refused(&planned(2, 3, 0, [6, 0, 0]), "is zero"));
     }
 
     /// A column-major reference `C = op(first) * op(second)` with cuBLAS's
@@ -265,6 +350,9 @@ mod tests {
         out
     }
 
+    // The products of the test data are exact in f32 and each element sums
+    // `inner` terms in ascending order with one accumulator, as `matmul_f32`
+    // does; multiplication is commutative, so `assert_eq` is exact.
     #[test]
     fn the_cublas_arguments_reproduce_the_cpu_product_for_every_flag_pair() {
         let a: Vec<f32> = (0..6u8).map(|i| f32::from(i) * 0.5 - 1.0).collect();
