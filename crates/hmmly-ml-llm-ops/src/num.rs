@@ -1,4 +1,22 @@
-//! Lossless-as-possible integer to float conversion without `as` casts.
+//! Small numeric helpers shared by every module: integer to float conversion
+//! without `as` casts, and fallible buffer allocation.
+
+use hmmly_compute_cpu::OpError;
+
+/// An empty vector with room reserved for `len` elements, or
+/// [`OpError::Allocation`].
+pub(crate) fn reserve(len: usize) -> Result<Vec<f32>, OpError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| OpError::Allocation)?;
+    Ok(v)
+}
+
+/// A vector of `len` zeros, or [`OpError::Allocation`].
+pub(crate) fn zeroed(len: usize) -> Result<Vec<f32>, OpError> {
+    let mut v = reserve(len)?;
+    v.resize(len, 0.0);
+    Ok(v)
+}
 
 /// `n` as an `f32`: exact below 2^24, the nearest representable value above
 /// that, and `u32::MAX` as an `f32` for anything larger than `u32::MAX`.
