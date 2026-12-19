@@ -6,8 +6,9 @@ members = [
     "crates/hmmly-compute-cuda",
     "crates/hmmly-compute-wgpu",
     "crates/hmmly-executor",
-    "crates/hmmly-ml-llm-ops",
     "crates/hmmly-ml-artifact",
+    "crates/hmmly-ml-llm-ops",
+    "crates/hmmly-ml-llm-tokenizer",
     "crates/hmmly-ml-runtime",
     "crates/hmmly-ml-server",
     "crates/hmmly-ml-session",
@@ -38,4 +39,5 @@ async-trait = "0.1"
 hmmly-compute = { path = "crates/hmmly-compute" }
 hmmly-compute-cpu = { path = "crates/hmmly-compute-cpu" }
 hmmly-ml-artifact = { path = "crates/hmmly-ml-artifact" }
+hmmly-ml-llm-ops = { path = "crates/hmmly-ml-llm-ops" }
 hmmly-ml-session = { path = "crates/hmmly-ml-session" }
