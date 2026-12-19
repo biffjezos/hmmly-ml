@@ -1,8 +1,45 @@
-# Backend consolidation plan (revision 2)
+# Backend consolidation plan (revision 3)
 
 Shared by scriptonait, fsd-17, bbn, fahrstuhlmusik and the hmmly-* libraries.
-Revision 2 (2026-12-17) is at the top; the original draft follows unchanged
-below it, and where the two disagree revision 2 wins.
+Revision 3 (2026-12-19) and revision 2 (2026-12-17) are at the top; the
+original draft follows unchanged below them. Where they disagree the newest
+revision wins.
+
+## Revision 3: language-model numerics and tokenizer move into hmmly-ml
+
+Owner decision (2026-12-19): the language-model code of scriptonait's
+`llm-core` belongs to `hmmly-ml`, not to `hmmly-media`. `hmmly-media` is for
+preprocessing of media (for example PDF to text, raw data to WAV); it does not
+hold models, activations or the tokenizer. This replaces the revision 2 rows
+that put `hmmly-text` and `hmmly-ml-llm` in `hmmly-media`.
+
+Names: the crates of this move are `hmmly-ml-llm-*`, in the `hmmly-ml-*`
+family (hosting and running models), with the model crate itself named
+`hmmly-ml-llm` as in revision 2. There is no third prefix.
+
+| Crate (new, in `hmmly-ml`) | Takes from `llm-core` | Notes |
+|---|---|---|
+| `hmmly-ml-llm-ops` | `ops` (norm, RoPE, linear, attention, loss), `rng`, activations | Reference path with analytic backward and gradient checks. No dependencies. First, because every GPU kernel is checked against it. Matrix products call `hmmly-compute-cpu`, there is no second matmul in the workspace. |
+| `hmmly-ml-llm-tokenizer` | `tokenizer` | One tokenizer-kind selector with one encode/decode shape. |
+| `hmmly-ml-llm-data` | `corpus`, `prep`, `mix`, `qa`, `screenplay`, `instruct`, `json` | Text corpus handling that is tied to training; extraction from documents stays in `hmmly-media`. |
+| `hmmly-ml-llm` | `config`, `model`, `checkpoint`, `train`, `generate`, `eval`, `bf16` | Depends on the three above and on `hmmly-ml-artifact`. |
+
+Rules for this move:
+
+- Every crate has zero dependencies unless a gate request adds one. Same
+  lints as every crate, no `allow(`.
+- A move is a series of gate requests, one crate (or part of one) each.
+- Until a project adopts a crate, hmmly-ml holds a second copy of that code.
+  This is a recorded debt: the project (scriptonait) deletes its in-tree copy
+  in the SAME change that adopts the crate, not in a later one.
+- There is no legacy path and no backwards compatibility. A checkpoint stores
+  each model option by its id; a change of the format changes the format
+  version; no reader accepts a checkpoint that lacks a field, and an unknown
+  id is an error.
+- Added with the move: feed-forward activation choice (`swiglu`, `geglu`,
+  `squared_relu`; `swiglu` is only the default for new models); tokenizer
+  kinds (BPE with optional BPE-dropout at training time, unigram LM). CUDA
+  and WGSL kernels follow the reference path.
 
 ## Revision 2: what changes and why
 

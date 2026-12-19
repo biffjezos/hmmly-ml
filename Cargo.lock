@@ -427,6 +427,10 @@ dependencies = [
 [[package]]
 name = "hmmly-compute"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "hmmly-compute-cpu"
@@ -464,6 +468,10 @@ dependencies = [
  "sha2",
  "thiserror",
 ]
+
+[[package]]
+name = "hmmly-ml-llm-ops"
+version = "0.1.0"
 
 [[package]]
 name = "hmmly-ml-runtime"

@@ -6,6 +6,7 @@ members = [
     "crates/hmmly-compute-cuda",
     "crates/hmmly-compute-wgpu",
     "crates/hmmly-executor",
+    "crates/hmmly-ml-llm-ops",
     "crates/hmmly-ml-artifact",
     "crates/hmmly-ml-runtime",
     "crates/hmmly-ml-server",

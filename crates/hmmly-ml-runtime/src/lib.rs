@@ -50,6 +50,9 @@ pub struct Placement {
 }
 
 /// What a runtime really supports. Never advertise a capability that has no implementation.
+///
+/// This says what a model *runtime* implements. `hmmly_compute::MachineReport`
+/// says what a *machine* can run; an application intersects the two.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CapabilityReport {
     /// Where training is implemented.
