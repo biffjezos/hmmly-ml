@@ -2,10 +2,18 @@
 //!
 //! This crate owns CUDA context creation and NVRTC module loading. It holds
 //! no model-specific kernels: runtimes ship their own and compile them here.
-//! Kernels are chosen per GPU generation: a plugin embeds one entry file per
-//! [`GpuClass`] plus shared headers ([`KernelSources`]), and
+//! Kernels are chosen per GPU generation: a plugin embeds one default entry
+//! file per [`GpuClass`] plus shared headers ([`KernelSources`]), and
 //! [`CudaRuntime::compile_kernels`] compiles the entry for the device's class
 //! against its exact compute capability. One build serves every NVIDIA card.
+//!
+//! A plugin may also list several candidate entry files for a class
+//! ([`KernelOption`]). Each option belongs to exactly one class: a newer
+//! class does not inherit an older class's options and gets its default
+//! entry. [`KernelSources::select`] picks one from stored benchmark results
+//! (lowest median among results that match the reference); with no usable
+//! result the default is used. [`CudaRuntime::compile_selected`] compiles
+//! the choice.
 //!
 //! Seeded from scriptonait's `hmmly-compute-cuda` (ee412d26). Differences:
 //! the device reports its data types (`dtypes`), and nothing here ever falls
@@ -22,7 +30,7 @@ use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts};
 use hmmly_compute::{ComputeBackend, ComputeDevice, ComputeError, DType, DeviceInfo};
 
 pub use class::{GpuClass, arch_option};
-pub use source::{KernelSources, SourceFile};
+pub use source::{KernelOption, KernelSources, Selection, SourceFile, TIE_MARGIN};
 
 /// A plugin's kernels compiled for one device.
 pub struct CompiledKernels {
@@ -59,6 +67,46 @@ pub fn compile_ptx_for(
 ) -> Result<(Ptx, GpuClass), ComputeError> {
     let (entry_class, entry) = sources.entry_for(class)?;
     let text = sources.resolve(class)?;
+    compile_text(text, entry, entry_class, (major, minor))
+}
+
+/// Compiles the chosen candidate (see [`KernelSources::select`]) of `class`
+/// for compute capability `major.minor`, or the class's default entry when
+/// `option` is `None`.
+///
+/// The returned class is exactly `class` for an option: options are never
+/// inherited, unlike the default path, which can fall back to an older
+/// class's entry. A set with a bad or duplicate option id is refused before
+/// NVRTC is called.
+pub fn compile_ptx_for_option(
+    sources: &KernelSources,
+    class: GpuClass,
+    capability: (i32, i32),
+    option: Option<&str>,
+) -> Result<(Ptx, GpuClass), ComputeError> {
+    sources.check_option_ids()?;
+    let Some(id) = option else {
+        return compile_ptx_for(sources, class, capability);
+    };
+    let entry = sources
+        .option(class, id)
+        .ok_or_else(|| {
+            ComputeError::Unsupported(format!(
+                "no kernel option {id:?} for the {} class",
+                class.name()
+            ))
+        })?
+        .entry;
+    let text = sources.resolve_option(class, id)?;
+    compile_text(text, entry, class, capability)
+}
+
+fn compile_text(
+    text: String,
+    entry: SourceFile,
+    entry_class: GpuClass,
+    (major, minor): (i32, i32),
+) -> Result<(Ptx, GpuClass), ComputeError> {
     let options = CompileOptions {
         options: vec![arch_option(major, minor)],
         name: Some(entry.name.to_string()),
@@ -163,8 +211,19 @@ impl CudaRuntime {
         &self,
         sources: &KernelSources,
     ) -> Result<CompiledKernels, ComputeError> {
+        self.compile_selected(sources, None)
+    }
+
+    /// Like [`Self::compile_kernels`], but compiles candidate `option` of
+    /// this device's class (see [`KernelSources::select`]); `None` is the
+    /// class's default entry.
+    pub fn compile_selected(
+        &self,
+        sources: &KernelSources,
+        option: Option<&str>,
+    ) -> Result<CompiledKernels, ComputeError> {
         let class = self.class()?;
-        let (ptx, entry_class) = compile_ptx_for(sources, class, self.capability)?;
+        let (ptx, entry_class) = compile_ptx_for_option(sources, class, self.capability, option)?;
         let module = self
             .context
             .load_module(ptx)
@@ -201,6 +260,41 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_option_id_is_refused_before_nvrtc() {
+        const A: SourceFile = SourceFile {
+            name: "a.cu",
+            text: "int a;",
+        };
+        const B: SourceFile = SourceFile {
+            name: "b.cu",
+            text: "int b;",
+        };
+        const DUPLICATE: KernelSources = KernelSources {
+            entries: &[(GpuClass::Pascal, A)],
+            options: &[
+                KernelOption {
+                    id: "same",
+                    class: GpuClass::Pascal,
+                    entry: A,
+                },
+                KernelOption {
+                    id: "same",
+                    class: GpuClass::Pascal,
+                    entry: B,
+                },
+            ],
+            headers: &[],
+        };
+        for option in [Some("same"), None] {
+            let refused = compile_ptx_for_option(&DUPLICATE, GpuClass::Pascal, (6, 1), option);
+            assert!(
+                matches!(&refused, Err(ComputeError::Unsupported(m)) if m.contains("duplicate")),
+                "refused as a bad set, not as a compile or a loader error"
+            );
+        }
+    }
+
+    #[test]
     fn a_panic_in_the_library_loader_becomes_an_initialization_error() {
         let result: Result<(), _> = guarded("CUDA driver", || panic!("no libcuda"));
         assert!(matches!(result, Err(ComputeError::Initialization(_))));
@@ -222,6 +316,7 @@ mod tests {
         let runtime = CudaRuntime::new(0).expect("CUDA device 0");
         let sources = KernelSources {
             entries: &[(GpuClass::Pascal, SMOKE)],
+            options: &[],
             headers: &[],
         };
         let compiled = runtime

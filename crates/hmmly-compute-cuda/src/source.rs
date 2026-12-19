@@ -1,14 +1,15 @@
 //! Multi-file CUDA sources, resolved to one translation unit for NVRTC.
 //!
-//! A model plugin ships one entry file per [`GpuClass`] and a set of shared
-//! headers. Entry files pull in headers with `#include "name.cuh"`; this
+//! A model plugin ships one default entry file per [`GpuClass`], optionally
+//! several candidate entry files per class ([`KernelOption`]), and a set of
+//! shared headers. Entry files pull in headers with `#include "name.cuh"`; this
 //! module expands those includes from the embedded set, each header at most
 //! once, so no file-system include path is needed at run time.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use hmmly_compute::ComputeError;
+use hmmly_compute::{BenchResult, ComputeBackend, ComputeError, MAX_ID_BYTES, is_valid_id};
 
 use crate::class::GpuClass;
 
@@ -21,14 +22,51 @@ pub struct SourceFile {
     pub text: &'static str,
 }
 
+/// A later-listed option replaces the current best only if its median time
+/// is more than this fraction lower (2%); closer results keep the earlier
+/// one, so the choice does not flap between runs.
+pub const TIE_MARGIN: f64 = 0.02;
+
+/// One candidate entry file for one class (for example a Pascal GEMM with a
+/// 64x64 tile and 4x4 work per thread). Which candidate is fastest on a
+/// device is not decided here: it is measured with a
+/// [`hmmly_compute::Benchmark`] and chosen by [`KernelSources::select`].
+#[derive(Debug, Clone, Copy)]
+pub struct KernelOption {
+    /// A stable id that satisfies [`hmmly_compute::is_valid_id`]
+    /// (lower-case letters, digits and `_`, at most [`MAX_ID_BYTES`] bytes),
+    /// unique within its class. Benchmark
+    /// results name an option by this id.
+    pub id: &'static str,
+    /// The class the candidate is written for (exactly this class).
+    pub class: GpuClass,
+    /// The candidate's entry file.
+    pub entry: SourceFile,
+}
+
 /// A plugin's kernels: one entry per class it supports and the headers they
 /// include. A class with no entry of its own uses the nearest older class's.
+///
+/// `entries` is the **default**: what runs when no benchmark result picks
+/// an option. `options` are the extra candidates per class.
 #[derive(Debug, Clone, Copy)]
 pub struct KernelSources {
-    /// One entry file per supported class.
+    /// One default entry file per supported class.
     pub entries: &'static [(GpuClass, SourceFile)],
-    /// Shared headers the entries include.
+    /// Candidate entry files per class, in a fixed order (the order breaks
+    /// ties). May be empty.
+    pub options: &'static [KernelOption],
+    /// Shared headers the entries and options include.
     pub headers: &'static [SourceFile],
+}
+
+/// What [`KernelSources::select`] chose.
+#[derive(Debug, Clone, Copy)]
+pub struct Selection {
+    /// The chosen option's id, or `None` for the class's default entry.
+    pub option: Option<&'static str>,
+    /// The entry file to compile.
+    pub entry: SourceFile,
 }
 
 impl KernelSources {
@@ -47,9 +85,130 @@ impl KernelSources {
             })
     }
 
-    /// The single translation unit NVRTC compiles for `class`.
+    /// The single translation unit NVRTC compiles for `class`: its default
+    /// entry.
     pub fn resolve(&self, class: GpuClass) -> Result<String, ComputeError> {
         let (_, entry) = self.entry_for(class)?;
+        self.resolve_entry(entry)
+    }
+
+    /// The candidates written for exactly `class`, in their listed order.
+    pub fn options_for(&self, class: GpuClass) -> impl Iterator<Item = &KernelOption> {
+        self.options.iter().filter(move |o| o.class == class)
+    }
+
+    /// The candidate `id` of exactly `class`.
+    #[must_use]
+    pub fn option(&self, class: GpuClass, id: &str) -> Option<&KernelOption> {
+        self.options_for(class).find(|o| o.id == id)
+    }
+
+    /// The translation unit for candidate `id` of `class`.
+    pub fn resolve_option(&self, class: GpuClass, id: &str) -> Result<String, ComputeError> {
+        let option = self.option(class, id).ok_or_else(|| {
+            ComputeError::Unsupported(format!(
+                "no kernel option {id:?} for the {} class",
+                class.name()
+            ))
+        })?;
+        self.resolve_entry(option.entry)
+    }
+
+    /// Checks only the option ids: each satisfies
+    /// [`hmmly_compute::is_valid_id`] and is unique within its class.
+    /// [`Self::select`] and `compile_ptx_for_option` call this first, so a
+    /// set with a bad or duplicate id is refused before anything is chosen
+    /// or compiled.
+    pub fn check_option_ids(&self) -> Result<(), ComputeError> {
+        let bad = |message: String| Err(ComputeError::Unsupported(message));
+        for (index, option) in self.options.iter().enumerate() {
+            let id = option.id;
+            if !is_valid_id(id) {
+                return bad(format!(
+                    "bad kernel option id {id:?} (1 to {MAX_ID_BYTES} bytes of a-z, 0-9, _)"
+                ));
+            }
+            if self.options[..index]
+                .iter()
+                .any(|other| other.class == option.class && other.id == id)
+            {
+                return bad(format!(
+                    "duplicate kernel option {id:?} for the {} class",
+                    option.class.name()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the whole set before anything is compiled: the option ids
+    /// ([`Self::check_option_ids`]) and that every default and candidate
+    /// entry resolves (its includes exist and do not cycle).
+    pub fn validate(&self) -> Result<(), ComputeError> {
+        self.check_option_ids()?;
+        for option in self.options {
+            self.resolve_entry(option.entry)?;
+        }
+        for (_, entry) in self.entries {
+            self.resolve_entry(*entry)?;
+        }
+        Ok(())
+    }
+
+    /// Chooses the entry for `class` from stored benchmark results.
+    ///
+    /// A result counts only if it is for this `benchmark` and exactly this
+    /// `shape`, was measured on a CUDA device of this class, names a listed
+    /// option of the class, and passes [`BenchResult::within`] `tolerance`
+    /// (so unchecked or invalid results never count). Among those the
+    /// lowest median time wins, but a later-listed option must beat the
+    /// current best by more than [`TIE_MARGIN`] (2%); otherwise the
+    /// earlier-listed one stays. With no qualifying result the class's
+    /// default entry is chosen. A set with a bad or duplicate option id is
+    /// refused ([`Self::check_option_ids`]).
+    pub fn select(
+        &self,
+        class: GpuClass,
+        benchmark: &str,
+        shape: &[u64],
+        results: &[BenchResult],
+        tolerance: f64,
+    ) -> Result<Selection, ComputeError> {
+        self.check_option_ids()?;
+        let mut best: Option<(&KernelOption, f64)> = None;
+        for option in self.options_for(class) {
+            let fastest = results
+                .iter()
+                .filter(|r| {
+                    r.benchmark == benchmark
+                        && r.shape == shape
+                        && r.option == option.id
+                        && r.device.backend == ComputeBackend::Cuda
+                        && r.gpu_class.as_deref() == Some(class.name())
+                        && r.within(tolerance)
+                })
+                .map(|r| r.median_ms)
+                .min_by(f64::total_cmp);
+            if let Some(ms) = fastest
+                && best.is_none_or(|(_, best_ms)| ms < best_ms * (1.0 - TIE_MARGIN))
+            {
+                best = Some((option, ms));
+            }
+        }
+        if let Some((option, _)) = best {
+            return Ok(Selection {
+                option: Some(option.id),
+                entry: option.entry,
+            });
+        }
+        let (_, entry) = self.entry_for(class)?;
+        Ok(Selection {
+            option: None,
+            entry,
+        })
+    }
+
+    fn resolve_entry(&self, entry: SourceFile) -> Result<String, ComputeError> {
         let mut out = String::new();
         let mut included = HashSet::new();
         let mut stack = Vec::new();
@@ -133,6 +292,7 @@ mod tests {
     };
     const SOURCES: KernelSources = KernelSources {
         entries: &[(GpuClass::Pascal, OLD), (GpuClass::Ampere, NEW)],
+        options: &[],
         headers: &[COMMON, MATH],
     };
 
@@ -152,6 +312,7 @@ mod tests {
         );
         let only_new = KernelSources {
             entries: &[(GpuClass::Ampere, NEW)],
+            options: &[],
             headers: &[COMMON, MATH],
         };
         assert!(only_new.entry_for(GpuClass::Turing).is_err());
@@ -186,6 +347,7 @@ mod tests {
         };
         let missing = KernelSources {
             entries: &[(GpuClass::Pascal, MISSING)],
+            options: &[],
             headers: &[],
         };
         assert!(
@@ -198,6 +360,7 @@ mod tests {
 
         let cyclic = KernelSources {
             entries: &[(GpuClass::Pascal, ENTRY)],
+            options: &[],
             headers: &[A, B],
         };
         assert!(
@@ -207,5 +370,294 @@ mod tests {
                 .to_string()
                 .contains("cycle")
         );
+    }
+
+    const PASCAL_A: SourceFile = SourceFile {
+        name: "gemm_a.cu",
+        text: "#include \"common.cuh\"\nint gemm_a;\n",
+    };
+    const PASCAL_B: SourceFile = SourceFile {
+        name: "gemm_b.cu",
+        text: "#include \"common.cuh\"\nint gemm_b;\n",
+    };
+    const WITH_OPTIONS: KernelSources = KernelSources {
+        entries: &[(GpuClass::Pascal, OLD), (GpuClass::Ampere, NEW)],
+        options: &[
+            KernelOption {
+                id: "tile_64x64",
+                class: GpuClass::Pascal,
+                entry: PASCAL_A,
+            },
+            KernelOption {
+                id: "tile_128x64",
+                class: GpuClass::Pascal,
+                entry: PASCAL_B,
+            },
+        ],
+        headers: &[COMMON, MATH],
+    };
+
+    fn bench(option: &str, class: &str, ms: f64, parity: Option<f64>) -> BenchResult {
+        use hmmly_compute::{DeviceInfo, Throughput};
+        BenchResult {
+            benchmark: "gemm_f32".to_owned(),
+            option: option.to_owned(),
+            device: DeviceInfo {
+                backend: ComputeBackend::Cuda,
+                ordinal: 0,
+                name: "GTX 1080".to_owned(),
+                total_memory_bytes: None,
+            },
+            gpu_class: Some(class.to_owned()),
+            shape: vec![1024, 1024, 1024],
+            median_ms: ms,
+            throughput: Throughput::Gflops(1.0),
+            parity_error: parity,
+        }
+    }
+
+    fn pick(results: &[BenchResult]) -> Option<&'static str> {
+        WITH_OPTIONS
+            .select(
+                GpuClass::Pascal,
+                "gemm_f32",
+                &[1024, 1024, 1024],
+                results,
+                1e-4,
+            )
+            .unwrap()
+            .option
+    }
+
+    #[test]
+    fn the_default_entry_is_chosen_without_a_qualifying_result() {
+        assert_eq!(pick(&[]), None);
+        let chosen = WITH_OPTIONS
+            .select(GpuClass::Pascal, "gemm_f32", &[1024, 1024, 1024], &[], 1e-4)
+            .unwrap();
+        assert_eq!(chosen.entry.name, "old.cu", "the class's default entry");
+        // A class with options but no result, and a newer class with none.
+        assert_eq!(
+            WITH_OPTIONS
+                .select(GpuClass::Hopper, "gemm_f32", &[1], &[], 1e-4)
+                .unwrap()
+                .entry
+                .name,
+            "new.cu"
+        );
+    }
+
+    #[test]
+    fn the_fastest_checked_option_wins_and_ties_go_to_the_first_listed() {
+        let results = [
+            bench("tile_64x64", "pascal", 3.0, Some(1e-6)),
+            bench("tile_128x64", "pascal", 2.0, Some(1e-6)),
+        ];
+        assert_eq!(pick(&results), Some("tile_128x64"));
+        let tie = [
+            bench("tile_128x64", "pascal", 2.0, Some(1e-6)),
+            bench("tile_64x64", "pascal", 2.0, Some(1e-6)),
+        ];
+        assert_eq!(pick(&tie), Some("tile_64x64"), "first listed option");
+        let twice = [
+            bench("tile_64x64", "pascal", 5.0, Some(1e-6)),
+            bench("tile_64x64", "pascal", 1.5, Some(1e-6)),
+            bench("tile_128x64", "pascal", 2.0, Some(1e-6)),
+        ];
+        assert_eq!(pick(&twice), Some("tile_64x64"), "best run of an option");
+        let chosen = WITH_OPTIONS
+            .select(
+                GpuClass::Pascal,
+                "gemm_f32",
+                &[1024, 1024, 1024],
+                &results,
+                1e-4,
+            )
+            .unwrap();
+        assert_eq!(chosen.entry.name, "gemm_b.cu");
+    }
+
+    #[test]
+    fn results_that_do_not_qualify_never_win() {
+        let fast = |option: &str| bench(option, "pascal", 0.5, Some(1e-6));
+        let mut wrong_shape = fast("tile_128x64");
+        wrong_shape.shape = vec![512, 512, 512];
+        let mut wrong_benchmark = fast("tile_128x64");
+        wrong_benchmark.benchmark = "attention".to_owned();
+        let mut wrong_backend = fast("tile_128x64");
+        wrong_backend.device.backend = ComputeBackend::Wgpu;
+        let mut no_class = fast("tile_128x64");
+        no_class.gpu_class = None;
+        let results = [
+            bench("tile_128x64", "pascal", 0.5, None),
+            bench("tile_128x64", "pascal", 0.5, Some(1.0)),
+            bench("tile_128x64", "pascal", 0.0, Some(1e-6)),
+            bench("tile_128x64", "volta", 0.5, Some(1e-6)),
+            bench("not_listed", "pascal", 0.5, Some(1e-6)),
+            wrong_shape,
+            wrong_benchmark,
+            wrong_backend,
+            no_class,
+            bench("tile_64x64", "pascal", 9.0, Some(1e-6)),
+        ];
+        assert_eq!(
+            pick(&results),
+            Some("tile_64x64"),
+            "only the checked, valid, matching result counts"
+        );
+    }
+
+    #[test]
+    fn options_are_resolved_and_validated() {
+        WITH_OPTIONS.validate().unwrap();
+        assert!(
+            WITH_OPTIONS
+                .resolve_option(GpuClass::Pascal, "tile_64x64")
+                .unwrap()
+                .contains("int gemm_a;")
+        );
+        assert!(
+            WITH_OPTIONS
+                .resolve_option(GpuClass::Pascal, "nope")
+                .is_err()
+        );
+        assert!(
+            WITH_OPTIONS
+                .resolve_option(GpuClass::Volta, "tile_64x64")
+                .is_err(),
+            "an option belongs to exactly its class"
+        );
+        assert_eq!(WITH_OPTIONS.options_for(GpuClass::Pascal).count(), 2);
+        assert_eq!(WITH_OPTIONS.options_for(GpuClass::Ampere).count(), 0);
+    }
+
+    #[test]
+    fn bad_option_sets_are_refused() {
+        const TWO_CLASSES: KernelSources = KernelSources {
+            entries: &[(GpuClass::Pascal, OLD)],
+            options: &[
+                KernelOption {
+                    id: "same",
+                    class: GpuClass::Pascal,
+                    entry: PASCAL_A,
+                },
+                KernelOption {
+                    id: "same",
+                    class: GpuClass::Volta,
+                    entry: PASCAL_B,
+                },
+            ],
+            headers: &[COMMON],
+        };
+        const BAD_ID: KernelSources = KernelSources {
+            entries: &[(GpuClass::Pascal, OLD)],
+            options: &[KernelOption {
+                id: "Tile-64",
+                class: GpuClass::Pascal,
+                entry: PASCAL_A,
+            }],
+            headers: &[COMMON],
+        };
+        const EMPTY_ID: KernelSources = KernelSources {
+            entries: &[(GpuClass::Pascal, OLD)],
+            options: &[KernelOption {
+                id: "",
+                class: GpuClass::Pascal,
+                entry: PASCAL_A,
+            }],
+            headers: &[COMMON],
+        };
+        const DUPLICATE: KernelSources = KernelSources {
+            entries: &[(GpuClass::Pascal, OLD)],
+            options: &[
+                KernelOption {
+                    id: "same",
+                    class: GpuClass::Pascal,
+                    entry: PASCAL_A,
+                },
+                KernelOption {
+                    id: "same",
+                    class: GpuClass::Pascal,
+                    entry: PASCAL_B,
+                },
+            ],
+            headers: &[COMMON],
+        };
+        const MISSING_HEADER: KernelSources = KernelSources {
+            entries: &[(GpuClass::Pascal, OLD)],
+            options: &[KernelOption {
+                id: "needs_math",
+                class: GpuClass::Pascal,
+                entry: NEW,
+            }],
+            headers: &[COMMON],
+        };
+        for sources in [BAD_ID, EMPTY_ID, DUPLICATE, MISSING_HEADER] {
+            assert!(sources.validate().is_err());
+        }
+        // The same id in two classes is fine.
+        assert!(TWO_CLASSES.validate().is_ok());
+    }
+
+    #[test]
+    fn results_within_two_percent_keep_the_earlier_listed_option() {
+        // tile_64x64 is listed first.
+        let close = [
+            bench("tile_64x64", "pascal", 2.0, Some(1e-6)),
+            bench("tile_128x64", "pascal", 1.97, Some(1e-6)),
+        ];
+        assert_eq!(pick(&close), Some("tile_64x64"), "1.5% faster is a tie");
+        let clear = [
+            bench("tile_64x64", "pascal", 2.0, Some(1e-6)),
+            bench("tile_128x64", "pascal", 1.9, Some(1e-6)),
+        ];
+        assert_eq!(pick(&clear), Some("tile_128x64"), "5% faster wins");
+        let swapped = [
+            bench("tile_128x64", "pascal", 1.97, Some(1e-6)),
+            bench("tile_64x64", "pascal", 2.0, Some(1e-6)),
+        ];
+        assert_eq!(
+            pick(&swapped),
+            Some("tile_64x64"),
+            "listing order, not result order"
+        );
+    }
+
+    #[test]
+    fn selection_refuses_a_set_with_a_duplicate_or_bad_id() {
+        const DUPLICATE: KernelSources = KernelSources {
+            entries: &[(GpuClass::Pascal, OLD)],
+            options: &[
+                KernelOption {
+                    id: "same",
+                    class: GpuClass::Pascal,
+                    entry: PASCAL_A,
+                },
+                KernelOption {
+                    id: "same",
+                    class: GpuClass::Pascal,
+                    entry: PASCAL_B,
+                },
+            ],
+            headers: &[COMMON],
+        };
+        const BAD_ID: KernelSources = KernelSources {
+            entries: &[(GpuClass::Pascal, OLD)],
+            options: &[KernelOption {
+                id: "Tile-64",
+                class: GpuClass::Pascal,
+                entry: PASCAL_A,
+            }],
+            headers: &[COMMON],
+        };
+        for sources in [DUPLICATE, BAD_ID] {
+            assert!(
+                sources
+                    .select(GpuClass::Pascal, "gemm_f32", &[1], &[], 1e-4)
+                    .is_err()
+            );
+            assert!(sources.check_option_ids().is_err());
+        }
+        assert!(WITH_OPTIONS.check_option_ids().is_ok());
     }
 }
