@@ -1,10 +1,15 @@
 //! Splitting text into chunks that no token may span.
 
+/// Longest word chunk, in bytes, leading space included. A longer run of
+/// letters is split every `MAX_WORD_BYTES` bytes, which bounds the work of
+/// encoding any one chunk (it is quadratic in the chunk length).
+pub const MAX_WORD_BYTES: usize = 128;
+
 /// Split `text` into chunks; learned tokens never cross a chunk boundary.
 ///
 /// Without this, BPE happily learns one token for `". He said"`, which wastes
 /// vocabulary on phrases that appear in one context only. The chunks are "a
-/// word with at most one leading space", "a run of at most three digits", "a
+/// word with at most one leading space (at most `MAX_WORD_BYTES` bytes)", "a run of at most three digits", "a
 /// run of whitespace (at most 32 bytes)" and "a run of at most eight
 /// punctuation or non-ASCII characters".
 ///
@@ -23,13 +28,14 @@ pub fn pretokenize(text: &str) -> Vec<&str> {
     while i < bytes.len() {
         let start = i;
         let b = bytes[i];
+        let word_stop = (start + MAX_WORD_BYTES).min(bytes.len());
         if b == b' ' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            while i < word_stop && bytes[i].is_ascii_alphabetic() {
                 i += 1;
             }
         } else if b.is_ascii_alphabetic() {
-            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            while i < word_stop && bytes[i].is_ascii_alphabetic() {
                 i += 1;
             }
         } else if b.is_ascii_digit() {
@@ -61,7 +67,7 @@ pub fn pretokenize(text: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::pretokenize;
+    use super::{MAX_WORD_BYTES, pretokenize};
 
     #[test]
     fn keeps_indentation_as_its_own_chunk() {
@@ -80,6 +86,21 @@ mod tests {
         let s = "INT. CAVE - DAY\n\n  He said: \"42 shadows\", then left.\u{1f980}\n";
         assert_eq!(pretokenize(s).concat(), s);
         assert!(pretokenize("").is_empty());
+    }
+
+    #[test]
+    fn a_long_letter_run_is_split_into_bounded_chunks() {
+        let run = "a".repeat(if cfg!(miri) { 1_000 } else { 100_000 });
+        let chunks = pretokenize(&run);
+        assert_eq!(chunks.concat(), run);
+        assert!(chunks.iter().all(|c| c.len() <= MAX_WORD_BYTES));
+        assert_eq!(chunks[0].len(), MAX_WORD_BYTES);
+        // The leading space counts towards the limit.
+        let spaced = format!(" {}", "b".repeat(300));
+        let chunks = pretokenize(&spaced);
+        assert_eq!(chunks.concat(), spaced);
+        assert_eq!(chunks[0].len(), MAX_WORD_BYTES);
+        assert!(chunks.iter().all(|c| c.len() <= MAX_WORD_BYTES));
     }
 
     #[test]

@@ -21,6 +21,11 @@
 //!   264..     learned tokens, in the order they were learned
 //! ```
 //!
+//! Input is split into chunks first ([`pretokenize`]) and no token spans two
+//! chunks. A run of letters is cut every [`MAX_WORD_BYTES`] bytes, which bounds
+//! the (quadratic) encoding work per chunk, so a long string of letters cannot
+//! stall a thread.
+//!
 //! Failure policy: bad input is an error, never a silently different result.
 //! A vocabulary above [`MAX_VOCAB_SIZE`], a dropout probability outside
 //! `0..=1`, an id the vocabulary does not have and any malformed file are all
@@ -42,7 +47,7 @@ mod pretokenize;
 mod serial;
 mod unigram;
 
-pub use pretokenize::pretokenize;
+pub use pretokenize::{MAX_WORD_BYTES, pretokenize};
 
 /// Padding (reserved so a batch-padding implementation need not renumber).
 pub const PAD: u32 = 256;
@@ -425,6 +430,22 @@ mod tests {
             "hi"
         );
         assert_eq!(wrap_with_boundaries(&[7]), vec![BOS, 7, EOS]);
+    }
+
+    #[test]
+    fn a_huge_letter_run_encodes_and_round_trips_in_the_normal_test_run() {
+        let run = "ab".repeat(if cfg!(miri) { 500 } else { 50_000 });
+        for kind in KINDS {
+            let t = shared(kind);
+            assert_eq!(t.decode(&plain(t, &run)).unwrap(), run, "{kind:?}");
+        }
+        let t = shared(TokenizerKind::Bpe);
+        let mut rng = Rng::seed_from_u64(5);
+        let mut mode = Encoding::Dropout {
+            probability: 0.2,
+            rng: &mut rng,
+        };
+        assert_eq!(t.decode(&t.encode(&run, &mut mode).unwrap()).unwrap(), run);
     }
 
     #[test]
