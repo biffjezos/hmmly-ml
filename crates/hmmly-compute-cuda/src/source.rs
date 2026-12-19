@@ -175,6 +175,30 @@ impl KernelSources {
         tolerance: f64,
     ) -> Result<Selection, ComputeError> {
         self.check_option_ids()?;
+        if let Some((option, _)) = self.best_option(class, benchmark, shape, results, tolerance) {
+            return Ok(Selection {
+                option: Some(option.id),
+                entry: option.entry,
+            });
+        }
+        let (_, entry) = self.entry_for(class)?;
+        Ok(Selection {
+            option: None,
+            entry,
+        })
+    }
+
+    /// The option [`Self::select`] would choose for one shape, with its
+    /// median time; `None` when no result qualifies. The ids must have been
+    /// checked by the caller.
+    fn best_option(
+        &self,
+        class: GpuClass,
+        benchmark: &str,
+        shape: &[u64],
+        results: &[BenchResult],
+        tolerance: f64,
+    ) -> Option<(&KernelOption, f64)> {
         let mut best: Option<(&KernelOption, f64)> = None;
         for option in self.options_for(class) {
             let fastest = results
@@ -195,17 +219,57 @@ impl KernelSources {
                 best = Some((option, ms));
             }
         }
-        if let Some((option, _)) = best {
-            return Ok(Selection {
-                option: Some(option.id),
-                entry: option.entry,
-            });
+        best
+    }
+
+    /// The one option to use for `benchmark` across every shape that was
+    /// measured: the option [`Self::select`] picks on the most shapes. Ties
+    /// go to the lower total median time over the shapes it won, then to the
+    /// earlier-listed option. `None` when no option qualifies on any shape
+    /// (the class's default entry is then used).
+    ///
+    /// The shapes are the distinct shapes of the `benchmark` results; each is
+    /// decided by [`Self::select`]'s rule (same class, backend, tolerance and
+    /// [`TIE_MARGIN`]). Data only: nothing is run.
+    pub fn chosen_option(
+        &self,
+        class: GpuClass,
+        benchmark: &str,
+        results: &[BenchResult],
+        tolerance: f64,
+    ) -> Result<Option<&'static str>, ComputeError> {
+        self.check_option_ids()?;
+        let mut shapes: Vec<&[u64]> = results
+            .iter()
+            .filter(|r| r.benchmark == benchmark)
+            .map(|r| r.shape.as_slice())
+            .collect();
+        shapes.sort_unstable();
+        shapes.dedup();
+        // (id, shapes won, total median over them), in listed order.
+        let mut tally: Vec<(&'static str, usize, f64)> = self
+            .options_for(class)
+            .map(|option| (option.id, 0, 0.0))
+            .collect();
+        for shape in shapes {
+            if let Some((option, ms)) =
+                self.best_option(class, benchmark, shape, results, tolerance)
+                && let Some(entry) = tally.iter_mut().find(|(id, _, _)| *id == option.id)
+            {
+                entry.1 += 1;
+                entry.2 += ms;
+            }
         }
-        let (_, entry) = self.entry_for(class)?;
-        Ok(Selection {
-            option: None,
-            entry,
-        })
+        let mut winner: Option<(&'static str, usize, f64)> = None;
+        for entry in tally.into_iter().filter(|&(_, won, _)| won > 0) {
+            let better = winner.is_none_or(|(_, won, total)| {
+                entry.1 > won || (entry.1 == won && entry.2.total_cmp(&total).is_lt())
+            });
+            if better {
+                winner = Some(entry);
+            }
+        }
+        Ok(winner.map(|(id, _, _)| id))
     }
 
     fn resolve_entry(&self, entry: SourceFile) -> Result<String, ComputeError> {
@@ -475,6 +539,98 @@ mod tests {
             )
             .unwrap();
         assert_eq!(chosen.entry.name, "gemm_b.cu");
+    }
+
+    fn bench_at(option: &str, shape: &[u64], ms: f64) -> BenchResult {
+        let mut result = bench(option, "pascal", ms, Some(1e-6));
+        result.shape = shape.to_vec();
+        result
+    }
+
+    fn chosen(results: &[BenchResult]) -> Option<&'static str> {
+        WITH_OPTIONS
+            .chosen_option(GpuClass::Pascal, "gemm_f32", results, 1e-4)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_option_that_wins_most_shapes_is_chosen_across_shapes() {
+        // tile_128x64 wins two small shapes, tile_64x64 wins the big one.
+        let results = [
+            bench_at("tile_64x64", &[64], 2.0),
+            bench_at("tile_128x64", &[64], 1.0),
+            bench_at("tile_64x64", &[128], 2.0),
+            bench_at("tile_128x64", &[128], 1.0),
+            bench_at("tile_64x64", &[4096], 10.0),
+            bench_at("tile_128x64", &[4096], 20.0),
+        ];
+        assert_eq!(chosen(&results), Some("tile_128x64"));
+    }
+
+    #[test]
+    fn a_tie_on_shapes_won_goes_to_the_lower_total_median() {
+        // One shape each; tile_128x64 wins with 3 ms, tile_64x64 with 1.5 ms.
+        let results = [
+            bench_at("tile_64x64", &[1], 1.5),
+            bench_at("tile_128x64", &[1], 9.0),
+            bench_at("tile_64x64", &[2], 9.0),
+            bench_at("tile_128x64", &[2], 3.0),
+        ];
+        assert_eq!(chosen(&results), Some("tile_64x64"));
+        // Equal totals fall back to the first listed option.
+        let equal = [
+            bench_at("tile_128x64", &[1], 2.0),
+            bench_at("tile_64x64", &[2], 2.0),
+        ];
+        assert_eq!(chosen(&equal), Some("tile_64x64"));
+    }
+
+    #[test]
+    fn no_qualifying_result_means_no_choice() {
+        assert_eq!(chosen(&[]), None);
+        let unchecked = [
+            bench("tile_64x64", "pascal", 1.0, None),
+            bench("tile_128x64", "pascal", 1.0, Some(1.0)),
+            bench("tile_64x64", "volta", 1.0, Some(1e-6)),
+        ];
+        assert_eq!(chosen(&unchecked), None);
+        let other = [bench_at("tile_64x64", &[1], 1.0)];
+        assert_eq!(
+            WITH_OPTIONS
+                .chosen_option(GpuClass::Pascal, "attention", &other, 1e-4)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_per_shape_two_percent_rule_applies_in_every_shape() {
+        // A later-listed option that is only 1% faster does not win the shape.
+        let results = [
+            bench_at("tile_64x64", &[1], 2.0),
+            bench_at("tile_128x64", &[1], 1.98),
+        ];
+        assert_eq!(chosen(&results), Some("tile_64x64"));
+    }
+
+    #[test]
+    fn a_set_with_bad_option_ids_is_refused() {
+        const BAD: KernelSources = KernelSources {
+            entries: WITH_OPTIONS.entries,
+            options: &[KernelOption {
+                id: "Bad Id",
+                class: GpuClass::Pascal,
+                entry: SourceFile {
+                    name: "a.cu",
+                    text: "int a;",
+                },
+            }],
+            headers: &[],
+        };
+        assert!(
+            BAD.chosen_option(GpuClass::Pascal, "gemm_f32", &[], 1e-4)
+                .is_err()
+        );
     }
 
     #[test]
