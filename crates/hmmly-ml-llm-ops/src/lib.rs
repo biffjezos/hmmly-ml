@@ -12,13 +12,19 @@
 //! Conventions: sequences are row-major `[rows, dim]`; no batch dimension.
 
 mod activation;
+mod attention;
 mod linear;
 mod loss;
 mod num;
 mod rng;
 mod rope;
+mod softmax;
 
 pub use activation::{Activation, ActivationError, ActivationGrad, rmsnorm_bwd, rmsnorm_fwd};
+pub use attention::{
+    AttentionGrad, AttentionShape, HeadLayout, attention_bwd, attention_fwd, attention_step,
+    band_width,
+};
 pub use hmmly_compute_cpu::OpError;
 pub use linear::{linear_bwd, linear_fwd};
 pub use loss::{LossError, argmax, cross_entropy, distill_loss};

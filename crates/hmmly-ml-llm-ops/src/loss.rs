@@ -6,6 +6,7 @@ use std::fmt;
 use hmmly_compute_cpu::OpError;
 
 use crate::num::{reserve, usize_to_f32, zeroed};
+use crate::softmax::softmax_in_place;
 
 /// Why a loss call was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,10 +91,6 @@ fn check_targets(targets: &[u32], t_len: usize, vocab: usize) -> Result<(), Loss
     Ok(())
 }
 
-fn row_max(row: &[f32]) -> f32 {
-    row.iter().copied().fold(f32::NEG_INFINITY, f32::max)
-}
-
 /// Mean cross-entropy over `t_len` rows plus its gradient with respect to the
 /// logits (already divided by `t_len`, ready to use as `d_logits`).
 ///
@@ -102,6 +99,8 @@ fn row_max(row: &[f32]) -> f32 {
 /// `t_len * vocab` long, `targets` is not `t_len` long, a product overflows or
 /// the gradient cannot be allocated; [`LossError::TargetOutOfRange`] for a
 /// target that is not below `vocab`. Nothing is allocated before the checks.
+/// Logits must be finite: a `+inf` or NaN logit gives a NaN loss (garbage in,
+/// NaN out).
 pub fn cross_entropy(
     logits: &[f32],
     targets: &[u32],
@@ -120,17 +119,11 @@ pub fn cross_entropy(
         .enumerate()
     {
         let target = usize::try_from(target).map_err(|_| LossError::TargetOutOfRange { row: t })?;
-        let max = row_max(row);
-        let mut sum = 0.0f32;
-        // `d_row` holds the exponentials until the sum is known.
-        for (d, &v) in d_row.iter_mut().zip(row) {
-            *d = (v - max).exp();
-            sum += *d;
-        }
+        d_row.copy_from_slice(row);
+        let (max, sum) = softmax_in_place(d_row, 1.0);
         total_loss += sum.ln() + max - row[target];
         for (i, d) in d_row.iter_mut().enumerate() {
-            let p = *d / sum;
-            *d = (p - if i == target { 1.0 } else { 0.0 }) / rows;
+            *d = (*d - if i == target { 1.0 } else { 0.0 }) / rows;
         }
     }
     Ok((total_loss / rows, d_logits))
@@ -179,8 +172,10 @@ pub fn distill_loss(
         .zip(teacher.chunks_exact(vocab))
         .zip(hard_grad.chunks_exact(vocab))
     {
-        softmax_scaled(s_row, temp, &mut p_student);
-        softmax_scaled(t_row, temp, &mut p_teacher);
+        p_student.copy_from_slice(s_row);
+        softmax_in_place(&mut p_student, temp);
+        p_teacher.copy_from_slice(t_row);
+        softmax_in_place(&mut p_teacher, temp);
         for ((&ps, &pt), &hard) in p_student.iter().zip(&p_teacher).zip(h_row) {
             // 0 * ln(0 / q) is 0: a token the teacher rules out costs nothing.
             if pt > 0.0 {
@@ -192,19 +187,6 @@ pub fn distill_loss(
     }
     let loss = (1.0 - alpha) * hard_loss + alpha * temp * temp * soft_loss / rows;
     Ok((loss, d_logits))
-}
-
-/// `softmax(row / temp)` into `out`.
-fn softmax_scaled(row: &[f32], temp: f32, out: &mut [f32]) {
-    let max = row_max(row);
-    let mut sum = 0.0f32;
-    for (o, &v) in out.iter_mut().zip(row) {
-        *o = ((v - max) / temp).exp();
-        sum += *o;
-    }
-    for o in out.iter_mut() {
-        *o /= sum;
-    }
 }
 
 #[cfg(test)]
