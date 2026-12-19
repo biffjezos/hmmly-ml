@@ -23,7 +23,7 @@ pub use hmmly_compute_cpu::OpError;
 pub use linear::{linear_bwd, linear_fwd};
 pub use loss::{LossError, argmax, cross_entropy, distill_loss};
 pub use rng::Rng;
-pub use rope::{RopeError, rope_apply, rope_apply_at};
+pub use rope::{ROPE_MAX_POSITIONS, RopeError, rope_apply, rope_apply_at};
 
 /// Helpers shared by the gradient checks of every module.
 #[cfg(test)]
