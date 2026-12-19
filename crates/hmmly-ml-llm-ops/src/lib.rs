@@ -12,12 +12,18 @@
 //! Conventions: sequences are row-major `[rows, dim]`; no batch dimension.
 
 mod activation;
+mod linear;
+mod loss;
 mod num;
 mod rng;
+mod rope;
 
 pub use activation::{Activation, ActivationError, ActivationGrad, rmsnorm_bwd, rmsnorm_fwd};
 pub use hmmly_compute_cpu::OpError;
+pub use linear::{linear_bwd, linear_fwd};
+pub use loss::{LossError, argmax, cross_entropy, distill_loss};
 pub use rng::Rng;
+pub use rope::{ROPE_MAX_POSITIONS, RopeError, rope_apply, rope_apply_at};
 
 /// Helpers shared by the gradient checks of every module.
 #[cfg(test)]

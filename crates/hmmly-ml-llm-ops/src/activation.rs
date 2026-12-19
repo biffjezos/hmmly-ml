@@ -18,14 +18,7 @@ use std::fmt;
 
 use hmmly_compute_cpu::OpError;
 
-use crate::num::usize_to_f32;
-
-/// An empty vector with room reserved for `len` elements, or [`OpError::Allocation`].
-fn reserve(len: usize) -> Result<Vec<f32>, OpError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(len).map_err(|_| OpError::Allocation)?;
-    Ok(v)
-}
+use crate::num::{reserve, usize_to_f32};
 
 /// `RMSNorm` forward. `x` is `[rows, dim]`, `gain` is `[dim]`. Returns
 /// `(y, inv_rms)`; `inv_rms` (one scalar per row) must be kept for the
