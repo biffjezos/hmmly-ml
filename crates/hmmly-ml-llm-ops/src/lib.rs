@@ -3,8 +3,11 @@
 //! against finite differences in its own tests.
 //!
 //! This is the CPU reference path. GPU kernels (WGSL, CUDA) are checked
-//! against it, never the other way round. The crate has no dependencies, so
-//! `cargo test` needs no registry access.
+//! against it, never the other way round. The crate has no direct registry
+//! dependencies. Its one direct dependency is the workspace crate
+//! `hmmly-compute-cpu`, which owns the matrix product and [`OpError`], the one
+//! error type for shape and allocation failures; `serde` is reached only
+//! through `hmmly-compute-cpu` and `hmmly-compute`.
 //!
 //! Conventions: sequences are row-major `[rows, dim]`; no batch dimension.
 
@@ -12,9 +15,8 @@ mod activation;
 mod num;
 mod rng;
 
-pub use activation::{
-    Activation, ActivationError, ActivationGrad, OpError, rmsnorm_bwd, rmsnorm_fwd,
-};
+pub use activation::{Activation, ActivationError, ActivationGrad, rmsnorm_bwd, rmsnorm_fwd};
+pub use hmmly_compute_cpu::OpError;
 pub use rng::Rng;
 
 /// Helpers shared by the gradient checks of every module.

@@ -472,6 +472,9 @@ dependencies = [
 [[package]]
 name = "hmmly-ml-llm-ops"
 version = "0.1.0"
+dependencies = [
+ "hmmly-compute-cpu",
+]
 
 [[package]]
 name = "hmmly-ml-runtime"
