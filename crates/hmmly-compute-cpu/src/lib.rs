@@ -5,6 +5,9 @@
 //! the device for user-chosen CPU inference.
 
 mod blocked;
+mod matvec;
+
+pub use matvec::{MatvecShape, matvec_t_f32};
 
 use hmmly_compute::{ComputeBackend, ComputeDevice, DType, DeviceInfo};
 
@@ -101,7 +104,8 @@ pub struct MatmulShape {
 
 /// Reference row-major matrix product `C = op(a) * op(b)` where `op` is the
 /// identity or the transpose, chosen per operand. This is the only matrix
-/// product in the workspace.
+/// product in the workspace, apart from the one-row decode step
+/// [`matvec_t_f32`], which says in its own docs how its sums differ.
 ///
 /// With `shape` = `rows x inner x cols`, `a` is stored row-major as
 /// `rows x inner` for [`Transpose::No`] and as `inner x rows` for
