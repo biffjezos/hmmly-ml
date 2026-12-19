@@ -2,9 +2,9 @@
 
 use std::fmt;
 
-use hmmly_compute_cpu::OpError;
+use hmmly_compute_cpu::{OpError, reserve_f32};
 
-use crate::num::{reserve, usize_to_f32};
+use crate::num::usize_to_f32;
 
 /// Why a rotation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +105,7 @@ pub fn rope_apply_at(
     let direction = if inverse { -1.0 } else { 1.0 };
     // The angle depends only on (position, dim-pair), not on the head, so the
     // frequency table and the `sin_cos` are computed once per (row, pair).
-    let mut inv_freq = reserve(half)?;
+    let mut inv_freq = reserve_f32(half)?;
     let width = usize_to_f32(head_dim);
     for pair in 0..half {
         inv_freq.push(1.0 / theta.powf(2.0 * usize_to_f32(pair) / width));

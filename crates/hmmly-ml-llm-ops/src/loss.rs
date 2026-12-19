@@ -3,9 +3,9 @@
 
 use std::fmt;
 
-use hmmly_compute_cpu::OpError;
+use hmmly_compute_cpu::{OpError, reserve_f32, zeroed_f32};
 
-use crate::num::{reserve, usize_to_f32, zeroed};
+use crate::num::usize_to_f32;
 use crate::softmax::softmax_in_place;
 
 /// Why a loss call was refused.
@@ -110,7 +110,7 @@ pub fn cross_entropy(
     let len = check_logits(logits, t_len, vocab)?;
     check_targets(targets, t_len, vocab)?;
     let rows = usize_to_f32(t_len);
-    let mut d_logits = zeroed(len)?;
+    let mut d_logits = zeroed_f32(len)?;
     let mut total_loss = 0.0f32;
     for (t, ((row, d_row), &target)) in logits
         .chunks_exact(vocab)
@@ -164,9 +164,9 @@ pub fn distill_loss(
     let (hard_loss, hard_grad) = cross_entropy(student, targets, t_len, vocab)?;
     let rows = usize_to_f32(t_len);
     let mut soft_loss = 0.0f32;
-    let mut d_logits = reserve(len)?;
-    let mut p_student = zeroed(vocab)?;
-    let mut p_teacher = zeroed(vocab)?;
+    let mut d_logits = reserve_f32(len)?;
+    let mut p_student = zeroed_f32(vocab)?;
+    let mut p_teacher = zeroed_f32(vocab)?;
     for ((s_row, t_row), h_row) in student
         .chunks_exact(vocab)
         .zip(teacher.chunks_exact(vocab))

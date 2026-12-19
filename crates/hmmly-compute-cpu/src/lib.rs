@@ -72,11 +72,26 @@ impl ComputeDevice for CpuDevice {
     }
 }
 
-/// A buffer of `len` zeros, or [`OpError::Allocation`]: the one allocation
-/// helper of this crate.
-fn zeroed(len: usize) -> Result<Vec<f32>, OpError> {
+/// An empty `f32` vector with room for exactly `len` elements, or
+/// [`OpError::Allocation`] if that memory cannot be had. The one fallible
+/// allocation helper of the workspace: callers that need `len` zeros use
+/// [`zeroed_f32`].
+///
+/// # Errors
+/// [`OpError::Allocation`] if the capacity cannot be reserved.
+pub fn reserve_f32(len: usize) -> Result<Vec<f32>, OpError> {
     let mut v = Vec::new();
     v.try_reserve_exact(len).map_err(|_| OpError::Allocation)?;
+    Ok(v)
+}
+
+/// `len` zeros as an `f32` vector, or [`OpError::Allocation`]. Built on
+/// [`reserve_f32`].
+///
+/// # Errors
+/// [`OpError::Allocation`] if the buffer cannot be allocated.
+pub fn zeroed_f32(len: usize) -> Result<Vec<f32>, OpError> {
+    let mut v = reserve_f32(len)?;
     v.resize(len, 0.0);
     Ok(v)
 }
@@ -137,7 +152,7 @@ pub fn matmul_f32(
     if a.len() != a_len || b.len() != b_len {
         return Err(OpError::ShapeMismatch);
     }
-    let mut out = zeroed(out_len)?;
+    let mut out = zeroed_f32(out_len)?;
     blocked::multiply(
         a,
         a_op,
@@ -336,7 +351,7 @@ mod tests {
         shape: MatmulShape,
         blocking: blocked::Blocking,
     ) -> Vec<f32> {
-        let mut out = zeroed(shape.rows * shape.cols).unwrap();
+        let mut out = zeroed_f32(shape.rows * shape.cols).unwrap();
         blocked::multiply(a, a_op, b, b_op, shape, blocking, &mut out).unwrap();
         out
     }
@@ -415,6 +430,20 @@ mod tests {
         // Only the element that sees the NaN in column 4 is NaN in row 0.
         assert!(got[4].is_nan());
         assert!(got[3].is_finite());
+    }
+
+    #[test]
+    fn allocation_helpers_give_empty_capacity_and_zeros() {
+        let empty = reserve_f32(5).unwrap();
+        assert!(empty.is_empty() && empty.capacity() >= 5);
+        assert_eq!(zeroed_f32(3).unwrap(), vec![0.0; 3]);
+        assert_eq!(zeroed_f32(0).unwrap(), Vec::<f32>::new());
+    }
+
+    #[test]
+    fn allocation_helpers_refuse_what_cannot_be_allocated() {
+        assert_eq!(reserve_f32(usize::MAX), Err(OpError::Allocation));
+        assert_eq!(zeroed_f32(usize::MAX), Err(OpError::Allocation));
     }
 
     #[test]

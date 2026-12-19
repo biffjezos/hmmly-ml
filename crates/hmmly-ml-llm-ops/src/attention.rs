@@ -16,9 +16,9 @@
 //! matrix product; the workspace's one matrix product stays in
 //! `hmmly-compute-cpu`.
 
-use hmmly_compute_cpu::OpError;
+use hmmly_compute_cpu::{OpError, zeroed_f32};
 
-use crate::num::{usize_to_f32, zeroed};
+use crate::num::usize_to_f32;
 use crate::softmax::softmax_in_place;
 
 /// How the query and key/value heads are laid out in a row.
@@ -176,8 +176,8 @@ pub fn attention_fwd(
     let HeadLayout {
         heads, head_dim, ..
     } = shape.layout;
-    let mut out = zeroed(sd.q_len)?;
-    let mut probs = zeroed(sd.probs_len)?;
+    let mut out = zeroed_f32(sd.q_len)?;
+    let mut probs = zeroed_f32(sd.probs_len)?;
     for h in 0..heads {
         let kvh = h / group;
         for t in 0..t_len {
@@ -235,8 +235,8 @@ pub fn attention_step(
         return Err(OpError::ShapeMismatch);
     }
     let head_dim = layout.head_dim;
-    let mut out = zeroed(hd)?;
-    let mut scores = zeroed(cached_len)?;
+    let mut out = zeroed_f32(hd)?;
+    let mut scores = zeroed_f32(cached_len)?;
     for h in 0..layout.heads {
         let kvh = h / group;
         let q_h = &q_row[h * head_dim..(h + 1) * head_dim];
@@ -291,12 +291,12 @@ pub fn attention_bwd(
     let HeadLayout {
         heads, head_dim, ..
     } = shape.layout;
-    let mut dq = zeroed(sd.q_len)?;
-    let mut dk = zeroed(sd.kv_len)?;
-    let mut dv = zeroed(sd.kv_len)?;
+    let mut dq = zeroed_f32(sd.q_len)?;
+    let mut dk = zeroed_f32(sd.kv_len)?;
+    let mut dv = zeroed_f32(sd.kv_len)?;
     // The gradient with respect to the probabilities is needed only within its
     // own row, so one row of scratch is enough.
-    let mut d_probs = zeroed(band)?;
+    let mut d_probs = zeroed_f32(band)?;
     for h in 0..heads {
         let kvh = h / group;
         for t in 0..t_len {

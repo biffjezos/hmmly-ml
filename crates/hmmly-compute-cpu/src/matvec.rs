@@ -7,8 +7,18 @@
 //! `k` instead, in a fixed, documented order, which the vector units can use.
 //! The result is deterministic (the same bits on every platform; no fused
 //! multiply-add) but it is not the bits of `matmul_f32`.
+//!
+//! Debt D-04: this pair (`matvec_t_f32` here, `linear_fwd_decode` in
+//! `hmmly-ml-llm-ops`) is a second kernel for one operation, the only
+//! exception to "one public way per operation" and to the bit-for-bit rule.
+//! It is confined to the pair: `matmul_f32`, its blocked kernel, `linear_fwd`
+//! and `linear_bwd` stay bit-for-bit, and training and prefill call
+//! `linear_fwd` only. Removal trigger: the SIMD request either deletes the pair
+//! (one row becomes as fast through `matmul_f32` with its order kept) or
+//! re-justifies it with a measurement in that request; no later request may
+//! carry it without one of the two.
 
-use crate::{OpError, zeroed};
+use crate::{OpError, zeroed_f32};
 
 /// Number of partial sums per output.
 const LANES: usize = 8;
@@ -50,7 +60,7 @@ pub fn matvec_t_f32(x: &[f32], w: &[f32], shape: MatvecShape) -> Result<Vec<f32>
     if x.len() != inner || w.len() != w_len {
         return Err(OpError::ShapeMismatch);
     }
-    let mut out = zeroed(cols)?;
+    let mut out = zeroed_f32(cols)?;
     if inner == 0 {
         return Ok(out);
     }
