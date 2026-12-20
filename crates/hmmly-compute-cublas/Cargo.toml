@@ -1,0 +1,25 @@
+[package]
+name = "hmmly-compute-cublas"
+description = "cuBLAS single-precision matrix product for a hmmly CUDA device; an optional provider chosen from benchmark results."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hmmly-compute.workspace = true
+hmmly-compute-cpu.workspace = true
+hmmly-compute-cuda.workspace = true
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cublas", "cuda-12090", "dynamic-loading"] }
+
+# The workspace sets `unsafe_code = "forbid"`, which cannot be lowered in one
+# module, so this one crate (and only this one) restates the workspace lints
+# with `unsafe_code = "deny"`. The single `unsafe` call is in `src/lib.rs`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"

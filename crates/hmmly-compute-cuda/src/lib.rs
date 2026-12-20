@@ -48,11 +48,11 @@ pub struct CompiledKernels {
 
 /// Runs `call`, turning a panic into [`ComputeError::Initialization`].
 ///
-/// With dynamic loading, cudarc panics on first use when the CUDA or NVRTC
-/// shared library is absent. A host without NVIDIA drivers must get an
+/// With dynamic loading, cudarc panics on first use when the CUDA, NVRTC or
+/// cuBLAS shared library is absent. A host without NVIDIA drivers must get an
 /// error, never a crash and never a silent fallback. This relies on
 /// unwinding: no workspace profile sets `panic = "abort"`.
-fn guarded<T>(what: &str, call: impl FnOnce() -> T) -> Result<T, ComputeError> {
+pub fn guarded<T>(what: &str, call: impl FnOnce() -> T) -> Result<T, ComputeError> {
     catch_unwind(AssertUnwindSafe(call)).map_err(|_| {
         ComputeError::Initialization(format!(
             "{what}: the CUDA shared library could not be loaded"

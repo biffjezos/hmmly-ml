@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/hmmly-compute",
     "crates/hmmly-compute-cpu",
+    "crates/hmmly-compute-cublas",
     "crates/hmmly-compute-cuda",
     "crates/hmmly-compute-wgpu",
     "crates/hmmly-executor",
@@ -21,6 +22,7 @@ edition = "2024"
 rust-version = "1.91"
 publish = false
 
+# hmmly-compute-cublas restates these two tables with unsafe_code = deny; change both in the same commit.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "deny"
@@ -38,6 +40,7 @@ thiserror = "2"
 async-trait = "0.1"
 hmmly-compute = { path = "crates/hmmly-compute" }
 hmmly-compute-cpu = { path = "crates/hmmly-compute-cpu" }
+hmmly-compute-cuda = { path = "crates/hmmly-compute-cuda" }
 hmmly-ml-artifact = { path = "crates/hmmly-ml-artifact" }
 hmmly-ml-llm-ops = { path = "crates/hmmly-ml-llm-ops" }
 hmmly-ml-session = { path = "crates/hmmly-ml-session" }
