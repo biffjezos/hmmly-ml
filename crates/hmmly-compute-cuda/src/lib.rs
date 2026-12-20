@@ -14,7 +14,9 @@
 //! for one shape (lowest median among results that match the reference; a
 //! later-listed option must be more than 2% faster to replace an earlier
 //! one); [`KernelSources::chosen_option`] picks the one option to use across
-//! all measured shapes (the option that wins the most shapes). With no usable
+//! all measured shapes (the option that wins the most shapes; providers that
+//! are not kernel sources of the set, such as cuBLAS, are passed as
+//! `external` ids). With no usable
 //! result the default is used. [`CudaRuntime::compile_selected`] compiles
 //! the choice.
 //!

@@ -175,10 +175,12 @@ impl KernelSources {
         tolerance: f64,
     ) -> Result<Selection, ComputeError> {
         self.check_option_ids()?;
-        if let Some((option, _)) = self.best_option(class, benchmark, shape, results, tolerance) {
+        if let Some((id, Some(entry), _)) =
+            self.best_option(class, benchmark, shape, &[], results, tolerance)
+        {
             return Ok(Selection {
-                option: Some(option.id),
-                entry: option.entry,
+                option: Some(id),
+                entry,
             });
         }
         let (_, entry) = self.entry_for(class)?;
@@ -189,24 +191,30 @@ impl KernelSources {
     }
 
     /// The option [`Self::select`] would choose for one shape, with its
-    /// median time; `None` when no result qualifies. The ids must have been
-    /// checked by the caller.
+    /// entry (`None` for an `external` provider) and median time; `None`
+    /// when no result qualifies. Listed options come first, then `external`
+    /// ids in order. The ids must have been checked by the caller.
     fn best_option(
         &self,
         class: GpuClass,
         benchmark: &str,
         shape: &[u64],
+        external: &[&'static str],
         results: &[BenchResult],
         tolerance: f64,
-    ) -> Option<(&KernelOption, f64)> {
-        let mut best: Option<(&KernelOption, f64)> = None;
-        for option in self.options_for(class) {
+    ) -> Option<(&'static str, Option<SourceFile>, f64)> {
+        let candidates = self
+            .options_for(class)
+            .map(|option| (option.id, Some(option.entry)))
+            .chain(external.iter().map(|&id| (id, None)));
+        let mut best: Option<(&'static str, Option<SourceFile>, f64)> = None;
+        for (id, entry) in candidates {
             let fastest = results
                 .iter()
                 .filter(|r| {
                     r.benchmark == benchmark
                         && r.shape == shape
-                        && r.option == option.id
+                        && r.option == id
                         && r.device.backend == ComputeBackend::Cuda
                         && r.gpu_class.as_deref() == Some(class.name())
                         && r.within(tolerance)
@@ -214,31 +222,68 @@ impl KernelSources {
                 .map(|r| r.median_ms)
                 .min_by(f64::total_cmp);
             if let Some(ms) = fastest
-                && best.is_none_or(|(_, best_ms)| ms < best_ms * (1.0 - TIE_MARGIN))
+                && best.is_none_or(|(_, _, best_ms)| ms < best_ms * (1.0 - TIE_MARGIN))
             {
-                best = Some((option, ms));
+                best = Some((id, entry, ms));
             }
         }
         best
     }
 
+    /// Refuses an `external` provider id that is not a valid option id, is
+    /// listed twice, or is also a listed option of `class`.
+    fn check_external_ids(
+        &self,
+        class: GpuClass,
+        external: &[&'static str],
+    ) -> Result<(), ComputeError> {
+        for (index, id) in external.iter().enumerate() {
+            if !is_valid_id(id) {
+                return Err(ComputeError::Unsupported(format!(
+                    "bad external provider id {id:?} (1 to {MAX_ID_BYTES} bytes of a-z, 0-9, _)"
+                )));
+            }
+            if external[..index].contains(id) || self.options_for(class).any(|o| o.id == *id) {
+                return Err(ComputeError::Unsupported(format!(
+                    "external provider {id:?} is also a listed option for the {} class",
+                    class.name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The one option to use for `benchmark` across every shape that was
-    /// measured: the option [`Self::select`] picks on the most shapes. Ties
-    /// go to the lower total median time over the shapes it won, then to the
-    /// earlier-listed option. `None` when no option qualifies on any shape
-    /// (the class's default entry is then used).
+    /// measured: the option that wins the most shapes under
+    /// [`Self::select`]'s rule. Ties go to the lower total median time over
+    /// the shapes it won (only among options with equal win counts), then to
+    /// the earlier-listed option. `None` when no option qualifies on any
+    /// shape (the class's default entry is then used).
+    ///
+    /// `external` lists providers that are not kernel sources of this set
+    /// (for example `hmmly_compute_cublas::OPTION_ID`, offered only when its
+    /// library loaded). They are considered after the listed options, so
+    /// one of them must also beat the best listed option by more than
+    /// [`TIE_MARGIN`] to win a shape. A result that names an id that is
+    /// neither listed nor in `external` never counts. A returned id that is
+    /// in `external` is for the caller to run itself; any other id is
+    /// compiled with `compile_selected`.
     ///
     /// The shapes are the distinct shapes of the `benchmark` results; each is
     /// decided by [`Self::select`]'s rule (same class, backend, tolerance and
-    /// [`TIE_MARGIN`]). Data only: nothing is run.
+    /// margin). An option measured on only some shapes can win a shape that
+    /// only it qualifies for, so the count is of shapes won, not of shapes
+    /// measured. Data only: nothing is run.
     pub fn chosen_option(
         &self,
         class: GpuClass,
         benchmark: &str,
+        external: &[&'static str],
         results: &[BenchResult],
         tolerance: f64,
     ) -> Result<Option<&'static str>, ComputeError> {
         self.check_option_ids()?;
+        self.check_external_ids(class, external)?;
         let mut shapes: Vec<&[u64]> = results
             .iter()
             .filter(|r| r.benchmark == benchmark)
@@ -246,15 +291,17 @@ impl KernelSources {
             .collect();
         shapes.sort_unstable();
         shapes.dedup();
-        // (id, shapes won, total median over them), in listed order.
+        // (id, shapes won, total median over them), listed options first.
         let mut tally: Vec<(&'static str, usize, f64)> = self
             .options_for(class)
-            .map(|option| (option.id, 0, 0.0))
+            .map(|option| option.id)
+            .chain(external.iter().copied())
+            .map(|id| (id, 0, 0.0))
             .collect();
         for shape in shapes {
-            if let Some((option, ms)) =
-                self.best_option(class, benchmark, shape, results, tolerance)
-                && let Some(entry) = tally.iter_mut().find(|(id, _, _)| *id == option.id)
+            if let Some((id, _, ms)) =
+                self.best_option(class, benchmark, shape, external, results, tolerance)
+                && let Some(entry) = tally.iter_mut().find(|(other, _, _)| *other == id)
             {
                 entry.1 += 1;
                 entry.2 += ms;
@@ -549,7 +596,7 @@ mod tests {
 
     fn chosen(results: &[BenchResult]) -> Option<&'static str> {
         WITH_OPTIONS
-            .chosen_option(GpuClass::Pascal, "gemm_f32", results, 1e-4)
+            .chosen_option(GpuClass::Pascal, "gemm_f32", &[], results, 1e-4)
             .unwrap()
     }
 
@@ -597,7 +644,7 @@ mod tests {
         let other = [bench_at("tile_64x64", &[1], 1.0)];
         assert_eq!(
             WITH_OPTIONS
-                .chosen_option(GpuClass::Pascal, "attention", &other, 1e-4)
+                .chosen_option(GpuClass::Pascal, "attention", &[], &other, 1e-4)
                 .unwrap(),
             None
         );
@@ -628,9 +675,68 @@ mod tests {
             headers: &[],
         };
         assert!(
-            BAD.chosen_option(GpuClass::Pascal, "gemm_f32", &[], 1e-4)
+            BAD.chosen_option(GpuClass::Pascal, "gemm_f32", &[], &[], 1e-4)
                 .is_err()
         );
+    }
+
+    fn chosen_with(external: &[&'static str], results: &[BenchResult]) -> Option<&'static str> {
+        WITH_OPTIONS
+            .chosen_option(GpuClass::Pascal, "gemm_f32", external, results, 1e-4)
+            .unwrap()
+    }
+
+    #[test]
+    fn an_external_provider_that_wins_most_shapes_is_chosen() {
+        let results = [
+            bench_at("tile_64x64", &[1], 2.0),
+            bench_at("cublas", &[1], 1.0),
+            bench_at("tile_64x64", &[2], 2.0),
+            bench_at("cublas", &[2], 1.0),
+            bench_at("tile_64x64", &[3], 1.0),
+            bench_at("cublas", &[3], 2.0),
+        ];
+        assert_eq!(chosen_with(&["cublas"], &results), Some("cublas"));
+        // Not offered: its results never count.
+        assert_eq!(chosen_with(&[], &results), Some("tile_64x64"));
+    }
+
+    #[test]
+    fn an_external_provider_must_beat_the_listed_options_by_the_margin() {
+        let within_margin = [
+            bench_at("tile_64x64", &[1], 2.0),
+            bench_at("cublas", &[1], 1.98),
+        ];
+        assert_eq!(chosen_with(&["cublas"], &within_margin), Some("tile_64x64"));
+        let beyond = [
+            bench_at("tile_64x64", &[1], 2.0),
+            bench_at("cublas", &[1], 1.9),
+        ];
+        assert_eq!(chosen_with(&["cublas"], &beyond), Some("cublas"));
+    }
+
+    #[test]
+    fn an_external_provider_alone_wins_a_shape_it_alone_qualifies_for() {
+        let results = [bench_at("cublas", &[1], 5.0)];
+        assert_eq!(chosen_with(&["cublas"], &results), Some("cublas"));
+        let unchecked = [bench("cublas", "pascal", 1.0, None)];
+        assert_eq!(chosen_with(&["cublas"], &unchecked), None);
+    }
+
+    #[test]
+    fn a_bad_or_clashing_external_id_is_refused() {
+        for external in [
+            &["Bad Id"][..],
+            &["cublas", "cublas"][..],
+            &["tile_64x64"][..],
+        ] {
+            let refused =
+                WITH_OPTIONS.chosen_option(GpuClass::Pascal, "gemm_f32", external, &[], 1e-4);
+            assert!(
+                matches!(&refused, Err(ComputeError::Unsupported(_))),
+                "{external:?}"
+            );
+        }
     }
 
     #[test]
