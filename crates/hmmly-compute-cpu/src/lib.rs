@@ -132,7 +132,11 @@ pub struct MatmulShape {
 /// give bit-identical results for the same logical operands. The kernel is
 /// blocked and packed (register tiles, vector lanes across output columns,
 /// never across `inner`), which changes the speed and not one bit of the
-/// result.
+/// result. Products of about a million multiply-adds or more also run on
+/// several threads (up to the machine's parallelism, none on `wasm32`):
+/// each output row belongs to exactly one thread, which does the same
+/// operations in the same order, so the result is bit-identical for every
+/// thread count. A thread that cannot be started only means fewer workers.
 ///
 /// # Errors
 /// [`OpError::ShapeMismatch`] if a slice does not match its shape;
@@ -154,12 +158,17 @@ pub fn matmul_f32(
     }
     let mut out = zeroed_f32(out_len)?;
     blocked::multiply(
-        a,
-        a_op,
-        b,
-        b_op,
-        shape,
-        blocked::Blocking::PRODUCTION,
+        blocked::Operands {
+            a,
+            a_op,
+            b,
+            b_op,
+            shape,
+        },
+        blocked::Tuning {
+            blocking: blocked::Blocking::PRODUCTION,
+            threads: blocked::Threads::production(),
+        },
         &mut out,
     )?;
     Ok(out)
@@ -342,7 +351,27 @@ mod tests {
     /// Small block sizes so a few rows and values already cross the borders.
     const SMALL: blocked::Blocking = blocked::Blocking::new(8, 6);
 
-    /// The blocked kernel with explicit block sizes.
+    /// The blocked kernel with explicit block sizes and thread limits.
+    fn product_with(
+        (a, a_op): (&[f32], Transpose),
+        (b, b_op): (&[f32], Transpose),
+        shape: MatmulShape,
+        blocking: blocked::Blocking,
+        threads: blocked::Threads,
+    ) -> Vec<f32> {
+        let mut out = zeroed_f32(shape.rows * shape.cols).unwrap();
+        let operands = blocked::Operands {
+            a,
+            a_op,
+            b,
+            b_op,
+            shape,
+        };
+        blocked::multiply(operands, blocked::Tuning { blocking, threads }, &mut out).unwrap();
+        out
+    }
+
+    /// The blocked kernel with explicit block sizes, on one thread.
     fn blocked_product(
         a: &[f32],
         a_op: Transpose,
@@ -351,9 +380,13 @@ mod tests {
         shape: MatmulShape,
         blocking: blocked::Blocking,
     ) -> Vec<f32> {
-        let mut out = zeroed_f32(shape.rows * shape.cols).unwrap();
-        blocked::multiply(a, a_op, b, b_op, shape, blocking, &mut out).unwrap();
-        out
+        product_with(
+            (a, a_op),
+            (b, b_op),
+            shape,
+            blocking,
+            blocked::Threads::SINGLE,
+        )
     }
 
     #[test]
@@ -390,6 +423,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Several threads, down to one band of a single tile row each, give the
+    /// plain loop's bits for every flag pair, including rows that do not fill
+    /// the last tile and thread counts above the number of tile rows.
+    #[test]
+    fn threaded_products_equal_the_plain_loop_bit_for_bit() {
+        let ops = [Transpose::No, Transpose::Yes];
+        let (all_rows, all_inner, all_cols): (&[usize], &[usize], &[usize]) = if cfg!(miri) {
+            (&[4, 9, 13], &[7], &[9])
+        } else {
+            (&[4, 5, 8, 9, 17, 33, 37], &[1, 7, 13], &[1, 9, 19])
+        };
+        for &rows in all_rows {
+            for &inner in all_inner {
+                for &cols in all_cols {
+                    let s = shape(rows, inner, cols);
+                    let a = mixed(rows * inner, 21 + u32::try_from(rows * inner).unwrap());
+                    let b = mixed(inner * cols, 27 + u32::try_from(inner * cols).unwrap());
+                    for a_op in ops {
+                        for b_op in ops {
+                            let want = reference(&a, a_op, &b, b_op, s);
+                            for threads in [2, 3, 16] {
+                                let limit = blocked::Threads::new(threads, 1);
+                                let got = product_with((&a, a_op), (&b, b_op), s, SMALL, limit);
+                                assert!(
+                                    same_bits(&want, &got),
+                                    "{rows}x{inner}x{cols} {a_op:?} {b_op:?} {threads} threads"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_thread_count_follows_the_work_and_the_tile_rows() {
+        let limit = blocked::Threads::new(8, 1 << 20);
+        // Below one thread's worth of work: the calling thread alone.
+        assert_eq!(limit.for_product(shape(64, 64, 64)), 1);
+        // 4 million multiply-adds are worth four threads.
+        assert_eq!(limit.for_product(shape(256, 128, 128)), 4);
+        // Never more than the limit, nor more than there are tile rows.
+        assert_eq!(limit.for_product(shape(4096, 4096, 4096)), 8);
+        assert_eq!(limit.for_product(shape(8, 1 << 20, 64)), 2);
+        assert_eq!(
+            blocked::Threads::SINGLE.for_product(shape(4096, 4096, 4096)),
+            1
+        );
     }
 
     /// The production block sizes (128 rows, 256 values of `inner`) on shapes
