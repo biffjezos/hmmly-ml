@@ -1,7 +1,7 @@
 //! Audio models. So far: the Full-Song frame Transformer's configuration
 //! ([`config`]), the loader of its weight file ([`artifact`]), the CPU
 //! reference forward pass ([`model`]), generation ([`generate`]) and the
-//! `EnCodec` decoder that turns generated frames into audio ([`codec`]) and
+//! `EnCodec` encoder and decoder between audio and frames ([`codec`]) and
 //! training on the CPU ([`train`]).
 //!
 //! The architecture is fahrstuhlmusik's `full-song-frame-transformer-v1`.

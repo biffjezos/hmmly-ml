@@ -1,11 +1,13 @@
-//! The decoder of `facebook/encodec_48khz` (Défossez et al. 2022,
-//! arXiv:2210.13438) on the CPU: codebook ids to 48 kHz stereo.
+//! `facebook/encodec_48khz` (Défossez et al. 2022, arXiv:2210.13438) on the
+//! CPU: 48 kHz stereo to codebook ids ([`EncodecEncoder`]) and back
+//! ([`EncodecDecoder`]).
 //!
 //! One segment is up to [`SEGMENT_FRAMES`] frames and decodes to 320 samples
 //! per frame and channel. [`EncodecDecoder::decode`] cuts a song into
 //! segments; `hmmly-audio` (`hmmly-media`) scales and joins them, overlapping
 //! by 1%.
 
+mod encoder;
 mod ops;
 mod weights;
 
@@ -17,7 +19,8 @@ use thiserror::Error;
 
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, FRAME_RATE};
 use crate::model::Frame;
-use ops::{Conv, Lstm, Signal, Upsample, add, elu};
+pub use encoder::EncodecEncoder;
+use ops::{Conv, Lstm, Residual, Signal, Upsample, elu, recurrent};
 pub use weights::{WEIGHTS_BYTES, WEIGHTS_SHA256, WeightsError};
 
 /// Frames in a full segment: one second.
@@ -44,14 +47,6 @@ pub enum CodecError {
     /// The cancel flag was set.
     #[error("decoding was cancelled")]
     Cancelled,
-}
-
-/// A residual unit: two convolutions beside a shortcut.
-#[derive(Debug)]
-struct Residual {
-    narrow: Conv,
-    widen: Conv,
-    shortcut: Conv,
 }
 
 /// One upsampling stage.
@@ -107,17 +102,9 @@ impl EncodecDecoder {
     /// codebooks, or a result that is not finite.
     pub fn decode_segment(&self, frames: &[Frame]) -> Result<[Vec<f32>; 2], CodecError> {
         const { assert!(CODEBOOKS == 4) };
-        let mut x = self.input.apply(&self.embed(frames)?)?;
-        let skip = x.clone();
-        for layer in &self.lstm {
-            x = layer.apply(&x)?;
-        }
-        x = add(x, &skip)?;
+        let mut x = recurrent(&self.lstm, self.input.apply(&self.embed(frames)?)?)?;
         for stage in &self.stages {
-            x = stage.up.apply(&elu(x))?;
-            let shortcut = stage.residual.shortcut.apply(&x)?;
-            let narrow = stage.residual.narrow.apply(&elu(x))?;
-            x = add(stage.residual.widen.apply(&elu(narrow))?, &shortcut)?;
+            x = stage.residual.apply(stage.up.apply(&elu(x))?)?;
         }
         let out = self.output.apply(&elu(x))?;
         if out.data.iter().any(|v| !v.is_finite()) {
