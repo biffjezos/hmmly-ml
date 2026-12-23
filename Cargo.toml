@@ -8,6 +8,7 @@ members = [
     "crates/hmmly-compute-wgpu",
     "crates/hmmly-executor",
     "crates/hmmly-ml-artifact",
+    "crates/hmmly-ml-audio",
     "crates/hmmly-ml-llm",
     "crates/hmmly-ml-llm-ops",
     "crates/hmmly-ml-runtime",
