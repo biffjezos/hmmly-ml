@@ -31,6 +31,17 @@ pub struct FullSongModel {
 }
 
 impl FullSongModel {
+    /// A model without a file, so that tests need not hash one.
+    #[cfg(test)]
+    pub(crate) fn from_parts(config: GeneratorConfig, weights: Vec<f32>) -> Self {
+        Self {
+            model_id: "test".to_owned(),
+            config,
+            decode_scale: DEFAULT_DECODE_SCALE,
+            weights,
+        }
+    }
+
     /// The identifier the file carries.
     #[must_use]
     pub fn model_id(&self) -> &str {
@@ -260,41 +271,11 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::smallest;
 
     /// The first bytes of fahrstuhlmusik's golden fixture: the header length
     /// and the header, without the 555648 bytes of weights.
     const GOLDEN_HEADER: &[u8] = include_bytes!("../fixtures/golden-tiny.header");
-
-    /// The smallest model the bounds allow: the codebook tables, one block,
-    /// the update block and one memory token, all weights 0.5.
-    fn smallest() -> Vec<u8> {
-        let count = 2 * 4 * 1024 * 2 + 2 * (4 * 4 + 3 * 2 * 2 + 2 * 2) + 2;
-        let weights = 0.5f32.to_le_bytes().repeat(count);
-        let sha256 = hex(&Sha256::digest(&weights));
-        let manifest = serde_json::json!({
-            "format": "safetensors", "format_version": 1, "model_id": "smallest",
-            "architecture_id": ARCHITECTURE_ID, "codec_id": CODEC_ID, "codec_format_version": 1,
-            "tensor_name": TENSOR_NAME, "tensor_dtype": "F32", "tensor_shape": [count],
-            "parameter_count": count, "payload_bytes": count * 4, "payload_sha256": sha256,
-            "initialization": {"scheme": "test", "seed": 0}, "decode_scale": 0.25,
-            "config": {
-                "architecture_id": ARCHITECTURE_ID, "codec_id": CODEC_ID, "codec_format_version": 1,
-                "sample_rate": 48000, "codebook_count": 4, "codebook_size": 1024,
-                "code_frame_rate": 150, "layers": 1, "hidden_size": 2, "attention_heads": 1,
-                "feed_forward_size": 2, "context_frames": 1, "chunk_frames": 1,
-                "memory_tokens": 1, "precision": "float32"
-            }
-        });
-        let header = serde_json::json!({
-            "__metadata__": {"fahrstuhl_manifest": manifest.to_string()},
-            TENSOR_NAME: {"dtype": "F32", "shape": [count], "data_offsets": [0, count * 4]}
-        })
-        .to_string();
-        let mut file = (header.len() as u64).to_le_bytes().to_vec();
-        file.extend_from_slice(header.as_bytes());
-        file.extend_from_slice(&weights);
-        file
-    }
 
     /// The golden header with `from` replaced by the equally long `to`.
     fn refusal(from: &str, to: &str) -> String {
@@ -315,7 +296,7 @@ mod tests {
     fn a_model_loads_and_nothing_may_follow_it() {
         let mut file = smallest();
         let model = load(&file[..]).unwrap();
-        assert_eq!(model.model_id(), "smallest");
+        assert_eq!(model.model_id(), "test");
         assert_eq!(model.config().hidden_size, 2);
         assert_eq!(model.decode_scale().to_bits(), 0.25f32.to_bits());
         assert_eq!(model.weights().len(), 16_450);
