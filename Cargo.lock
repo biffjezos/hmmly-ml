@@ -484,7 +484,7 @@ name = "hmmly-ml-llm"
 version = "0.1.0"
 dependencies = [
  "hmmly-ml-llm-ops",
- "hmmly-ml-llm-tokenizer",
+ "hmmly-tokenizer",
 ]
 
 [[package]]
@@ -492,13 +492,7 @@ name = "hmmly-ml-llm-ops"
 version = "0.1.0"
 dependencies = [
  "hmmly-compute-cpu",
-]
-
-[[package]]
-name = "hmmly-ml-llm-tokenizer"
-version = "0.1.0"
-dependencies = [
- "hmmly-ml-llm-ops",
+ "hmmly-random",
 ]
 
 [[package]]
@@ -543,6 +537,19 @@ dependencies = [
  "hmmly-ml-session",
  "rusqlite",
  "serde_json",
+]
+
+[[package]]
+name = "hmmly-random"
+version = "0.1.0"
+source = "git+https://github.com/biffjezos/hmmly-media?rev=432b8248734ea37bb1d25300b8c52577e33e2ebc#432b8248734ea37bb1d25300b8c52577e33e2ebc"
+
+[[package]]
+name = "hmmly-tokenizer"
+version = "0.1.0"
+source = "git+https://github.com/biffjezos/hmmly-media?rev=432b8248734ea37bb1d25300b8c52577e33e2ebc#432b8248734ea37bb1d25300b8c52577e33e2ebc"
+dependencies = [
+ "hmmly-random",
 ]
 
 [[package]]

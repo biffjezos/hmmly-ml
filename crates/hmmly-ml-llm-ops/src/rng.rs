@@ -3,6 +3,8 @@
 //! is not meant to be: it is seedable and reproducible, which is all
 //! training needs.
 
+use hmmly_random::RandomSource;
+
 /// A seedable pseudo-random number generator.
 #[derive(Debug, Clone)]
 pub struct Rng {
@@ -52,10 +54,32 @@ impl Rng {
     }
 }
 
+/// The interface `hmmly-media` crates draw through, for example BPE-Dropout.
+impl RandomSource for Rng {
+    fn below(&mut self, n: usize) -> Option<usize> {
+        self.gen_range(n)
+    }
+
+    fn unit(&mut self) -> f32 {
+        self.next_f32()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::num::usize_to_f32;
+
+    #[test]
+    fn the_random_source_interface_draws_the_same_sequence() {
+        let (mut direct, mut shared) = (Rng::seed_from_u64(5), Rng::seed_from_u64(5));
+        let source: &mut dyn RandomSource = &mut shared;
+        for _ in 0..32 {
+            assert_eq!(source.below(10), direct.gen_range(10));
+            assert_eq!(source.unit().to_bits(), direct.next_f32().to_bits());
+        }
+        assert_eq!(source.below(0), None);
+    }
 
     #[test]
     fn deterministic_for_same_seed() {
