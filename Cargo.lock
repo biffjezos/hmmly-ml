@@ -480,6 +480,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmmly-ml-audio"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "hmmly-ml-llm"
 version = "0.1.0"
 dependencies = [
