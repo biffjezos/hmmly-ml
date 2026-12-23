@@ -427,7 +427,7 @@ dependencies = [
 [[package]]
 name = "hmmly-audio"
 version = "0.1.0"
-source = "git+https://github.com/biffjezos/hmmly-media?rev=2f68f9303cb895d215eea3b5d67f8d43d44df680#2f68f9303cb895d215eea3b5d67f8d43d44df680"
+source = "git+https://github.com/biffjezos/hmmly-media?rev=c18a185a6dcd94e11779cdc300cecc2a1511fc2b#c18a185a6dcd94e11779cdc300cecc2a1511fc2b"
 
 [[package]]
 name = "hmmly-compute"
@@ -571,12 +571,12 @@ dependencies = [
 [[package]]
 name = "hmmly-random"
 version = "0.1.0"
-source = "git+https://github.com/biffjezos/hmmly-media?rev=2f68f9303cb895d215eea3b5d67f8d43d44df680#2f68f9303cb895d215eea3b5d67f8d43d44df680"
+source = "git+https://github.com/biffjezos/hmmly-media?rev=c18a185a6dcd94e11779cdc300cecc2a1511fc2b#c18a185a6dcd94e11779cdc300cecc2a1511fc2b"
 
 [[package]]
 name = "hmmly-tokenizer"
 version = "0.1.0"
-source = "git+https://github.com/biffjezos/hmmly-media?rev=2f68f9303cb895d215eea3b5d67f8d43d44df680#2f68f9303cb895d215eea3b5d67f8d43d44df680"
+source = "git+https://github.com/biffjezos/hmmly-media?rev=c18a185a6dcd94e11779cdc300cecc2a1511fc2b#c18a185a6dcd94e11779cdc300cecc2a1511fc2b"
 dependencies = [
  "hmmly-random",
 ]
