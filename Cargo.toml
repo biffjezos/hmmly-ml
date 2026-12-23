@@ -48,7 +48,8 @@ hmmly-compute-cpu = { path = "crates/hmmly-compute-cpu" }
 hmmly-compute-cuda = { path = "crates/hmmly-compute-cuda" }
 hmmly-ml-artifact = { path = "crates/hmmly-ml-artifact" }
 hmmly-ml-llm-ops = { path = "crates/hmmly-ml-llm-ops" }
-# hmmly-media, pinned to one commit; both lines and deny.toml move together.
-hmmly-random = { git = "https://github.com/biffjezos/hmmly-media", rev = "432b8248734ea37bb1d25300b8c52577e33e2ebc" }
-hmmly-tokenizer = { git = "https://github.com/biffjezos/hmmly-media", rev = "432b8248734ea37bb1d25300b8c52577e33e2ebc" }
+# hmmly-media, pinned to one commit; all lines and deny.toml move together.
+hmmly-audio = { git = "https://github.com/biffjezos/hmmly-media", rev = "2f68f9303cb895d215eea3b5d67f8d43d44df680" }
+hmmly-random = { git = "https://github.com/biffjezos/hmmly-media", rev = "2f68f9303cb895d215eea3b5d67f8d43d44df680" }
+hmmly-tokenizer = { git = "https://github.com/biffjezos/hmmly-media", rev = "2f68f9303cb895d215eea3b5d67f8d43d44df680" }
 hmmly-ml-session = { path = "crates/hmmly-ml-session" }

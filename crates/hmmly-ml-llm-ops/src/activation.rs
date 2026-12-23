@@ -89,7 +89,7 @@ pub fn rmsnorm_bwd(
 
 /// The logistic function.
 #[must_use]
-fn sigmoid(x: f32) -> f32 {
+pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 

@@ -20,7 +20,9 @@ mod rng;
 mod rope;
 mod softmax;
 
-pub use activation::{Activation, ActivationError, ActivationGrad, rmsnorm_bwd, rmsnorm_fwd};
+pub use activation::{
+    Activation, ActivationError, ActivationGrad, rmsnorm_bwd, rmsnorm_fwd, sigmoid,
+};
 pub use attention::{
     AttentionGrad, AttentionShape, HeadLayout, attention_bwd, attention_fwd, attention_step,
     band_width,

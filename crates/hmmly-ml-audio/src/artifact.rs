@@ -186,6 +186,12 @@ pub fn load(mut source: impl Read) -> Result<FullSongModel, ArtifactError> {
 }
 
 fn read_header(source: &mut impl Read) -> Result<Header, ArtifactError> {
+    let bytes = read_header_bytes(source)?;
+    serde_json::from_slice(&bytes).map_err(|e| ArtifactError::Header(e.to_string()))
+}
+
+/// The JSON header of a safetensors stream, at most [`MAX_HEADER_BYTES`].
+pub(crate) fn read_header_bytes(source: &mut impl Read) -> Result<Vec<u8>, ArtifactError> {
     let mut length = [0; 8];
     source.read_exact(&mut length)?;
     let length = u64::from_le_bytes(length);
@@ -195,7 +201,7 @@ fn read_header(source: &mut impl Read) -> Result<Header, ArtifactError> {
     }
     let mut bytes = vec![0; usize::try_from(length).map_err(|_| too_long())?];
     source.read_exact(&mut bytes)?;
-    serde_json::from_slice(&bytes).map_err(|e| ArtifactError::Header(e.to_string()))
+    Ok(bytes)
 }
 
 /// Checks the manifest against itself, the configuration and the tensor
