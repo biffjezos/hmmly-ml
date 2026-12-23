@@ -18,7 +18,7 @@ pub const MAX_HEADER_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_DECODE_SCALE: f32 = 0.1;
 
 const FORMAT_VERSION: u32 = 1;
-const TENSOR_NAME: &str = "flat_parameters_v1";
+pub(crate) const TENSOR_NAME: &str = "flat_parameters_v1";
 const CHUNK_BYTES: usize = 64 * 1024;
 
 /// A loaded model: its checked shape and its weights in the file's order.
@@ -259,7 +259,7 @@ fn read_weights(
     Ok(weights)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     bytes
         .iter()

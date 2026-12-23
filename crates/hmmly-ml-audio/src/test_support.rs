@@ -1,10 +1,8 @@
 //! Small models for tests.
 
-use std::fmt::Write;
-
 use sha2::{Digest, Sha256};
 
-use crate::artifact::FullSongModel;
+use crate::artifact::{FullSongModel, TENSOR_NAME, hex};
 use crate::config::{
     ARCHITECTURE_ID, CODEBOOK_SIZE, CODEBOOKS, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE,
     GeneratorConfig, Precision, SAMPLE_RATE,
@@ -14,14 +12,11 @@ use crate::config::{
 pub(crate) fn smallest() -> Vec<u8> {
     let count = 2 * 4 * 1024 * 2 + 2 * (4 * 4 + 3 * 2 * 2 + 2 * 2) + 2;
     let weights = 0.5f32.to_le_bytes().repeat(count);
-    let mut sha256 = String::new();
-    for byte in Sha256::digest(&weights) {
-        write!(sha256, "{byte:02x}").unwrap();
-    }
+    let sha256 = hex(&Sha256::digest(&weights));
     let manifest = serde_json::json!({
         "format": "safetensors", "format_version": 1, "model_id": "test",
         "architecture_id": ARCHITECTURE_ID, "codec_id": CODEC_ID, "codec_format_version": 1,
-        "tensor_name": "flat_parameters_v1", "tensor_dtype": "F32", "tensor_shape": [count],
+        "tensor_name": TENSOR_NAME, "tensor_dtype": "F32", "tensor_shape": [count],
         "parameter_count": count, "payload_bytes": count * 4, "payload_sha256": sha256,
         "initialization": {"scheme": "test", "seed": 0}, "decode_scale": 0.25,
         "config": {
@@ -34,7 +29,7 @@ pub(crate) fn smallest() -> Vec<u8> {
     });
     let header = serde_json::json!({
         "__metadata__": {"fahrstuhl_manifest": manifest.to_string()},
-        "flat_parameters_v1": {"dtype": "F32", "shape": [count], "data_offsets": [0, count * 4]}
+        TENSOR_NAME: {"dtype": "F32", "shape": [count], "data_offsets": [0, count * 4]}
     })
     .to_string();
     let mut file = (header.len() as u64).to_le_bytes().to_vec();
