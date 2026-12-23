@@ -1,7 +1,6 @@
 [package]
 name = "hmmly-ml-llm-tokenizer"
 description = "Byte-level tokenizers (BPE with optional BPE-Dropout, unigram LM) for language models"
-license = "MIT"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,7 +1,6 @@
 [package]
 name = "hmmly-ml-llm-ops"
 description = "Reference numerics (forward and analytic backward) for transformer language models"
-license = "MIT"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

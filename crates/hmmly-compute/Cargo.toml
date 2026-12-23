@@ -1,7 +1,6 @@
 [package]
 name = "hmmly-compute"
 description = "Backend-neutral compute device contracts shared by HMMly model runtimes"
-license = "MIT"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
