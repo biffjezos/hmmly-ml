@@ -1,4 +1,4 @@
-//! Loading the decoder from the model's `model.safetensors`. Only the file
+//! Loading the encoder and decoder from the model's `model.safetensors`. Only the file
 //! with the known hash is accepted; its sizes are still checked one by one.
 
 use std::io::Read;
@@ -7,8 +7,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use super::ops::{Conv, Lstm, Norm, Upsample};
-use super::{EMBEDDING, EncodecDecoder, Residual, Stage};
+use super::encoder::Down;
+use super::ops::{Conv, Lstm, Norm, Residual, Upsample};
+use super::{EMBEDDING, EncodecDecoder, EncodecEncoder, Stage};
 use crate::artifact::{ArtifactError, hex, read_header_bytes};
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS};
 
@@ -83,7 +84,31 @@ impl Tensors {
             weight: self.get(&format!("{prefix}.conv.weight"), &[output, input, kernel])?,
             bias: self.get(&format!("{prefix}.conv.bias"), &[output])?,
             norm: self.norm(prefix, output)?,
+            stride: 1,
         })
+    }
+
+    fn residual(&self, prefix: &str, width: usize) -> Result<Residual, WeightsError> {
+        Ok(Residual {
+            narrow: self.conv(&format!("{prefix}.block.1"), width, width / 2, 3)?,
+            widen: self.conv(&format!("{prefix}.block.3"), width / 2, width, 1)?,
+            shortcut: self.conv(&format!("{prefix}.shortcut"), width, width, 1)?,
+        })
+    }
+
+    fn codebooks(&self) -> Result<Vec<Vec<f32>>, WeightsError> {
+        (0..CODEBOOKS)
+            .map(|i| {
+                self.get(
+                    &format!("quantizer.layers.{i}.codebook.embed"),
+                    &[CODEBOOK_SIZE, EMBEDDING],
+                )
+            })
+            .collect()
+    }
+
+    fn lstms(&self, prefix: &str, size: usize) -> Result<Vec<Lstm>, WeightsError> {
+        (0..2).map(|layer| self.lstm(prefix, layer, size)).collect()
     }
 
     fn lstm(&self, prefix: &str, layer: usize, size: usize) -> Result<Lstm, WeightsError> {
@@ -102,20 +127,11 @@ impl Tensors {
     }
 
     fn decoder(&self) -> Result<EncodecDecoder, WeightsError> {
-        let codebooks = (0..CODEBOOKS)
-            .map(|i| {
-                self.get(
-                    &format!("quantizer.layers.{i}.codebook.embed"),
-                    &[CODEBOOK_SIZE, EMBEDDING],
-                )
-            })
-            .collect::<Result<_, _>>()?;
+        let codebooks = self.codebooks()?;
         // The layer numbers of the reference count its activations too.
         let mut width = 512;
         let input = self.conv("decoder.layers.0", EMBEDDING, width, 7)?;
-        let lstm = (0..2)
-            .map(|layer| self.lstm("decoder.layers.1", layer, width))
-            .collect::<Result<_, _>>()?;
+        let lstm = self.lstms("decoder.layers.1", width)?;
         let mut stages = Vec::new();
         for (ratio, at) in [(8, 3), (5, 6), (4, 9), (2, 12)] {
             let half = width / 2;
@@ -128,11 +144,7 @@ impl Tensors {
                     norm: self.norm(&up, half)?,
                     stride: ratio,
                 },
-                residual: Residual {
-                    narrow: self.conv(&format!("{residual}.block.1"), half, half / 2, 3)?,
-                    widen: self.conv(&format!("{residual}.block.3"), half / 2, half, 1)?,
-                    shortcut: self.conv(&format!("{residual}.shortcut"), half, half, 1)?,
-                },
+                residual: self.residual(&residual, half)?,
             });
             width = half;
         }
@@ -144,6 +156,51 @@ impl Tensors {
             output: self.conv("decoder.layers.15", width, 2, 7)?,
         })
     }
+
+    fn encoder(&self) -> Result<EncodecEncoder, WeightsError> {
+        let mut width = 32;
+        let input = self.conv("encoder.layers.0", 2, width, 7)?;
+        let mut stages = Vec::new();
+        for (ratio, at) in [(2, 1), (4, 4), (5, 7), (8, 10)] {
+            let down = format!("encoder.layers.{}", at + 2);
+            let mut conv = self.conv(&down, width, 2 * width, 2 * ratio)?;
+            conv.stride = ratio;
+            stages.push(Down {
+                residual: self.residual(&format!("encoder.layers.{at}"), width)?,
+                conv,
+            });
+            width *= 2;
+        }
+        Ok(EncodecEncoder {
+            input,
+            stages,
+            lstm: self.lstms("encoder.layers.13", width)?,
+            output: self.conv("encoder.layers.15", width, EMBEDDING, 7)?,
+            codebooks: self.codebooks()?,
+        })
+    }
+}
+
+/// Reads the file, accepts it only by its hash, and splits it into tensors.
+fn tensors(source: impl Read) -> Result<Tensors, WeightsError> {
+    let mut file = Vec::new();
+    usize::try_from(WEIGHTS_BYTES)
+        .ok()
+        .and_then(|size| file.try_reserve_exact(size + 1).ok())
+        .ok_or(ArtifactError::Memory)?;
+    source
+        .take(WEIGHTS_BYTES + 1)
+        .read_to_end(&mut file)
+        .map_err(ArtifactError::from)?;
+    if hex(&Sha256::digest(&file)) != WEIGHTS_SHA256 {
+        return Err(WeightsError::Hash);
+    }
+    let mut rest = file.as_slice();
+    let header = read_header_bytes(&mut rest)?;
+    let entries =
+        serde_json::from_slice(&header).map_err(|e| ArtifactError::Header(e.to_string()))?;
+    let data = rest.to_vec();
+    Ok(Tensors { entries, data })
 }
 
 impl EncodecDecoder {
@@ -152,24 +209,17 @@ impl EncodecDecoder {
     /// # Errors
     /// [`WeightsError`] if reading fails or the file is not the accepted one.
     pub fn load(source: impl Read) -> Result<Self, WeightsError> {
-        let mut file = Vec::new();
-        usize::try_from(WEIGHTS_BYTES)
-            .ok()
-            .and_then(|size| file.try_reserve_exact(size + 1).ok())
-            .ok_or(ArtifactError::Memory)?;
-        source
-            .take(WEIGHTS_BYTES + 1)
-            .read_to_end(&mut file)
-            .map_err(ArtifactError::from)?;
-        if hex(&Sha256::digest(&file)) != WEIGHTS_SHA256 {
-            return Err(WeightsError::Hash);
-        }
-        let mut rest = file.as_slice();
-        let header = read_header_bytes(&mut rest)?;
-        let entries =
-            serde_json::from_slice(&header).map_err(|e| ArtifactError::Header(e.to_string()))?;
-        let data = rest.to_vec();
-        Tensors { entries, data }.decoder()
+        tensors(source)?.decoder()
+    }
+}
+
+impl EncodecEncoder {
+    /// Loads the encoder from the model's `model.safetensors`.
+    ///
+    /// # Errors
+    /// [`WeightsError`] if reading fails or the file is not the accepted one.
+    pub fn load(source: impl Read) -> Result<Self, WeightsError> {
+        tensors(source)?.encoder()
     }
 }
 

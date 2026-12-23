@@ -14,13 +14,14 @@ pub(super) struct Signal {
     pub(super) data: Vec<f32>,
 }
 
-/// A 1-D convolution of stride 1 followed by one-group normalisation.
-/// `weight` is `[out, in, kernel]`.
+/// A 1-D convolution followed by one-group normalisation. `weight` is
+/// `[out, in, kernel]`.
 #[derive(Debug)]
 pub(super) struct Conv {
     pub(super) weight: Vec<f32>,
     pub(super) bias: Vec<f32>,
     pub(super) norm: Norm,
+    pub(super) stride: usize,
 }
 
 /// A transposed convolution followed by one-group normalisation and the trim
@@ -91,7 +92,8 @@ fn reflect(index: usize, left: usize, time: usize, pad: usize) -> Option<usize> 
 }
 
 impl Conv {
-    /// Convolves with reflected padding that keeps the length.
+    /// Convolves with reflected padding: one output per `stride` inputs, the
+    /// last possibly of fewer, which are padded on the right.
     pub(super) fn apply(&self, x: &Signal) -> Result<Signal, OpError> {
         let channels = self.bias.len();
         let step = channels
@@ -99,33 +101,38 @@ impl Conv {
             .filter(|&n| n > 0 && self.weight.len().is_multiple_of(n))
             .ok_or(OpError::ShapeMismatch)?;
         let kernel = self.weight.len() / step;
-        let total = kernel.checked_sub(1).ok_or(OpError::ShapeMismatch)?;
-        let (left, right) = (total - total / 2, total / 2);
+        let total = kernel
+            .checked_sub(self.stride)
+            .ok_or(OpError::ShapeMismatch)?;
         let time = x.time;
-        if x.data.len() != x.channels * time {
+        if self.stride == 0 || time == 0 || x.data.len() != x.channels * time {
             return Err(OpError::ShapeMismatch);
         }
+        let outputs = time.div_ceil(self.stride);
+        let left = total - total / 2;
+        let right = total / 2 + outputs * self.stride - time;
         // Each column holds the `in * kernel` samples one output step sees.
         let inner = x.channels * kernel;
-        let mut columns = zeroed_f32(inner.checked_mul(time).ok_or(OpError::Overflow)?)?;
-        for (i, row) in columns.chunks_exact_mut(time.max(1)).enumerate() {
+        let mut columns = zeroed_f32(inner.checked_mul(outputs).ok_or(OpError::Overflow)?)?;
+        for (i, row) in columns.chunks_exact_mut(outputs).enumerate() {
             let (channel, tap) = (i / kernel, i % kernel);
             let source = &x.data[channel * time..(channel + 1) * time];
             for (t, value) in row.iter_mut().enumerate() {
-                *value = reflect(t + tap, left, time, left.max(right)).map_or(0.0, |s| source[s]);
+                *value = reflect(t * self.stride + tap, left, time, left.max(right))
+                    .map_or(0.0, |s| source[s]);
             }
         }
         let shape = MatmulShape {
             rows: channels,
             inner,
-            cols: time,
+            cols: outputs,
         };
         let mut out = Signal {
             channels,
-            time,
+            time: outputs,
             data: matmul_f32(&self.weight, Transpose::No, &columns, Transpose::No, shape)?,
         };
-        for (row, &bias) in out.data.chunks_exact_mut(time.max(1)).zip(&self.bias) {
+        for (row, &bias) in out.data.chunks_exact_mut(outputs).zip(&self.bias) {
             for v in row {
                 *v += bias;
             }
@@ -260,6 +267,31 @@ impl Lstm {
     }
 }
 
+/// A residual unit: two convolutions beside a shortcut.
+#[derive(Debug)]
+pub(super) struct Residual {
+    pub(super) narrow: Conv,
+    pub(super) widen: Conv,
+    pub(super) shortcut: Conv,
+}
+
+impl Residual {
+    pub(super) fn apply(&self, x: Signal) -> Result<Signal, OpError> {
+        let shortcut = self.shortcut.apply(&x)?;
+        let narrow = self.narrow.apply(&elu(x))?;
+        add(self.widen.apply(&elu(narrow))?, &shortcut)
+    }
+}
+
+/// The LSTM layers with the input added to their output.
+pub(super) fn recurrent(layers: &[Lstm], mut x: Signal) -> Result<Signal, OpError> {
+    let skip = x.clone();
+    for layer in layers {
+        x = layer.apply(&x)?;
+    }
+    add(x, &skip)
+}
+
 /// ELU with alpha 1.
 pub(super) fn elu(mut x: Signal) -> Signal {
     for v in &mut x.data {
@@ -351,9 +383,31 @@ mod tests {
             weight: vec![1.0, 0.0, 10.0],
             bias: vec![0.0],
             norm: unit_norm(),
+            stride: 1,
         };
         let out = conv.apply(&signal(vec![1.0, 2.0, 3.0, 4.0])).unwrap();
         close(&out.data, &normalised(&[22.0, 31.0, 42.0, 33.0]));
+    }
+
+    #[test]
+    fn a_strided_convolution_pads_the_last_step() {
+        // Kernel 4, stride 2, five samples: three outputs, one sample of
+        // padding on the left and two on the right.
+        let conv = Conv {
+            weight: vec![1.0, 10.0, 100.0, 1000.0],
+            bias: vec![0.0],
+            norm: unit_norm(),
+            stride: 2,
+        };
+        let out = conv.apply(&signal(vec![1.0, 2.0, 3.0, 4.0, 5.0])).unwrap();
+        let raw = [3212.0, 5432.0, 3454.0];
+        let mean = raw.iter().sum::<f32>() / 3.0;
+        let variance = raw.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / 3.0;
+        let expected: Vec<f32> = raw
+            .iter()
+            .map(|v| (v - mean) / (variance + NORM_EPS).sqrt())
+            .collect();
+        close(&out.data, &expected);
     }
 
     #[test]
