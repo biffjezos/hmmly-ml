@@ -12,6 +12,16 @@
 //! [`Blocking::PRODUCTION`], and the tests run both the production values
 //! (on shapes that cross both borders) and a small blocking that crosses the
 //! borders cheaply, also under Miri.
+//!
+//! Large products run on several threads ([`Threads`]). The output rows are
+//! cut into bands; each band is computed by exactly one thread with the same
+//! per-element order of operations (one accumulator, `inner` ascending), and
+//! no two threads touch the same output element or share a partial sum. So
+//! the result is bit-identical for every thread count, and a thread that
+//! cannot be started only means fewer workers share the same bands.
+
+use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
 
 use crate::{MatmulShape, OpError, Transpose, zeroed_f32};
 
@@ -41,6 +51,75 @@ impl Blocking {
     }
 }
 
+/// The two operands of a product and its shape.
+#[derive(Clone, Copy)]
+pub(crate) struct Operands<'a> {
+    pub(crate) a: &'a [f32],
+    pub(crate) a_op: Transpose,
+    pub(crate) b: &'a [f32],
+    pub(crate) b_op: Transpose,
+    pub(crate) shape: MatmulShape,
+}
+
+/// How a product is cut up and run.
+#[derive(Clone, Copy)]
+pub(crate) struct Tuning {
+    pub(crate) blocking: Blocking,
+    pub(crate) threads: Threads,
+}
+
+/// How many threads a product may use.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Threads {
+    /// The most threads, including the calling one.
+    max: usize,
+    /// Multiply-adds one extra thread must be worth before it is used.
+    per_thread_work: usize,
+}
+
+impl Threads {
+    /// One thread, whatever the size.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) const SINGLE: Self = Self::new(1, usize::MAX);
+
+    /// Up to `max` threads, one more for each `per_thread_work` multiply-adds
+    /// (both non-zero, checked when a constant is built).
+    pub(crate) const fn new(max: usize, per_thread_work: usize) -> Self {
+        assert!(max > 0 && per_thread_work > 0);
+        Self {
+            max,
+            per_thread_work,
+        }
+    }
+
+    /// What `matmul_f32` uses: the machine's parallelism, and a thread only
+    /// for each million multiply-adds, so small products stay on the calling
+    /// thread. One thread on `wasm32`, which has no threads to start.
+    pub(crate) fn production() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            Self::new(cores, 1 << 20)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::SINGLE
+        }
+    }
+
+    /// Threads for a product of `shape`: at least one, and never more than
+    /// there are tile rows to share.
+    pub(crate) fn for_product(self, shape: MatmulShape) -> usize {
+        let work = shape
+            .rows
+            .saturating_mul(shape.inner)
+            .saturating_mul(shape.cols);
+        (work / self.per_thread_work)
+            .clamp(1, self.max)
+            .min(shape.rows.div_ceil(MR))
+    }
+}
+
 /// Element `(row, k)` of `op(a)`; `rows` and `inner` are the product's shape.
 fn a_at(a: &[f32], op: Transpose, shape: MatmulShape, row: usize, k: usize) -> f32 {
     match op {
@@ -60,34 +139,94 @@ fn b_at(b: &[f32], op: Transpose, shape: MatmulShape, k: usize, col: usize) -> f
 /// `out += op(a) * op(b)` for an `out` of zeros, `out` being `rows x cols`.
 /// The caller has checked every length.
 pub(crate) fn multiply(
-    a: &[f32],
-    a_op: Transpose,
-    b: &[f32],
-    b_op: Transpose,
-    shape: MatmulShape,
-    blocking: Blocking,
+    operands: Operands<'_>,
+    tuning: Tuning,
     out: &mut [f32],
 ) -> Result<(), OpError> {
-    let Blocking {
-        mc: row_block,
-        kc: k_block,
-    } = blocking;
+    let Operands {
+        a,
+        a_op,
+        b,
+        b_op,
+        shape,
+    } = operands;
+    let Tuning { blocking, threads } = tuning;
     if shape.rows == 0 || shape.cols == 0 || shape.inner == 0 {
         return Ok(());
     }
     if shape.rows < MR {
         return skinny(a, a_op, b, b_op, shape, out);
     }
-    // Packing buffers sized for the largest block this product uses.
+    let count = threads.for_product(shape);
+    if count == 1 {
+        return band(operands, blocking, 0..shape.rows, out);
+    }
+    let band_rows = shape.rows.div_ceil(count).next_multiple_of(MR);
+    let jobs: Vec<(Range<usize>, &mut [f32])> = out
+        .chunks_mut(band_rows * shape.cols)
+        .enumerate()
+        .map(|(index, chunk)| {
+            let start = index * band_rows;
+            (start..(start + band_rows).min(shape.rows), chunk)
+        })
+        .collect();
+    let queue = Mutex::new(jobs);
+    // Every worker takes bands until none are left; which worker runs which
+    // band changes nothing in the result.
+    let work = || -> Result<(), OpError> {
+        loop {
+            let job = queue.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            let Some((rows, chunk)) = job else {
+                return Ok(());
+            };
+            band(operands, blocking, rows, chunk)?;
+        }
+    };
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..count)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut result = work();
+        for helper in helpers {
+            match helper.join() {
+                Ok(done) => result = result.and(done),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        result
+    })
+}
+
+/// The output rows `rows` of the product; `out` holds exactly those rows
+/// (`rows.len() x cols`).
+fn band(
+    operands: Operands<'_>,
+    blocking: Blocking,
+    rows: Range<usize>,
+    out: &mut [f32],
+) -> Result<(), OpError> {
+    let Operands {
+        a,
+        a_op,
+        b,
+        b_op,
+        shape,
+    } = operands;
+    let Blocking {
+        mc: row_block,
+        kc: k_block,
+    } = blocking;
+    let band_rows = rows.len();
+    // Packing buffers sized for the largest block this band uses.
     let k_max = k_block.min(shape.inner);
-    let rows_max = row_block.min(shape.rows).next_multiple_of(MR);
+    let rows_max = row_block.min(band_rows).next_multiple_of(MR);
     let mut a_pack = zeroed_f32(rows_max * k_max)?;
     let mut b_pack = zeroed_f32(k_max * NR)?;
     for k0 in (0..shape.inner).step_by(k_block) {
         let kc = k_block.min(shape.inner - k0);
-        for r0 in (0..shape.rows).step_by(row_block) {
-            let mc = row_block.min(shape.rows - r0);
-            pack_a(a, a_op, shape, (r0, mc), (k0, kc), &mut a_pack);
+        for r0 in (0..band_rows).step_by(row_block) {
+            let mc = row_block.min(band_rows - r0);
+            pack_a(a, a_op, shape, (rows.start + r0, mc), (k0, kc), &mut a_pack);
             for c0 in (0..shape.cols).step_by(NR) {
                 let nc = NR.min(shape.cols - c0);
                 pack_b(b, b_op, shape, (k0, kc), (c0, nc), &mut b_pack);
