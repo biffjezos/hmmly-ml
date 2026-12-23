@@ -1,9 +1,48 @@
-# Backend consolidation plan (revision 3)
+# Backend consolidation plan (revision 4)
 
 Shared by scriptonait, fsd-17, bbn, fahrstuhlmusik and the hmmly-* libraries.
-Revision 3 (2026-12-19) and revision 2 (2026-12-17) are at the top; the
-original draft follows unchanged below them. Where they disagree the newest
+Revisions 4 (2026-12-23), 3 (2026-12-19) and 2 (2026-12-17) are at the top;
+the original draft follows unchanged below them. Where they disagree the newest
 revision wins.
+
+## Revision 4: preprocessing to hmmly-media, models to hmmly-ml
+
+Owner decision (2026-12-23). The owner's words to the regression gate, as the
+gate relayed them, verbatim:
+
+> "all preprocessing (text, audio, video), codecs, etc move to hmmly-media,
+> everything that is closely machine learning related, like models move from
+> the application layer hmmly-ml (-text, -audio, -video). The apps
+> 'scriptonait', 'fahrstuhlmusik', 'fsd-17' have to import most of the code
+> from the hmmly core libraries. If apps are missing code that is related code
+> to ai (ml), or processing media, they should ask the respective devs to
+> implement it. You will still have to approve and check for decoupled code,
+> without duplicate code and also secure code."
+
+What follows from it:
+
+- Preprocessing and codecs (text, audio, video) belong to `hmmly-media`.
+  Models belong to `hmmly-ml`. The audio model is `hmmly-ml-audio`; audio
+  decoding, resampling and codec packing are `hmmly-media`'s (`hmmly-audio`).
+  The owner said the same to the hmmly-ml developer on the same day.
+- Where this differs from revisions 2 and 3, this revision wins.
+
+Tokenizer (owner decision, same day, as the gate relayed it, verbatim):
+"We move tokenizers to hmmly media. The projects that used the MIT license
+must remove it and noy add any other license."
+
+- The tokenizer belongs to `hmmly-media`. `hmmly-media` takes it;
+  `hmmly-ml-llm-tokenizer` is deleted from `hmmly-ml` in a later change, after
+  it has landed there. Until then it is a recorded second copy and gets no new
+  features.
+- License: the crates carry no license. No `license` field, no `LICENSE` file,
+  and no other license in its place. Third-party license files and the
+  third-party allow list of `cargo-deny` stay.
+
+Open, waiting for the owner; nothing moves until answered:
+
+- The `hmmly-ml-llm-data` row of revision 3 (corpus, prep, mix, qa,
+  screenplay, instruct, json): much of it is text preprocessing.
 
 ## Revision 3: language-model numerics and tokenizer move into hmmly-ml
 
