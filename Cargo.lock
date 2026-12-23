@@ -483,6 +483,7 @@ dependencies = [
 name = "hmmly-ml-audio"
 version = "0.1.0"
 dependencies = [
+ "hmmly-ml-llm-ops",
  "serde",
  "serde_json",
  "sha2",
