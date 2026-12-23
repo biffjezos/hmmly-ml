@@ -1,10 +1,10 @@
 //! The check of the installed cards: the CUDA engine against the CPU
 //! reference on random models, and the speed of generation. It reads no
-//! files and needs no network; its lines hold only the cards' names, sizes
-//! and results, so they can go into a log.
+//! files, takes no input and needs no network. Its [`Report`] and the lines it
+//! logs hold only the cards' names, sizes, results and error texts.
 
 use std::ops::ControlFlow;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use hmmly_compute::ComputeDevice;
@@ -19,6 +19,69 @@ use hmmly_ml_audio::model::{BOS, Frame};
 use hmmly_ml_llm_ops::Rng;
 
 use crate::CudaEngine;
+
+/// What one comparison with the CPU reference found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaseReport {
+    /// Which model.
+    pub name: &'static str,
+    /// The largest difference, relative to the largest reference value.
+    pub difference: f32,
+    /// Whether the difference is within the tolerance.
+    pub passed: bool,
+}
+
+/// The check of one card.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CardReport {
+    /// The driver's number of the card.
+    pub ordinal: u32,
+    /// The card's name; empty if it could not be opened.
+    pub name: String,
+    /// The kernel class, for example `pascal`.
+    pub class: Option<&'static str>,
+    /// Total memory in bytes.
+    pub memory_bytes: Option<u64>,
+    /// The comparisons that ran.
+    pub cases: Vec<CaseReport>,
+    /// Frames generated per second with the default preset.
+    pub frames_per_second: Option<f64>,
+    /// What stopped the check of this card.
+    pub error: Option<String>,
+}
+
+impl CardReport {
+    /// Whether every comparison ran and passed and the speed was measured.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.error.is_none()
+            && self.cases.len() == CASES.len()
+            && self.cases.iter().all(|case| case.passed)
+            && self.frames_per_second.is_some()
+    }
+}
+
+/// The check of all installed cards.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Report {
+    /// One entry per card that was started.
+    pub cards: Vec<CardReport>,
+    /// Why no card could be listed.
+    pub error: Option<String>,
+    /// Whether the check was cancelled before it finished.
+    pub cancelled: bool,
+}
+
+impl Report {
+    /// Whether there is a card and every card passed, with nothing cancelled.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        !self.cancelled
+            && self.error.is_none()
+            && !self.cards.is_empty()
+            && self.cards.iter().all(CardReport::passed)
+    }
+}
 
 /// The models compared: a small one, sizes that are no multiple of a tile,
 /// and one whose attention crosses several blocks of keys.
@@ -156,11 +219,13 @@ fn compare(runtime: &CudaRuntime, case: &Case) -> Result<f32, Box<dyn std::error
     Ok(worst)
 }
 
-/// Frames per second while generating a few seconds with the default preset.
+/// Frames per second while generating a few seconds with the default preset,
+/// `None` if cancelled.
 fn speed(
     runtime: &CudaRuntime,
+    cancel: &AtomicBool,
     log: &mut dyn FnMut(&str),
-) -> Result<f64, Box<dyn std::error::Error>> {
+) -> Result<Option<f64>, Box<dyn std::error::Error>> {
     let case = Case {
         name: "speed",
         layers: 12,
@@ -181,7 +246,7 @@ fn speed(
     };
     let started = Instant::now();
     let mut frames = 0;
-    generate(&mut engine, options, &AtomicBool::new(false), |chunk| {
+    generate(&mut engine, options, cancel, |chunk| {
         frames += chunk.len();
         log(&format!(
             "  {frames} frames after {:.1} s",
@@ -189,65 +254,133 @@ fn speed(
         ));
         ControlFlow::Continue(())
     })?;
-    Ok(f64::from(u32::try_from(frames)?) / started.elapsed().as_secs_f64())
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    Ok(Some(
+        f64::from(u32::try_from(frames)?) / started.elapsed().as_secs_f64(),
+    ))
 }
 
-/// Checks one card and returns whether every comparison passed.
-fn check_card(ordinal: u32, log: &mut dyn FnMut(&str)) -> Result<bool, Box<dyn std::error::Error>> {
-    let runtime = CudaRuntime::new(ordinal)?;
+/// Fills `card` as the checks of one card run.
+fn check_card(
+    card: &mut CardReport,
+    cancel: &AtomicBool,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = CudaRuntime::new(card.ordinal)?;
     let (major, minor) = runtime.capability();
     let info = runtime.info();
-    let memory = info
-        .total_memory_bytes
+    card.name.clone_from(&info.name);
+    card.memory_bytes = info.total_memory_bytes;
+    let memory = card
+        .memory_bytes
         .map_or_else(|| "unknown".to_owned(), |b| format!("{} MiB", b >> 20));
     log(&format!(
-        "device {ordinal}: {} (sm_{major}{minor}, memory {memory})",
-        info.name
+        "device {}: {} (sm_{major}{minor}, memory {memory})",
+        card.ordinal, card.name
     ));
-    let mut passed = true;
+    card.class = Some(runtime.class()?.name());
     for case in &CASES {
-        let worst = compare(&runtime, case)?;
-        let ok = worst <= TOLERANCE;
-        passed &= ok;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let difference = compare(&runtime, case)?;
+        let passed = difference <= TOLERANCE;
         log(&format!(
-            "{}: {} (largest difference {worst:e})",
+            "{}: {} (largest difference {difference:e})",
             case.name,
-            if ok { "PASS" } else { "FAIL" }
+            if passed { "PASS" } else { "FAIL" }
         ));
+        card.cases.push(CaseReport {
+            name: case.name,
+            difference,
+            passed,
+        });
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
     }
     log(&format!(
         "speed: 12 layers, width 768, context 4500 (real time needs {FRAME_RATE} frames/s)"
     ));
-    let speed = speed(&runtime, log)?;
-    log(&format!("speed: {speed:.0} frames/s"));
-    Ok(passed)
+    card.frames_per_second = speed(&runtime, cancel, log)?;
+    if let Some(speed) = card.frames_per_second {
+        log(&format!("speed: {speed:.0} frames/s"));
+    }
+    Ok(())
 }
 
 /// Checks every installed NVIDIA card, handing each line of the report to
-/// `log`, and returns whether there is a card and all of them passed. It
-/// takes a while and the cards' memory, so run nothing else on them.
-pub fn check_all(log: &mut dyn FnMut(&str)) -> bool {
-    let passed = match device_count() {
-        Ok(0) => {
-            log("no NVIDIA card found");
-            false
+/// `log` as it happens. Setting `cancel` stops it between comparisons and
+/// between generated frames. It blocks for a while and uses the cards'
+/// memory, so run nothing else on them.
+pub fn check_all(cancel: &AtomicBool, log: &mut dyn FnMut(&str)) -> Report {
+    let mut report = Report::default();
+    match device_count() {
+        Ok(0) => report.error = Some("no NVIDIA card found".to_owned()),
+        Ok(count) => {
+            for ordinal in 0..count {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut card = CardReport {
+                    ordinal,
+                    ..CardReport::default()
+                };
+                if let Err(error) = check_card(&mut card, cancel, log) {
+                    log(&format!("device {ordinal}: ERROR: {error}"));
+                    card.error = Some(error.to_string());
+                }
+                report.cards.push(card);
+            }
         }
-        Ok(count) => (0..count).fold(true, |passed, ordinal| {
-            let card = check_card(ordinal, log).unwrap_or_else(|error| {
-                log(&format!("device {ordinal}: ERROR: {error}"));
-                false
-            });
-            passed && card
-        }),
-        Err(error) => {
-            log(&format!("ERROR: {error}"));
-            false
-        }
-    };
-    log(if passed {
+        Err(error) => report.error = Some(error.to_string()),
+    }
+    if let Some(error) = &report.error {
+        log(&format!("ERROR: {error}"));
+    }
+    report.cancelled = cancel.load(Ordering::Relaxed);
+    log(if report.cancelled {
+        "RESULT: CANCELLED"
+    } else if report.passed() {
         "RESULT: PASS"
     } else {
         "RESULT: FAIL"
     });
-    passed
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_check_of_some_card_passes() {
+        let case = |passed| CaseReport {
+            name: "c",
+            difference: 0.0,
+            passed,
+        };
+        let card = CardReport {
+            cases: vec![case(true); CASES.len()],
+            frames_per_second: Some(1.0),
+            ..CardReport::default()
+        };
+        let report = |card: CardReport| Report {
+            cards: vec![card],
+            ..Report::default()
+        };
+        assert!(report(card.clone()).passed());
+        assert!(!Report::default().passed());
+        let mut failed = card.clone();
+        failed.cases[1] = case(false);
+        assert!(!report(failed).passed());
+        let mut unfinished = card.clone();
+        unfinished.cases.pop();
+        assert!(!report(unfinished).passed());
+        let mut cancelled = report(card);
+        cancelled.cancelled = true;
+        assert!(!cancelled.passed());
+    }
 }
