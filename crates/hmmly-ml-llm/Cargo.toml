@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 hmmly-ml-llm-ops.workspace = true
-hmmly-ml-llm-tokenizer.workspace = true
+hmmly-tokenizer.workspace = true
 
 [lib]
 crate-type = ["rlib"]

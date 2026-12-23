@@ -11,7 +11,7 @@
 //! - a final RMS norm before the tied output projection.
 
 use hmmly_ml_llm_ops::Rng;
-use hmmly_ml_llm_tokenizer::BASE_VOCAB_SIZE;
+use hmmly_tokenizer::BASE_VOCAB_SIZE;
 
 pub use hmmly_ml_llm_ops::Activation;
 
