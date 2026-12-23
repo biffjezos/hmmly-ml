@@ -31,15 +31,31 @@ pub struct FullSongModel {
 }
 
 impl FullSongModel {
-    /// A model without a file, so that tests need not hash one.
-    #[cfg(test)]
-    pub(crate) fn from_parts(config: GeneratorConfig, weights: Vec<f32>) -> Self {
-        Self {
-            model_id: "test".to_owned(),
+    /// A model from weights in memory, for new or trained weights.
+    ///
+    /// # Errors
+    /// [`ArtifactError`] if the configuration is refused, the number of
+    /// weights differs from it, or a weight is not finite.
+    pub fn from_weights(
+        model_id: &str,
+        config: GeneratorConfig,
+        weights: Vec<f32>,
+    ) -> Result<Self, ArtifactError> {
+        if !valid_id(model_id) {
+            return Err(ArtifactError::Manifest("model_id"));
+        }
+        if u64::try_from(weights.len()).ok() != Some(config.parameter_count()?) {
+            return Err(ArtifactError::Manifest("parameter_count"));
+        }
+        if weights.iter().any(|w| !w.is_finite()) {
+            return Err(ArtifactError::NotFinite);
+        }
+        Ok(Self {
+            model_id: model_id.to_owned(),
             config,
             decode_scale: DEFAULT_DECODE_SCALE,
             weights,
-        }
+        })
     }
 
     /// The identifier the file carries.
@@ -191,14 +207,7 @@ fn check(manifest: &Manifest, tensor: &Tensor) -> Result<usize, ArtifactError> {
     let fields = [
         (manifest.format == "safetensors", "format"),
         (manifest.format_version == FORMAT_VERSION, "format_version"),
-        (
-            !id.is_empty()
-                && id.len() <= 96
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            "model_id",
-        ),
+        (valid_id(id), "model_id"),
         (
             manifest.architecture_id == ARCHITECTURE_ID,
             "architecture_id",
@@ -227,6 +236,15 @@ fn check(manifest: &Manifest, tensor: &Tensor) -> Result<usize, ArtifactError> {
         return Err(ArtifactError::Manifest(field));
     }
     usize::try_from(count).map_err(|_| ArtifactError::Memory)
+}
+
+/// 1 to 96 ASCII letters, digits, `-` or `_`.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn read_weights(
@@ -364,5 +382,22 @@ mod tests {
             read_weights(&mut &nan[..], 1, ""),
             Err(ArtifactError::NotFinite)
         ));
+    }
+
+    #[test]
+    fn weights_in_memory_are_checked_like_a_file() {
+        let loaded = load(&smallest()[..]).unwrap();
+        let config = loaded.config().clone();
+        let build = |id, weights| match FullSongModel::from_weights(id, config.clone(), weights) {
+            Ok(model) => model.weights().len().to_string(),
+            Err(error) => error.to_string(),
+        };
+        let weights = loaded.weights().to_vec();
+        assert_eq!(build("m", weights.clone()), "16450");
+        assert!(build("a b", weights.clone()).contains("model_id"));
+        assert!(build("m", weights[1..].to_vec()).contains("parameter_count"));
+        let mut broken = weights;
+        broken[0] = f32::INFINITY;
+        assert!(build("m", broken).contains("not finite"));
     }
 }
