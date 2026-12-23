@@ -2,6 +2,7 @@
 //! `[channels, time]`, row-major.
 
 use hmmly_compute_cpu::{MatmulShape, OpError, Transpose, matmul_f32, reserve_f32, zeroed_f32};
+use hmmly_ml_llm_ops::sigmoid;
 
 const NORM_EPS: f32 = 1e-5;
 
@@ -257,10 +258,6 @@ impl Lstm {
             data,
         })
     }
-}
-
-fn sigmoid(x: f32) -> f32 {
-    (1.0 + (-x).exp()).recip()
 }
 
 /// ELU with alpha 1.
