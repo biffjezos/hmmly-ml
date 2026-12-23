@@ -299,6 +299,10 @@ impl<'a> Recordings<'a> {
 /// every step; values out of range are ignored. `cancel` is checked before
 /// every example. An error from `on_event` stops the run.
 ///
+/// A resumed engine keeps its step count and optimizer state, but epochs are
+/// counted from zero again: a run resumed with the same settings does all its
+/// epochs once more.
+///
 /// # Errors
 /// [`TrainError`] for data that does not fit, a diverged loss, a failed pass
 /// or a failed handler.

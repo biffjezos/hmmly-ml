@@ -9,7 +9,9 @@ use hmmly_ml_llm_ops::{
 
 use crate::artifact::FullSongModel;
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS};
-use crate::model::{Block, BlockCache, EPS, Frame, add, next_state, rotate, rotate_back};
+use crate::model::{
+    Block, BlockCache, EPS, FeedForward, Frame, add, feed_forward, next_state, rotate, rotate_back,
+};
 
 use super::TrainError;
 
@@ -190,10 +192,14 @@ fn backward_block(
         &mut x1,
         &linear_fwd(&attended, weights.o, rows, width, width)?,
     );
-    let (n2, inv2) = rmsnorm_fwd(&x1, weights.norm2, rows, width, EPS)?;
-    let gate = linear_fwd(&n2, weights.gate, rows, width, ffn)?;
-    let up = linear_fwd(&n2, weights.up, rows, width, ffn)?;
-    let gated = Activation::SwiGlu.forward(&gate, &up)?;
+    let mut output = x1.clone();
+    let FeedForward {
+        normed: n2,
+        inv_rms: inv2,
+        gate,
+        up,
+        gated,
+    } = feed_forward(&mut output, weights, width, ffn)?;
 
     let (d_gated, d_down) = linear_bwd(dy, &gated, weights.down, rows, ffn, width)?;
     let act = Activation::SwiGlu.backward(&d_gated, &gate, &up)?;

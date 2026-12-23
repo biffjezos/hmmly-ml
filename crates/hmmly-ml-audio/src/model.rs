@@ -301,16 +301,42 @@ impl FullSongModel {
             &linear_fwd(&attended, weights.o, rows, hidden, hidden)?,
         );
 
-        let (normed, _) = rmsnorm_fwd(&x, weights.norm2, rows, hidden, EPS)?;
-        let gate = linear_fwd(&normed, weights.gate, rows, hidden, ffn)?;
-        let up = linear_fwd(&normed, weights.up, rows, hidden, ffn)?;
-        let gated = Activation::SwiGlu.forward(&gate, &up)?;
-        add(
-            &mut x,
-            &linear_fwd(&gated, weights.down, rows, ffn, hidden)?,
-        );
+        feed_forward(&mut x, weights, hidden, ffn)?;
         Ok(x)
     }
+}
+
+/// What the feed-forward half of a block computed on the way, for the
+/// backward pass.
+pub(crate) struct FeedForward {
+    pub(crate) normed: Vec<f32>,
+    pub(crate) inv_rms: Vec<f32>,
+    pub(crate) gate: Vec<f32>,
+    pub(crate) up: Vec<f32>,
+    pub(crate) gated: Vec<f32>,
+}
+
+/// The second half of a block: the gated feed-forward on the normalised `x`,
+/// added back to it.
+pub(crate) fn feed_forward(
+    x: &mut [f32],
+    weights: &Block<'_>,
+    hidden: usize,
+    ffn: usize,
+) -> Result<FeedForward, ForwardError> {
+    let rows = x.len() / hidden;
+    let (normed, inv_rms) = rmsnorm_fwd(x, weights.norm2, rows, hidden, EPS)?;
+    let gate = linear_fwd(&normed, weights.gate, rows, hidden, ffn)?;
+    let up = linear_fwd(&normed, weights.up, rows, hidden, ffn)?;
+    let gated = Activation::SwiGlu.forward(&gate, &up)?;
+    add(x, &linear_fwd(&gated, weights.down, rows, ffn, hidden)?);
+    Ok(FeedForward {
+        normed,
+        inv_rms,
+        gate,
+        up,
+        gated,
+    })
 }
 
 /// The projections of queries or keys, `[rows, heads * head_dim]`, reordered

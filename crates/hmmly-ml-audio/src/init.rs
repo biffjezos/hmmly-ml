@@ -1,14 +1,15 @@
-//! The starting weights of a new model: the scheme
-//! `seeded-xorshift64star-uniform-v1` fahrstuhlmusik's files name.
+//! The starting weights of a new model.
+
+use hmmly_ml_llm_ops::Rng;
 
 use crate::artifact::{ArtifactError, FullSongModel};
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
 
-const SCHEME: &str = "seeded-xorshift64star-uniform-v1";
+const SCHEME: &str = "seeded-splitmix64-uniform-v1";
 
 impl FullSongModel {
     /// A new model: every matrix uniform in `±sqrt(2 / hidden_size)` from
-    /// `seed` (0 counts as 1), every normalisation gain one.
+    /// `seed`, every normalisation gain one.
     ///
     /// # Errors
     /// [`ArtifactError`] if the identifier or the configuration is refused or
@@ -32,22 +33,17 @@ impl FullSongModel {
         };
         #[expect(clippy::cast_precision_loss, reason = "a width of at most 4096")]
         let scale = (2.0 / d as f32).sqrt();
-        let mut state = seed.max(1);
+        let mut random = Rng::seed_from_u64(seed);
         let mut weights = Vec::new();
         weights
             .try_reserve_exact(count)
             .map_err(|_| ArtifactError::Memory)?;
         weights.extend((0..count).map(|i| {
             if gain(i) {
-                return 1.0;
+                1.0
+            } else {
+                (random.next_f32() * 2.0 - 1.0) * scale
             }
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            let bits = state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40;
-            #[expect(clippy::cast_precision_loss, reason = "24 bits")]
-            let unit = bits as f32 / 16_777_215.0;
-            (unit * 2.0 - 1.0) * scale
         }));
         let mut model = Self::from_weights(model_id, config, weights)?;
         model.set_initialization(SCHEME, seed);
