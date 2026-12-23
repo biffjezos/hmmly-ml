@@ -39,10 +39,17 @@ must remove it and noy add any other license."
   and no other license in its place. Third-party license files and the
   third-party allow list of `cargo-deny` stay.
 
-Open, waiting for the owner; nothing moves until answered:
+Training data (owner decision, same day, to the hmmly-ml developer,
+verbatim): "Yes. Whole crate to hmmly-media, you keep the models."
 
 - The `hmmly-ml-llm-data` row of revision 3 (corpus, prep, mix, qa,
-  screenplay, instruct, json): much of it is text preprocessing.
+  screenplay, instruct, json) belongs to `hmmly-media`. `hmmly-ml` does not
+  create that crate.
+- Code in those modules that runs a model (instruct's length guard uses the
+  config, the model and generation) stays with the models in `hmmly-ml`.
+- The model crates take the tokenizer and data types from `hmmly-media`:
+  `hmmly-ml` depends on `hmmly-media`, never the other way round. This
+  replaces the direction in revision 2.
 
 ## Revision 3: language-model numerics and tokenizer move into hmmly-ml
 
