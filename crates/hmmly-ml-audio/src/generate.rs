@@ -70,12 +70,23 @@ pub trait Engine {
 }
 
 /// The CPU reference engine.
-struct Cpu<'a> {
+pub struct CpuEngine<'a> {
     model: &'a FullSongModel,
     cache: Cache,
 }
 
-impl Engine for Cpu<'_> {
+impl<'a> CpuEngine<'a> {
+    /// An engine that runs `model` on the CPU.
+    #[must_use]
+    pub fn new(model: &'a FullSongModel) -> Self {
+        Self {
+            model,
+            cache: model.cache(),
+        }
+    }
+}
+
+impl Engine for CpuEngine<'_> {
     fn model(&self) -> &FullSongModel {
         self.model
     }
@@ -113,10 +124,7 @@ impl FullSongModel {
         cancel: &AtomicBool,
         on_chunk: impl FnMut(&[Frame]) -> ControlFlow<()>,
     ) -> Result<(), GenerateError> {
-        let mut engine = Cpu {
-            model: self,
-            cache: self.cache(),
-        };
+        let mut engine = CpuEngine::new(self);
         generate(&mut engine, options, cancel, on_chunk)
     }
 }
@@ -297,10 +305,7 @@ mod tests {
     fn a_fixed_length_ends_with_a_shorter_chunk() {
         let model = tiny();
         let mut lengths = Vec::new();
-        let mut engine = Cpu {
-            model: &model,
-            cache: model.cache(),
-        };
+        let mut engine = CpuEngine::new(&model);
         song(
             &mut engine,
             Some(3),

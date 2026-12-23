@@ -1,0 +1,386 @@
+//! The check of the installed cards: the CUDA engine against the CPU
+//! reference on random models, and the speed of generation. It reads no
+//! files, takes no input and needs no network. Its [`Report`] and the lines it
+//! logs hold only the cards' names, sizes, results and error texts.
+
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use hmmly_compute::ComputeDevice;
+use hmmly_compute_cuda::{CudaRuntime, device_count};
+use hmmly_ml_audio::artifact::FullSongModel;
+use hmmly_ml_audio::config::{
+    ARCHITECTURE_ID, CODEBOOK_SIZE, CODEBOOKS, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE,
+    GeneratorConfig, Precision, SAMPLE_RATE,
+};
+use hmmly_ml_audio::generate::{CpuEngine, Engine, GenerateOptions, generate, max_history};
+use hmmly_ml_audio::model::{BOS, Frame};
+use hmmly_ml_llm_ops::Rng;
+
+use crate::CudaEngine;
+
+/// What one comparison with the CPU reference found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaseReport {
+    /// Which model.
+    pub name: &'static str,
+    /// The largest difference, relative to the largest reference value.
+    pub difference: f32,
+    /// Whether the difference is within the tolerance.
+    pub passed: bool,
+}
+
+/// The check of one card.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CardReport {
+    /// The driver's number of the card.
+    pub ordinal: u32,
+    /// The card's name; empty if it could not be opened.
+    pub name: String,
+    /// The kernel class, for example `pascal`.
+    pub class: Option<&'static str>,
+    /// Total memory in bytes.
+    pub memory_bytes: Option<u64>,
+    /// The comparisons that ran.
+    pub cases: Vec<CaseReport>,
+    /// Frames generated per second with the default preset.
+    pub frames_per_second: Option<f64>,
+    /// What stopped the check of this card.
+    pub error: Option<String>,
+}
+
+impl CardReport {
+    /// Whether every comparison ran and passed and the speed was measured.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.error.is_none()
+            && self.cases.len() == CASES.len()
+            && self.cases.iter().all(|case| case.passed)
+            && self.frames_per_second.is_some()
+    }
+}
+
+/// The check of all installed cards.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Report {
+    /// One entry per card that was started.
+    pub cards: Vec<CardReport>,
+    /// Why no card could be listed.
+    pub error: Option<String>,
+    /// Whether the check was cancelled before it finished.
+    pub cancelled: bool,
+}
+
+impl Report {
+    /// Whether there is a card and every card passed, with nothing cancelled.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        !self.cancelled
+            && self.error.is_none()
+            && !self.cards.is_empty()
+            && self.cards.iter().all(CardReport::passed)
+    }
+}
+
+/// The models compared: a small one, sizes that are no multiple of a tile,
+/// and one whose attention crosses several blocks of keys.
+const CASES: [Case; 3] = [
+    Case {
+        name: "small",
+        layers: 2,
+        hidden: 64,
+        heads: 4,
+        ffn: 128,
+        context: 64,
+        chunk: 16,
+        memory: 8,
+    },
+    Case {
+        name: "odd sizes",
+        layers: 2,
+        hidden: 120,
+        heads: 5,
+        ffn: 200,
+        context: 50,
+        chunk: 7,
+        memory: 3,
+    },
+    Case {
+        name: "long context",
+        layers: 2,
+        hidden: 128,
+        heads: 2,
+        ffn: 256,
+        context: 600,
+        chunk: 20,
+        memory: 40,
+    },
+];
+
+/// Largest allowed difference, relative to the largest reference value.
+const TOLERANCE: f32 = 1e-3;
+
+struct Case {
+    name: &'static str,
+    layers: usize,
+    hidden: usize,
+    heads: usize,
+    ffn: usize,
+    context: usize,
+    chunk: usize,
+    memory: usize,
+}
+
+fn model(case: &Case) -> Result<FullSongModel, Box<dyn std::error::Error>> {
+    let config = GeneratorConfig {
+        architecture_id: ARCHITECTURE_ID.to_owned(),
+        codec_id: CODEC_ID.to_owned(),
+        codec_format_version: CODEC_FORMAT_VERSION,
+        sample_rate: SAMPLE_RATE,
+        codebook_count: CODEBOOKS,
+        codebook_size: CODEBOOK_SIZE,
+        code_frame_rate: FRAME_RATE,
+        layers: case.layers,
+        hidden_size: case.hidden,
+        attention_heads: case.heads,
+        feed_forward_size: case.ffn,
+        context_frames: case.context,
+        chunk_frames: case.chunk,
+        memory_tokens: case.memory,
+        precision: Precision::Float32,
+    };
+    let (d, f) = (case.hidden, case.ffn);
+    let mut rng = Rng::seed_from_u64(1);
+    let mut weights = Vec::new();
+    let mut random = |weights: &mut Vec<f32>, len: usize| {
+        let spread = 2.0 / u16::try_from(d).map_or(1.0, |d| f32::from(d).sqrt());
+        weights.extend((0..len).map(|_| (rng.next_f32() - 0.5) * spread));
+    };
+    let block = |weights: &mut Vec<f32>, random: &mut dyn FnMut(&mut Vec<f32>, usize)| {
+        random(weights, 4 * d * d + 3 * d * f);
+        weights.extend(std::iter::repeat_n(1.0, 2 * d));
+    };
+    random(&mut weights, 2 * CODEBOOKS * CODEBOOK_SIZE * d);
+    for _ in 0..case.layers {
+        block(&mut weights, &mut random);
+    }
+    random(&mut weights, case.memory * d);
+    block(&mut weights, &mut random);
+    Ok(FullSongModel::from_weights("gpu-check", config, weights)?)
+}
+
+fn difference(reference: &[f32], other: &[f32]) -> f32 {
+    if reference.len() != other.len() {
+        return f32::INFINITY;
+    }
+    let largest = reference.iter().fold(1.0, |m: f32, v| m.max(v.abs()));
+    let worst = reference
+        .iter()
+        .zip(other)
+        .map(|(a, b)| (a - b).abs())
+        .fold(
+            0.0,
+            |m: f32, d| if d.is_nan() { f32::INFINITY } else { m.max(d) },
+        );
+    worst / largest
+}
+
+/// Two chunks, the second with a state, then a few single frames with scores.
+fn compare(runtime: &CudaRuntime, case: &Case) -> Result<f32, Box<dyn std::error::Error>> {
+    let model = model(case)?;
+    let mut cpu = CpuEngine::new(&model);
+    let mut gpu = CudaEngine::new(runtime, &model)?;
+    let frame = |i: usize| -> Frame {
+        std::array::from_fn(|book| u16::try_from((i * 31 + book * 257) % 1024).unwrap_or(0))
+    };
+    let mut frames: Vec<Frame> = (0..max_history(model.config())).map(frame).collect();
+    frames.push([BOS; CODEBOOKS]);
+
+    let state: Vec<f32> = (0..case.memory * case.hidden)
+        .map(|i| if i % 3 == 0 { 1.5 } else { -0.5 })
+        .collect();
+    let mut worst = 0.0f32;
+    for state in [None, Some(state.as_slice())] {
+        let mut a = cpu.start(state, &frames)?;
+        let mut b = gpu.start(state, &frames)?;
+        worst = worst.max(difference(&a, &b));
+        for step in 0..case.chunk {
+            let last = |rows: &[f32]| rows[rows.len() - case.hidden..].to_vec();
+            let row = last(&a);
+            for (x, y) in cpu.logits(&row)?.iter().zip(&gpu.logits(&row)?) {
+                worst = worst.max(difference(x, y));
+            }
+            a = cpu.step(frame(step))?;
+            b = gpu.step(frame(step))?;
+            worst = worst.max(difference(&a, &b));
+        }
+    }
+    Ok(worst)
+}
+
+/// Frames per second while generating a few seconds with the default preset,
+/// `None` if cancelled.
+fn speed(
+    runtime: &CudaRuntime,
+    cancel: &AtomicBool,
+    log: &mut dyn FnMut(&str),
+) -> Result<Option<f64>, Box<dyn std::error::Error>> {
+    let case = Case {
+        name: "speed",
+        layers: 12,
+        hidden: 768,
+        heads: 12,
+        ffn: 3072,
+        context: 4500,
+        chunk: 300,
+        memory: 256,
+    };
+    let model = model(&case)?;
+    let mut engine = CudaEngine::new(runtime, &model)?;
+    let options = GenerateOptions {
+        seconds: 8,
+        temperature: 1.0,
+        top_k: 100,
+        seed: 1,
+    };
+    let started = Instant::now();
+    let mut frames = 0;
+    generate(&mut engine, options, cancel, |chunk| {
+        frames += chunk.len();
+        log(&format!(
+            "  {frames} frames after {:.1} s",
+            started.elapsed().as_secs_f64()
+        ));
+        ControlFlow::Continue(())
+    })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    Ok(Some(
+        f64::from(u32::try_from(frames)?) / started.elapsed().as_secs_f64(),
+    ))
+}
+
+/// Fills `card` as the checks of one card run.
+fn check_card(
+    card: &mut CardReport,
+    cancel: &AtomicBool,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = CudaRuntime::new(card.ordinal)?;
+    let (major, minor) = runtime.capability();
+    let info = runtime.info();
+    card.name.clone_from(&info.name);
+    card.memory_bytes = info.total_memory_bytes;
+    let memory = card
+        .memory_bytes
+        .map_or_else(|| "unknown".to_owned(), |b| format!("{} MiB", b >> 20));
+    log(&format!(
+        "device {}: {} (sm_{major}{minor}, memory {memory})",
+        card.ordinal, card.name
+    ));
+    card.class = Some(runtime.class()?.name());
+    for case in &CASES {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let difference = compare(&runtime, case)?;
+        let passed = difference <= TOLERANCE;
+        log(&format!(
+            "{}: {} (largest difference {difference:e})",
+            case.name,
+            if passed { "PASS" } else { "FAIL" }
+        ));
+        card.cases.push(CaseReport {
+            name: case.name,
+            difference,
+            passed,
+        });
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    log(&format!(
+        "speed: 12 layers, width 768, context 4500 (real time needs {FRAME_RATE} frames/s)"
+    ));
+    card.frames_per_second = speed(&runtime, cancel, log)?;
+    if let Some(speed) = card.frames_per_second {
+        log(&format!("speed: {speed:.0} frames/s"));
+    }
+    Ok(())
+}
+
+/// Checks every installed NVIDIA card, handing each line of the report to
+/// `log` as it happens. Setting `cancel` stops it between comparisons and
+/// between generated frames. It blocks for a while and uses the cards'
+/// memory, so run nothing else on them.
+pub fn check_all(cancel: &AtomicBool, log: &mut dyn FnMut(&str)) -> Report {
+    let mut report = Report::default();
+    match device_count() {
+        Ok(0) => report.error = Some("no NVIDIA card found".to_owned()),
+        Ok(count) => {
+            for ordinal in 0..count {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut card = CardReport {
+                    ordinal,
+                    ..CardReport::default()
+                };
+                if let Err(error) = check_card(&mut card, cancel, log) {
+                    log(&format!("device {ordinal}: ERROR: {error}"));
+                    card.error = Some(error.to_string());
+                }
+                report.cards.push(card);
+            }
+        }
+        Err(error) => report.error = Some(error.to_string()),
+    }
+    if let Some(error) = &report.error {
+        log(&format!("ERROR: {error}"));
+    }
+    report.cancelled = cancel.load(Ordering::Relaxed);
+    log(if report.cancelled {
+        "RESULT: CANCELLED"
+    } else if report.passed() {
+        "RESULT: PASS"
+    } else {
+        "RESULT: FAIL"
+    });
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_check_of_some_card_passes() {
+        let case = |passed| CaseReport {
+            name: "c",
+            difference: 0.0,
+            passed,
+        };
+        let card = CardReport {
+            cases: vec![case(true); CASES.len()],
+            frames_per_second: Some(1.0),
+            ..CardReport::default()
+        };
+        let report = |card: CardReport| Report {
+            cards: vec![card],
+            ..Report::default()
+        };
+        assert!(report(card.clone()).passed());
+        assert!(!Report::default().passed());
+        let mut failed = card.clone();
+        failed.cases[1] = case(false);
+        assert!(!report(failed).passed());
+        let mut unfinished = card.clone();
+        unfinished.cases.pop();
+        assert!(!report(unfinished).passed());
+        let mut cancelled = report(card);
+        cancelled.cancelled = true;
+        assert!(!cancelled.passed());
+    }
+}

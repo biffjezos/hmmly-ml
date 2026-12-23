@@ -24,6 +24,7 @@
 //! the device reports its data types (`dtypes`), and nothing here ever falls
 //! back to another backend.
 
+mod buffer;
 mod class;
 mod source;
 
@@ -60,6 +61,18 @@ pub fn guarded<T>(what: &str, call: impl FnOnce() -> T) -> Result<T, ComputeErro
             "{what}: the CUDA shared library could not be loaded"
         ))
     })
+}
+
+/// The number of CUDA devices the driver reports.
+///
+/// # Errors
+/// [`ComputeError::Initialization`] if there is no driver or it refuses.
+pub fn device_count() -> Result<u32, ComputeError> {
+    let count = guarded("CUDA driver", || {
+        CudaContext::device_count().map_err(|error| error.to_string())
+    })?
+    .map_err(ComputeError::Initialization)?;
+    u32::try_from(count).map_err(|_| ComputeError::Initialization("invalid device count".into()))
 }
 
 /// Compiles `sources` for `class` to PTX for compute capability
