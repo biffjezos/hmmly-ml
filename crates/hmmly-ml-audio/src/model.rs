@@ -1,5 +1,6 @@
 //! The CPU reference forward pass, checked against fahrstuhlmusik's `PyTorch`
-//! implementation. It keeps no cache; later kernels are checked against it.
+//! implementation; later kernels are checked against it. A pass over a whole
+//! chunk and one frame at a time run the same code.
 //!
 //! One chunk is `[memory tokens][frames]`, attended causally. The memory
 //! tokens of the first chunk are a learned bank; after that they are computed
@@ -7,7 +8,7 @@
 
 use hmmly_ml_llm_ops::{
     Activation, ActivationError, HeadLayout, OpError, RopeError, attention_step, linear_fwd,
-    rmsnorm_fwd, rope_apply,
+    rmsnorm_fwd, rope_apply_at,
 };
 
 use crate::artifact::FullSongModel;
@@ -31,6 +32,9 @@ pub enum ForwardError {
     /// model.
     #[error("invalid input: {0}")]
     Input(&'static str),
+    /// The cache of keys and values could not be allocated.
+    #[error("not enough memory for the attention cache")]
+    Memory,
     /// A tensor operation failed, for example for lack of memory.
     #[error(transparent)]
     Op(#[from] OpError),
@@ -40,6 +44,19 @@ pub enum ForwardError {
     /// The feed-forward activation failed.
     #[error(transparent)]
     Activation(#[from] ActivationError),
+}
+
+/// The keys and values a block has seen since the chunk started.
+#[derive(Debug, Default)]
+struct BlockCache {
+    keys: Vec<f32>,
+    values: Vec<f32>,
+}
+
+/// The positions of one chunk processed so far.
+#[derive(Debug)]
+pub(crate) struct Cache {
+    blocks: Vec<BlockCache>,
 }
 
 /// The result of one chunk.
@@ -53,17 +70,27 @@ pub struct Chunk {
     pub state: Vec<f32>,
 }
 
-/// The matrices of one transformer block.
-struct Block<'a> {
-    q: &'a [f32],
-    k: &'a [f32],
-    v: &'a [f32],
-    o: &'a [f32],
-    gate: &'a [f32],
-    up: &'a [f32],
-    down: &'a [f32],
-    norm1: &'a [f32],
-    norm2: &'a [f32],
+/// The matrices of one transformer block, all `[out, in]` row-major.
+#[derive(Debug, Clone, Copy)]
+pub struct Block<'a> {
+    /// Query projection, `hidden x hidden`.
+    pub q: &'a [f32],
+    /// Key projection, `hidden x hidden`.
+    pub k: &'a [f32],
+    /// Value projection, `hidden x hidden`.
+    pub v: &'a [f32],
+    /// Attention output, `hidden x hidden`.
+    pub o: &'a [f32],
+    /// Gate projection, `feed_forward x hidden`.
+    pub gate: &'a [f32],
+    /// Up projection, `feed_forward x hidden`.
+    pub up: &'a [f32],
+    /// Down projection, `hidden x feed_forward`.
+    pub down: &'a [f32],
+    /// Gain of the first normalisation, `hidden`.
+    pub norm1: &'a [f32],
+    /// Gain of the second normalisation, `hidden`.
+    pub norm2: &'a [f32],
 }
 
 impl<'a> Block<'a> {
@@ -85,12 +112,18 @@ impl<'a> Block<'a> {
 }
 
 /// The weights, cut into the parts of the specification's layout.
-struct Layout<'a> {
-    embeddings: &'a [f32],
-    heads: &'a [f32],
-    blocks: Vec<Block<'a>>,
-    memory_bank: &'a [f32],
-    memory_block: Block<'a>,
+#[derive(Debug, Clone)]
+pub struct Layout<'a> {
+    /// The four embedding tables, each `1024 x hidden`.
+    pub embeddings: &'a [f32],
+    /// The four output heads, each `1024 x hidden`.
+    pub heads: &'a [f32],
+    /// The transformer blocks in order.
+    pub blocks: Vec<Block<'a>>,
+    /// The memory tokens of the first chunk, `memory_tokens x hidden`.
+    pub memory_bank: &'a [f32],
+    /// The block that computes later memory tokens.
+    pub memory_block: Block<'a>,
 }
 
 impl FullSongModel {
@@ -122,18 +155,55 @@ impl FullSongModel {
         if state.is_some_and(|s| s.len() != memory * d) {
             return Err(ForwardError::Input("state length"));
         }
-        let layout = self.layout();
-        let mut x = match state {
-            Some(state) => self.block(state.to_vec(), &layout.memory_block)?,
-            None => layout.memory_bank.to_vec(),
-        };
-        embed(&mut x, frames, layout.embeddings, d);
-        for block in &layout.blocks {
-            x = self.block(x, block)?;
-        }
+        let mut cache = self.cache();
+        let mut x = self.memory_tokens(state)?;
+        self.embed(&mut x, frames);
+        let mut x = self.run(x, &mut cache)?;
         let hidden = x.split_off(memory * d);
         let state = next_state(x, &hidden[memory_update_start * d..], d)?;
         Ok(Chunk { hidden, state })
+    }
+
+    /// An empty cache for one chunk.
+    pub(crate) fn cache(&self) -> Cache {
+        Cache {
+            blocks: (0..self.config().layers)
+                .map(|_| BlockCache::default())
+                .collect(),
+        }
+    }
+
+    /// The memory tokens a chunk starts with.
+    pub(crate) fn memory_tokens(&self, state: Option<&[f32]>) -> Result<Vec<f32>, ForwardError> {
+        let layout = self.layout();
+        match state {
+            Some(state) => self.block(
+                state.to_vec(),
+                &layout.memory_block,
+                &mut BlockCache::default(),
+            ),
+            None => Ok(layout.memory_bank.to_vec()),
+        }
+    }
+
+    /// Appends each frame's embedding to `x`.
+    pub fn embed(&self, x: &mut Vec<f32>, frames: &[Frame]) {
+        embed(
+            x,
+            frames,
+            self.layout().embeddings,
+            self.config().hidden_size,
+        );
+    }
+
+    /// Runs the rows of `x`, which follow the positions already in `cache`,
+    /// through all blocks.
+    pub(crate) fn run(&self, mut x: Vec<f32>, cache: &mut Cache) -> Result<Vec<f32>, ForwardError> {
+        let layout = self.layout();
+        for (block, cache) in layout.blocks.iter().zip(&mut cache.blocks) {
+            x = self.block(x, block, cache)?;
+        }
+        Ok(x)
     }
 
     /// The scores of the next frame's tokens, one vector per codebook, from
@@ -155,8 +225,9 @@ impl FullSongModel {
         Ok(logits)
     }
 
-    /// The parts of the weights. The loader guarantees their total length.
-    fn layout(&self) -> Layout<'_> {
+    /// The parts of the weights, whose total length the constructors check.
+    #[must_use]
+    pub fn layout(&self) -> Layout<'_> {
         let config = self.config();
         let (hidden, ffn) = (config.hidden_size, config.feed_forward_size);
         let mut rest = self.weights();
@@ -184,12 +255,19 @@ impl FullSongModel {
     }
 
     /// Causal self-attention and a gated feed-forward, each on a normalised
-    /// input and added back to `x`.
-    fn block(&self, mut x: Vec<f32>, weights: &Block<'_>) -> Result<Vec<f32>, ForwardError> {
+    /// input and added back to `x`. The rows of `x` come after the positions
+    /// already in `cache`, which gains their keys and values.
+    fn block(
+        &self,
+        mut x: Vec<f32>,
+        weights: &Block<'_>,
+        cache: &mut BlockCache,
+    ) -> Result<Vec<f32>, ForwardError> {
         let config = self.config();
         let (hidden, ffn) = (config.hidden_size, config.feed_forward_size);
         let heads = config.attention_heads;
         let rows = x.len() / hidden;
+        let past = cache.keys.len() / hidden;
         let layout = HeadLayout {
             heads,
             kv_heads: heads,
@@ -198,31 +276,33 @@ impl FullSongModel {
 
         let (normed, _) = rmsnorm_fwd(&x, weights.norm1, rows, hidden, EPS)?;
         let rotated = |matrix| -> Result<Vec<f32>, ForwardError> {
-            let mut rows_of_heads = interleave(
-                &linear_fwd(&normed, matrix, rows, hidden, hidden)?,
-                layout.head_dim,
-            );
-            rope_apply(
-                &mut rows_of_heads,
+            let projected = linear_fwd(&normed, matrix, rows, hidden, hidden)?;
+            let mut pairs = interleave(&projected, layout.head_dim);
+            rope_apply_at(
+                &mut pairs,
                 rows,
                 heads,
                 layout.head_dim,
                 ROPE_THETA,
+                past,
                 false,
             )?;
-            Ok(rows_of_heads)
+            Ok(pairs)
         };
-        let (queries, keys) = (rotated(weights.q)?, rotated(weights.k)?);
+        let queries = rotated(weights.q)?;
+        append(&mut cache.keys, &rotated(weights.k)?)?;
         let values = linear_fwd(&normed, weights.v, rows, hidden, hidden)?;
+        append(&mut cache.values, &values)?;
         // Row by row, so that no table of probabilities is kept.
         let mut attended = Vec::with_capacity(x.len());
         for (t, query) in queries.chunks_exact(hidden).enumerate() {
-            let end = (t + 1) * hidden;
+            let seen = past + t + 1;
+            let end = seen * hidden;
             attended.extend(attention_step(
                 query,
-                &keys[..end],
-                &values[..end],
-                t + 1,
+                &cache.keys[..end],
+                &cache.values[..end],
+                seen,
                 layout,
             )?);
         }
@@ -243,6 +323,14 @@ impl FullSongModel {
     }
 }
 
+/// Appends `from` to `to`, refusing instead of aborting when memory is short.
+fn append(to: &mut Vec<f32>, from: &[f32]) -> Result<(), ForwardError> {
+    to.try_reserve(from.len())
+        .map_err(|_| ForwardError::Memory)?;
+    to.extend_from_slice(from);
+    Ok(())
+}
+
 /// Appends each frame's embedding, the sum of its codebook entries, to `x`.
 fn embed(x: &mut Vec<f32>, frames: &[Frame], tables: &[f32], d: usize) {
     for frame in frames {
@@ -261,7 +349,7 @@ fn embed(x: &mut Vec<f32>, frames: &[Frame], tables: &[f32], d: usize) {
 }
 
 /// Reorders each head from `[first half, second half]` to neighbouring pairs,
-/// the order [`rope_apply`] rotates. Queries and keys are reordered alike, so
+/// the order [`rope_apply_at`] rotates. Queries and keys are reordered alike, so
 /// their dot products do not change.
 fn interleave(x: &[f32], head_dim: usize) -> Vec<f32> {
     x.chunks_exact(head_dim)
@@ -274,7 +362,11 @@ fn interleave(x: &[f32], head_dim: usize) -> Vec<f32> {
 
 /// The memory outputs plus the mean frame output, each token scaled to unit
 /// root mean square.
-fn next_state(mut memory: Vec<f32>, frames: &[f32], d: usize) -> Result<Vec<f32>, ForwardError> {
+pub(crate) fn next_state(
+    mut memory: Vec<f32>,
+    frames: &[f32],
+    d: usize,
+) -> Result<Vec<f32>, ForwardError> {
     let mut mean = vec![0.0; d];
     let weight = 1.0 / count_as_f32(frames.len() / d);
     for row in frames.chunks_exact(d) {

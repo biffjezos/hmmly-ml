@@ -53,7 +53,7 @@ pub(crate) fn tiny() -> FullSongModel {
         attention_heads: 1,
         feed_forward_size: 4,
         context_frames: 4,
-        chunk_frames: 1,
+        chunk_frames: 2,
         memory_tokens: 2,
         precision: Precision::Float32,
     };
@@ -61,5 +61,5 @@ pub(crate) fn tiny() -> FullSongModel {
     let weights = (0..count)
         .map(|i| f32::from(u16::try_from(i * 7919 % 1009).unwrap()) / 1009.0 - 0.5)
         .collect();
-    FullSongModel::from_parts(config, weights)
+    FullSongModel::from_weights("test", config, weights).unwrap()
 }
