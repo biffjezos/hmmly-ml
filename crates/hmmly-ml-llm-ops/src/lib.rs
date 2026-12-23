@@ -16,6 +16,7 @@ mod attention;
 mod linear;
 mod loss;
 mod num;
+mod optim;
 mod rng;
 mod rope;
 mod softmax;
@@ -30,6 +31,7 @@ pub use attention::{
 pub use hmmly_compute_cpu::OpError;
 pub use linear::{linear_bwd, linear_fwd, linear_fwd_decode};
 pub use loss::{LossError, argmax, cross_entropy, distill_loss};
+pub use optim::{AdamW, clip_grad_norm};
 pub use rng::Rng;
 pub use rope::{ROPE_MAX_POSITIONS, RopeError, rope_apply, rope_apply_at};
 

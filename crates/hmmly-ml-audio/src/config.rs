@@ -1,7 +1,7 @@
 //! The shape of a Full-Song model, with the bounds that make a shape read
 //! from a file safe to size buffers from.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The one architecture this crate knows.
 pub const ARCHITECTURE_ID: &str = "full-song-frame-transformer-v1";
@@ -30,7 +30,7 @@ pub const MAX_MEMORY_TOKENS: usize = 4096;
 pub const MAX_PARAMETERS: u64 = 130_000_000;
 
 /// The numeric type the weights are stored in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Precision {
     /// 32-bit floats, the only supported type.
@@ -39,7 +39,7 @@ pub enum Precision {
 
 /// A model's configuration as the artifact states it. Call
 /// [`GeneratorConfig::parameter_count`] before using any size from it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeneratorConfig {
     /// Must be [`ARCHITECTURE_ID`].

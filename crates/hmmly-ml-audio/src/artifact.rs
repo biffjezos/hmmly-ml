@@ -3,9 +3,9 @@
 //! before it is read, and the weights are allocated only after the manifest's
 //! sizes have been checked and agree with each other.
 
-use std::io::Read;
+use std::io::{Read, Write};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{
@@ -27,6 +27,7 @@ pub struct FullSongModel {
     model_id: String,
     config: GeneratorConfig,
     decode_scale: f32,
+    initialization: Initialization,
     weights: Vec<f32>,
 }
 
@@ -54,8 +55,76 @@ impl FullSongModel {
             model_id: model_id.to_owned(),
             config,
             decode_scale: DEFAULT_DECODE_SCALE,
+            initialization: Initialization {
+                scheme: "provided".to_owned(),
+                seed: 0,
+            },
             weights,
         })
+    }
+
+    /// Writes the model as a file [`load`] accepts.
+    ///
+    /// # Errors
+    /// [`ArtifactError::Io`] if writing fails.
+    pub fn save(&self, mut sink: impl Write) -> Result<(), ArtifactError> {
+        let count = self.weights.len();
+        let manifest = Manifest {
+            format: "safetensors".to_owned(),
+            format_version: FORMAT_VERSION,
+            model_id: self.model_id.clone(),
+            architecture_id: ARCHITECTURE_ID.to_owned(),
+            config: self.config.clone(),
+            codec_id: CODEC_ID.to_owned(),
+            codec_format_version: CODEC_FORMAT_VERSION,
+            tensor_name: TENSOR_NAME.to_owned(),
+            tensor_dtype: "F32".to_owned(),
+            tensor_shape: vec![count as u64],
+            parameter_count: count as u64,
+            payload_bytes: count as u64 * 4,
+            payload_sha256: digest(&self.weights),
+            initialization: self.initialization.clone(),
+            decode_scale: Some(self.decode_scale),
+        };
+        let manifest =
+            serde_json::to_string(&manifest).map_err(|e| ArtifactError::Header(e.to_string()))?;
+        let header = serde_json::json!({
+            "__metadata__": {"fahrstuhl_manifest": manifest},
+            TENSOR_NAME: {"dtype": "F32", "shape": [count], "data_offsets": [0, count * 4]},
+        });
+        write_header(&mut sink, &header)?;
+        write_values(&mut sink, &self.weights)?;
+        Ok(())
+    }
+
+    /// Sets the scale to decode audio with, which must be positive.
+    ///
+    /// # Errors
+    /// [`ArtifactError::Manifest`] for another value.
+    pub fn set_decode_scale(&mut self, scale: f32) -> Result<(), ArtifactError> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(ArtifactError::Manifest("decode_scale"));
+        }
+        self.decode_scale = scale;
+        Ok(())
+    }
+
+    pub(crate) fn set_initialization(&mut self, scheme: &str, seed: u64) {
+        self.initialization = Initialization {
+            scheme: scheme.to_owned(),
+            seed,
+        };
+    }
+
+    /// The SHA-256 of the weights, as the file records it.
+    #[must_use]
+    pub fn weights_sha256(&self) -> String {
+        digest(&self.weights)
+    }
+
+    /// The weights, for an optimizer. Keep them finite.
+    pub(crate) fn weights_mut(&mut self) -> &mut [f32] {
+        &mut self.weights
     }
 
     /// The identifier the file carries.
@@ -134,7 +203,7 @@ struct Tensor {
     data_offsets: [u64; 2],
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     format: String,
@@ -150,18 +219,49 @@ struct Manifest {
     parameter_count: u64,
     payload_bytes: u64,
     payload_sha256: String,
-    #[serde(rename = "initialization")]
-    _initialization: Initialization,
+    initialization: Initialization,
     decode_scale: Option<f32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Initialization {
-    #[serde(rename = "scheme")]
-    _scheme: String,
-    #[serde(rename = "seed")]
-    _seed: u64,
+    scheme: String,
+    seed: u64,
+}
+
+/// A safetensors header: its length, then the JSON.
+pub(crate) fn write_header(
+    sink: &mut impl Write,
+    header: &serde_json::Value,
+) -> Result<(), ArtifactError> {
+    let header = header.to_string();
+    if header.len() as u64 > MAX_HEADER_BYTES {
+        return Err(ArtifactError::Header("too long".to_owned()));
+    }
+    sink.write_all(&(header.len() as u64).to_le_bytes())?;
+    sink.write_all(header.as_bytes())?;
+    Ok(())
+}
+
+/// Writes `values` in little-endian order.
+pub(crate) fn write_values(sink: &mut impl Write, values: &[f32]) -> Result<(), ArtifactError> {
+    let mut buffer = Vec::with_capacity(CHUNK_BYTES);
+    for chunk in values.chunks(CHUNK_BYTES / 4) {
+        buffer.clear();
+        buffer.extend(chunk.iter().flat_map(|v| v.to_le_bytes()));
+        sink.write_all(&buffer)?;
+    }
+    Ok(())
+}
+
+/// The SHA-256 of `values` in little-endian order.
+pub(crate) fn digest(values: &[f32]) -> String {
+    let mut hash = Sha256::new();
+    for value in values {
+        hash.update(value.to_le_bytes());
+    }
+    hex(&hash.finalize())
 }
 
 /// Loads a model from `source`, which must end where the weights end.
@@ -181,6 +281,7 @@ pub fn load(mut source: impl Read) -> Result<FullSongModel, ArtifactError> {
         model_id: manifest.model_id,
         config: manifest.config,
         decode_scale: manifest.decode_scale.unwrap_or(DEFAULT_DECODE_SCALE),
+        initialization: manifest.initialization,
         weights,
     })
 }
@@ -253,7 +354,7 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn read_weights(
+pub(crate) fn read_weights(
     source: &mut impl Read,
     count: usize,
     sha256: &str,

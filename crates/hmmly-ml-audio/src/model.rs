@@ -19,7 +19,7 @@ pub const BOS: u16 = 1024;
 /// The token that ends a song; it embeds as zero.
 pub const EOS: u16 = 1025;
 
-const EPS: f32 = 1e-6;
+pub(crate) const EPS: f32 = 1e-6;
 const ROPE_THETA: f32 = 10_000.0;
 
 /// One frame of audio: a token from each codebook.
@@ -48,7 +48,7 @@ pub enum ForwardError {
 
 /// The keys and values a block has seen since the chunk started.
 #[derive(Debug, Default)]
-struct BlockCache {
+pub(crate) struct BlockCache {
     keys: Vec<f32>,
     values: Vec<f32>,
 }
@@ -257,7 +257,7 @@ impl FullSongModel {
     /// Causal self-attention and a gated feed-forward, each on a normalised
     /// input and added back to `x`. The rows of `x` come after the positions
     /// already in `cache`, which gains their keys and values.
-    fn block(
+    pub(crate) fn block(
         &self,
         mut x: Vec<f32>,
         weights: &Block<'_>,
@@ -277,17 +277,7 @@ impl FullSongModel {
         let (normed, _) = rmsnorm_fwd(&x, weights.norm1, rows, hidden, EPS)?;
         let rotated = |matrix| -> Result<Vec<f32>, ForwardError> {
             let projected = linear_fwd(&normed, matrix, rows, hidden, hidden)?;
-            let mut pairs = interleave(&projected, layout.head_dim);
-            rope_apply_at(
-                &mut pairs,
-                rows,
-                heads,
-                layout.head_dim,
-                ROPE_THETA,
-                past,
-                false,
-            )?;
-            Ok(pairs)
+            rotate(&projected, heads, layout.head_dim, past)
         };
         let queries = rotated(weights.q)?;
         append(&mut cache.keys, &rotated(weights.k)?)?;
@@ -321,6 +311,43 @@ impl FullSongModel {
         );
         Ok(x)
     }
+}
+
+/// The projections of queries or keys, `[rows, heads * head_dim]`, reordered
+/// into pairs and rotated by their positions from `past` on.
+pub(crate) fn rotate(
+    projected: &[f32],
+    heads: usize,
+    head_dim: usize,
+    past: usize,
+) -> Result<Vec<f32>, ForwardError> {
+    let mut pairs = interleave(projected, head_dim);
+    let rows = pairs.len() / (heads * head_dim);
+    rope_apply_at(&mut pairs, rows, heads, head_dim, ROPE_THETA, past, false)?;
+    Ok(pairs)
+}
+
+/// The gradient of [`rotate`] with `past` zero: rotate back and undo the
+/// reordering.
+pub(crate) fn rotate_back(
+    mut gradient: Vec<f32>,
+    heads: usize,
+    head_dim: usize,
+) -> Result<Vec<f32>, ForwardError> {
+    let rows = gradient.len() / (heads * head_dim);
+    rope_apply_at(&mut gradient, rows, heads, head_dim, ROPE_THETA, 0, true)?;
+    let half = head_dim / 2;
+    let mut out = gradient.clone();
+    for (to, from) in out
+        .chunks_exact_mut(head_dim)
+        .zip(gradient.chunks_exact(head_dim))
+    {
+        for (i, pair) in from.chunks_exact(2).enumerate() {
+            to[i] = pair[0];
+            to[half + i] = pair[1];
+        }
+    }
+    Ok(out)
 }
 
 /// Appends `from` to `to`, refusing instead of aborting when memory is short.
@@ -386,7 +413,7 @@ fn count_as_f32(count: usize) -> f32 {
     f32::from(u16::try_from(count).unwrap_or(u16::MAX))
 }
 
-fn add(to: &mut [f32], from: &[f32]) {
+pub(crate) fn add(to: &mut [f32], from: &[f32]) {
     for (a, b) in to.iter_mut().zip(from) {
         *a += b;
     }
