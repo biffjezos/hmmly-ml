@@ -47,6 +47,9 @@ verbatim): "Yes. Whole crate to hmmly-media, you keep the models."
   create that crate.
 - Code in those modules that runs a model (instruct's length guard uses the
   config, the model and generation) stays with the models in `hmmly-ml`.
+- A neural codec such as EnCodec is a model and belongs to `hmmly-ml`
+  (`hmmly-ml-audio`); conventional codecs belong to `hmmly-media` (owner
+  decision, same day, relayed by the `hmmly-media` developer and the gate).
 - The model crates take the tokenizer and data types from `hmmly-media`:
   `hmmly-ml` depends on `hmmly-media`, never the other way round. This
   replaces the direction in revision 2.
