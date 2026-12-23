@@ -491,6 +491,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmmly-ml-audio-cuda"
+version = "0.1.0"
+dependencies = [
+ "cudarc",
+ "hmmly-compute",
+ "hmmly-compute-cuda",
+ "hmmly-ml-audio",
+ "hmmly-ml-llm-ops",
+]
+
+[[package]]
 name = "hmmly-ml-llm"
 version = "0.1.0"
 dependencies = [

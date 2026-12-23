@@ -24,6 +24,7 @@
 //! the device reports its data types (`dtypes`), and nothing here ever falls
 //! back to another backend.
 
+mod buffer;
 mod class;
 mod source;
 
