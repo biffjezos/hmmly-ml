@@ -17,7 +17,7 @@ pub use bench::{
 };
 pub use machine::{
     AdapterKind, BackendCaps, DeviceFeature, DeviceLimits, DeviceReport, HostInfo, MachineReport,
-    Reason, ReasonCode, Role,
+    Reason, ReasonCode, Role, common_dtypes,
 };
 
 /// The execution backend selected for a model operation.

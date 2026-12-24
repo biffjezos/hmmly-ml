@@ -14,6 +14,7 @@ mod attention;
 pub mod check;
 mod codec;
 mod codec_kernels;
+mod detect;
 mod engine;
 mod forward;
 mod kernels;
@@ -23,6 +24,7 @@ mod shape;
 mod train;
 
 pub use codec::{CudaCodecError, CudaEncodecDecoder, CudaEncodecEncoder};
+pub use detect::detect;
 pub use engine::CudaEngine;
 pub use precision::Matmul;
 pub use train::CudaTrainer;

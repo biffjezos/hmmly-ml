@@ -58,14 +58,22 @@ impl Matmul {
         Ok(choices)
     }
 
-    /// The choice expected to be fastest: cuBLAS in the narrowest format the
-    /// card offers (bf16 over fp16), [`Self::Kernel`] without cuBLAS. The
-    /// check of the cards measures whether it is.
+    /// The choice expected to be fastest on all of `cards`: cuBLAS in the
+    /// narrowest format they all offer (bf16 over fp16), [`Self::Kernel`]
+    /// without cuBLAS. The check of the cards measures whether it is.
     ///
     /// # Errors
     /// As [`Self::available`].
-    pub fn best(runtime: &CudaRuntime) -> Result<Self, ComputeError> {
-        Ok(Self::available(runtime)?.pop().unwrap_or_default())
+    pub fn best(cards: &[CudaRuntime]) -> Result<Self, ComputeError> {
+        let mut choices: Option<Vec<Self>> = None;
+        for card in cards {
+            let offered = Self::available(card)?;
+            match &mut choices {
+                Some(choices) => choices.retain(|choice| offered.contains(choice)),
+                None => choices = Some(offered),
+            }
+        }
+        Ok(choices.and_then(|mut c| c.pop()).unwrap_or_default())
     }
 
     /// For example `"cuBLAS fp16"`.
