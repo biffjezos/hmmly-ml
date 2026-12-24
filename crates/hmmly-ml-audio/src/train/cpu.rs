@@ -6,10 +6,7 @@ use crate::artifact::{ArtifactError, FullSongModel};
 use crate::config::GeneratorConfig;
 
 use super::backward::{Outcome, Sequence, run};
-use super::{Chunk, TrainEngine, TrainError};
-
-/// The largest norm of a step's gradient.
-const MAX_GRADIENT_NORM: f32 = 1.0;
+use super::{Chunk, MAX_GRADIENT_NORM, TrainEngine, TrainError};
 
 /// A model being trained on the CPU.
 #[derive(Debug)]

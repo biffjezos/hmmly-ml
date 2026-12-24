@@ -1,6 +1,5 @@
-//! The check of the installed cards: the CUDA engine against the CPU
-//! reference on random models, and the speed of generation. It reads no
-//! files, takes no input and needs no network. Its [`Report`] and the lines it
+//! The check of the installed cards: the CUDA engine and trainer against the
+//! CPU reference on random models, and their speed. It reads no files, takes no input and needs no network. Its [`Report`] and the lines it
 //! logs hold only the cards' names, sizes, results and error texts.
 
 use std::ops::ControlFlow;
@@ -16,9 +15,10 @@ use hmmly_ml_audio::config::{
 };
 use hmmly_ml_audio::generate::{CpuEngine, Engine, GenerateOptions, generate, max_history};
 use hmmly_ml_audio::model::{BOS, Frame};
+use hmmly_ml_audio::train::{Chunk, CpuTrainer, Example, TrainEngine};
 use hmmly_ml_llm_ops::Rng;
 
-use crate::CudaEngine;
+use crate::{CudaEngine, CudaTrainer};
 
 /// What one comparison with the CPU reference found.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,18 +46,21 @@ pub struct CardReport {
     pub cases: Vec<CaseReport>,
     /// Frames generated per second with the default preset.
     pub frames_per_second: Option<f64>,
+    /// Seconds for one training step on a full chunk with the default preset.
+    pub seconds_per_step: Option<f64>,
     /// What stopped the check of this card.
     pub error: Option<String>,
 }
 
 impl CardReport {
-    /// Whether every comparison ran and passed and the speed was measured.
+    /// Whether every comparison ran and passed and both speeds were measured.
     #[must_use]
     pub fn passed(&self) -> bool {
         self.error.is_none()
-            && self.cases.len() == CASES.len()
+            && self.cases.len() == 2 * CASES.len()
             && self.cases.iter().all(|case| case.passed)
             && self.frames_per_second.is_some()
+            && self.seconds_per_step.is_some()
     }
 }
 
@@ -88,6 +91,7 @@ impl Report {
 const CASES: [Case; 3] = [
     Case {
         name: "small",
+        training: "training, small",
         layers: 2,
         hidden: 64,
         heads: 4,
@@ -98,6 +102,7 @@ const CASES: [Case; 3] = [
     },
     Case {
         name: "odd sizes",
+        training: "training, odd sizes",
         layers: 2,
         hidden: 120,
         heads: 5,
@@ -108,6 +113,7 @@ const CASES: [Case; 3] = [
     },
     Case {
         name: "long context",
+        training: "training, long context",
         layers: 2,
         hidden: 128,
         heads: 2,
@@ -123,6 +129,8 @@ const TOLERANCE: f32 = 1e-3;
 
 struct Case {
     name: &'static str,
+    /// The name of its training comparison.
+    training: &'static str,
     layers: usize,
     hidden: usize,
     heads: usize,
@@ -170,11 +178,13 @@ fn model(case: &Case) -> Result<FullSongModel, Box<dyn std::error::Error>> {
     Ok(FullSongModel::from_weights("gpu-check", config, weights)?)
 }
 
-fn difference(reference: &[f32], other: &[f32]) -> f32 {
+/// The largest difference relative to the largest reference value, but to no
+/// less than `floor`.
+fn difference(reference: &[f32], other: &[f32], floor: f32) -> f32 {
     if reference.len() != other.len() {
         return f32::INFINITY;
     }
-    let largest = reference.iter().fold(1.0, |m: f32, v| m.max(v.abs()));
+    let largest = reference.iter().fold(floor, |m: f32, v| m.max(v.abs()));
     let worst = reference
         .iter()
         .zip(other)
@@ -191,9 +201,6 @@ fn compare(runtime: &CudaRuntime, case: &Case) -> Result<f32, Box<dyn std::error
     let model = model(case)?;
     let mut cpu = CpuEngine::new(&model);
     let mut gpu = CudaEngine::new(runtime, &model)?;
-    let frame = |i: usize| -> Frame {
-        std::array::from_fn(|book| u16::try_from((i * 31 + book * 257) % 1024).unwrap_or(0))
-    };
     let mut frames: Vec<Frame> = (0..max_history(model.config())).map(frame).collect();
     frames.push([BOS; CODEBOOKS]);
 
@@ -204,20 +211,107 @@ fn compare(runtime: &CudaRuntime, case: &Case) -> Result<f32, Box<dyn std::error
     for state in [None, Some(state.as_slice())] {
         let mut a = cpu.start(state, &frames)?;
         let mut b = gpu.start(state, &frames)?;
-        worst = worst.max(difference(&a, &b));
+        worst = worst.max(difference(&a, &b, 1.0));
         for step in 0..case.chunk {
             let last = |rows: &[f32]| rows[rows.len() - case.hidden..].to_vec();
             let row = last(&a);
             for (x, y) in cpu.logits(&row)?.iter().zip(&gpu.logits(&row)?) {
-                worst = worst.max(difference(x, y));
+                worst = worst.max(difference(x, y, 1.0));
             }
             a = cpu.step(frame(step))?;
             b = gpu.step(frame(step))?;
-            worst = worst.max(difference(&a, &b));
+            worst = worst.max(difference(&a, &b, 1.0));
         }
     }
     Ok(worst)
 }
+
+/// A made-up frame of codes.
+fn frame(i: usize) -> Frame {
+    std::array::from_fn(|book| u16::try_from((i * 31 + book * 257) % 1024).unwrap_or(0))
+}
+
+/// A full chunk of made-up codes after `history` earlier frames.
+fn example(chunk: usize, history: usize) -> Example {
+    let mut input = vec![[BOS; CODEBOOKS]];
+    input.extend((1..chunk).map(|i| frame(history + i)));
+    Example {
+        item_id: "check".to_owned(),
+        chunk_index: u32::from(history > 0),
+        input,
+        labels: (0..chunk).map(|i| frame(history + i + 1)).collect(),
+        // The last frame does not count, as at the end of a recording.
+        mask: (0..chunk).map(|i| i + 1 < chunk).collect(),
+    }
+}
+
+fn chunk_of(example: &Example, history: usize, state: Option<Vec<f32>>) -> Chunk<'_> {
+    let mut frames: Vec<Frame> = (0..history).map(frame).collect();
+    frames.extend_from_slice(&example.input);
+    Chunk {
+        frames,
+        history,
+        example,
+        state,
+    }
+}
+
+/// Two training steps, the second with history and a state, and a loss
+/// without a step: losses, states, gradients (as the first moment) and
+/// weights.
+fn compare_training(runtime: &CudaRuntime, case: &Case) -> Result<f32, Box<dyn std::error::Error>> {
+    let model = model(case)?;
+    let history = max_history(model.config());
+    let mut cpu = CpuTrainer::new(model.clone(), None)?;
+    let mut gpu = CudaTrainer::new(runtime, model, None)?;
+    let mut worst = 0.0f32;
+    let mut state = None;
+    for history in [0, history] {
+        let example = example(case.chunk, history);
+        let chunk = chunk_of(&example, history, state);
+        let (loss, next) = cpu.step(&chunk, 1e-4)?;
+        let (other, other_next) = gpu.step(&chunk, 1e-4)?;
+        worst = worst.max(difference(&[loss], &[other], 1.0));
+        worst = worst.max(difference(&next, &other_next, 1.0));
+        let (model, optimizer) = cpu.snapshot()?;
+        let (other_model, other_optimizer) = gpu.snapshot()?;
+        worst = worst.max(difference(model.weights(), other_model.weights(), 1.0));
+        let floor = f32::MIN_POSITIVE;
+        worst = worst.max(difference(&optimizer.first, &other_optimizer.first, floor));
+        let (loss, _) = cpu.evaluate(&chunk)?;
+        let (other, _) = gpu.evaluate(&chunk)?;
+        worst = worst.max(difference(&[loss], &[other], 1.0));
+        state = Some(next);
+    }
+    Ok(worst)
+}
+
+/// Seconds for one training step of `case`'s model on a full chunk after a
+/// full history, the longest there is.
+fn training_speed(runtime: &CudaRuntime, case: &Case) -> Result<f64, Box<dyn std::error::Error>> {
+    let model = model(case)?;
+    let history = max_history(model.config());
+    let state = vec![1.0; case.memory * case.hidden];
+    let example = example(case.chunk, history);
+    let chunk = chunk_of(&example, history, Some(state));
+    let mut trainer = CudaTrainer::new(runtime, model, None)?;
+    let started = Instant::now();
+    trainer.step(&chunk, 1e-4)?;
+    Ok(started.elapsed().as_secs_f64())
+}
+
+/// The model the speeds are measured with: the default preset.
+const SPEED: Case = Case {
+    name: "speed",
+    training: "speed",
+    layers: 12,
+    hidden: 768,
+    heads: 12,
+    ffn: 3072,
+    context: 4500,
+    chunk: 300,
+    memory: 256,
+};
 
 /// Frames per second while generating a few seconds with the default preset,
 /// `None` if cancelled.
@@ -226,17 +320,7 @@ fn speed(
     cancel: &AtomicBool,
     log: &mut dyn FnMut(&str),
 ) -> Result<Option<f64>, Box<dyn std::error::Error>> {
-    let case = Case {
-        name: "speed",
-        layers: 12,
-        hidden: 768,
-        heads: 12,
-        ffn: 3072,
-        context: 4500,
-        chunk: 300,
-        memory: 256,
-    };
-    let model = model(&case)?;
+    let model = model(&SPEED)?;
     let mut engine = CudaEngine::new(runtime, &model)?;
     let options = GenerateOptions {
         seconds: 8,
@@ -282,21 +366,26 @@ fn check_card(
     ));
     card.class = Some(runtime.class()?.name());
     for case in &CASES {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(());
+        for (name, training) in [(case.name, false), (case.training, true)] {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let difference = if training {
+                compare_training(&runtime, case)?
+            } else {
+                compare(&runtime, case)?
+            };
+            let passed = difference <= TOLERANCE;
+            log(&format!(
+                "{name}: {} (largest difference {difference:e})",
+                if passed { "PASS" } else { "FAIL" }
+            ));
+            card.cases.push(CaseReport {
+                name,
+                difference,
+                passed,
+            });
         }
-        let difference = compare(&runtime, case)?;
-        let passed = difference <= TOLERANCE;
-        log(&format!(
-            "{}: {} (largest difference {difference:e})",
-            case.name,
-            if passed { "PASS" } else { "FAIL" }
-        ));
-        card.cases.push(CaseReport {
-            name: case.name,
-            difference,
-            passed,
-        });
     }
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
@@ -308,6 +397,12 @@ fn check_card(
     if let Some(speed) = card.frames_per_second {
         log(&format!("speed: {speed:.0} frames/s"));
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let seconds = training_speed(&runtime, &SPEED)?;
+    log(&format!("training speed: {seconds:.1} s per step"));
+    card.seconds_per_step = Some(seconds);
     Ok(())
 }
 
@@ -363,8 +458,9 @@ mod tests {
             passed,
         };
         let card = CardReport {
-            cases: vec![case(true); CASES.len()],
+            cases: vec![case(true); 2 * CASES.len()],
             frames_per_second: Some(1.0),
+            seconds_per_step: Some(1.0),
             ..CardReport::default()
         };
         let report = |card: CardReport| Report {

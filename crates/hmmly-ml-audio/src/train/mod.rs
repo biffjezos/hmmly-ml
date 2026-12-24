@@ -22,6 +22,9 @@ use crate::model::{BOS, EOS, ForwardError, Frame};
 pub use checkpoint::{load_optimizer, save_optimizer};
 pub use cpu::CpuTrainer;
 
+/// The largest norm of a step's gradient.
+pub const MAX_GRADIENT_NORM: f32 = 1.0;
+
 /// Why training stopped with an error.
 #[derive(Debug, Error)]
 pub enum TrainError {
@@ -231,6 +234,29 @@ pub fn decode_scale(scales: &[f32]) -> f32 {
         .unwrap_or(crate::artifact::DEFAULT_DECODE_SCALE)
 }
 
+/// The rules every example must meet for `config`'s model: the chunk's
+/// length, its tokens and the labels that count.
+///
+/// # Errors
+/// [`TrainError::Data`] naming the rule broken.
+pub fn check_example(example: &Example, config: &GeneratorConfig) -> Result<(), TrainError> {
+    let length = example.input.len();
+    if length < 2 || length > config.chunk_frames + 1 || length > config.context_frames {
+        return Err(TrainError::Data("chunk length"));
+    }
+    if example.labels.len() != length || example.mask.len() != length {
+        return Err(TrainError::Data("labels or mask length"));
+    }
+    if example.input.iter().flatten().any(|&id| id > EOS) || example.input[0] != [BOS; 4] {
+        return Err(TrainError::Data("input token"));
+    }
+    let mut counted = example.labels.iter().zip(&example.mask);
+    if counted.any(|(label, &m)| m && label.iter().any(|&id| usize::from(id) >= CODEBOOK_SIZE)) {
+        return Err(TrainError::Data("label"));
+    }
+    Ok(())
+}
+
 /// Checks a split and returns it ordered by recording and chunk.
 fn ordered<'a>(
     examples: &'a [Example],
@@ -240,21 +266,7 @@ fn ordered<'a>(
         return Err(TrainError::Data("a split is empty"));
     }
     for example in examples {
-        let length = example.input.len();
-        if length < 2 || length > config.chunk_frames + 1 || length > config.context_frames {
-            return Err(TrainError::Data("chunk length"));
-        }
-        if example.labels.len() != length || example.mask.len() != length {
-            return Err(TrainError::Data("labels or mask length"));
-        }
-        if example.input.iter().flatten().any(|&id| id > EOS) || example.input[0] != [BOS; 4] {
-            return Err(TrainError::Data("input token"));
-        }
-        let mut counted = example.labels.iter().zip(&example.mask);
-        if counted.any(|(label, &m)| m && label.iter().any(|&id| usize::from(id) >= CODEBOOK_SIZE))
-        {
-            return Err(TrainError::Data("label"));
-        }
+        check_example(example, config)?;
     }
     let mut ordered: Vec<&Example> = examples.iter().collect();
     ordered.sort_by(|a, b| (&a.item_id, a.chunk_index).cmp(&(&b.item_id, b.chunk_index)));

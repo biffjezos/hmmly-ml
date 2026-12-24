@@ -19,8 +19,10 @@ pub const BOS: u16 = 1024;
 /// The token that ends a song; it embeds as zero.
 pub const EOS: u16 = 1025;
 
-pub(crate) const EPS: f32 = 1e-6;
-const ROPE_THETA: f32 = 10_000.0;
+/// Added to the mean square before the square root of a normalisation.
+pub const EPS: f32 = 1e-6;
+/// The base of the rotary frequencies.
+pub const ROPE_THETA: f32 = 10_000.0;
 
 /// One frame of audio: a token from each codebook.
 pub type Frame = [u16; CODEBOOKS];
@@ -413,9 +415,12 @@ fn interleave(x: &[f32], head_dim: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The memory outputs plus the mean frame output, each token scaled to unit
-/// root mean square.
-pub(crate) fn next_state(
+/// A chunk's next state: the memory outputs plus the mean of the frame
+/// outputs, each token scaled to unit root mean square.
+///
+/// # Errors
+/// [`ForwardError`] if the normalisation fails.
+pub fn next_state(
     mut memory: Vec<f32>,
     frames: &[f32],
     d: usize,

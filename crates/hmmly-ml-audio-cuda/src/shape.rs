@@ -109,10 +109,104 @@ pub(crate) fn rope(
     Ok((grid, args))
 }
 
+/// Widest block stretch of `squares`.
+const STRETCH: u32 = 4096;
+
+/// One block per row and head of the backward attention. `lens` are of
+/// buffers of `rows * heads * head_dim` values and of three stats per row and
+/// head, so the shorter of the two bounds every one of them.
+pub(crate) fn attention_backward(
+    lens: &[usize],
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+) -> Result<(Grid, [i32; 3]), BadShape> {
+    if head_dim > MAX_HEAD_DIM {
+        return Err(BadShape("the attention head is too wide"));
+    }
+    let (values, stats) = lens.split_at(lens.len().saturating_sub(1));
+    for &len in values {
+        holds(len, &[rows, heads, head_dim])?;
+    }
+    for &len in stats {
+        holds(len, &[rows, heads, 3])?;
+    }
+    let args = [int(rows)?, int(heads)?, int(head_dim)?];
+    let heads = blocks(heads, 1)?;
+    if heads > u32::from(u16::MAX) {
+        return Err(BadShape("too many heads"));
+    }
+    let grid = Grid {
+        grid: (blocks(rows, 1)?, heads, 1),
+        block: (BLOCK, 1, 1),
+    };
+    Ok((grid, args))
+}
+
+/// One block per row.
+pub(crate) fn rms_norm_bwd(
+    [dy, x, gain, dx, per_row]: [usize; 5],
+    rows: usize,
+    dim: usize,
+) -> Result<(Grid, [i32; 2]), BadShape> {
+    for len in [dy, x, dx, per_row] {
+        holds(len, &[rows, dim])?;
+    }
+    rms_norm([x, gain, dx], rows, dim)
+}
+
+/// One thread per column.
+pub(crate) fn sum_rows(
+    [x, y]: [usize; 2],
+    rows: usize,
+    cols: usize,
+) -> Result<(Grid, [i32; 2]), BadShape> {
+    holds(x, &[rows, cols])?;
+    holds(y, &[cols])?;
+    let grid = Grid {
+        grid: (blocks(cols, BLOCK)?, 1, 1),
+        block: (BLOCK, 1, 1),
+    };
+    Ok((grid, [int(rows)?, int(cols)?]))
+}
+
+/// One block per row of logits.
+pub(crate) fn cross_entropy(
+    [logits, targets, weights, d_logits, losses]: [usize; 5],
+    rows: usize,
+    vocab: usize,
+) -> Result<(Grid, [i32; 2]), BadShape> {
+    holds(logits, &[rows, vocab])?;
+    holds(d_logits, &[rows, vocab])?;
+    for len in [targets, weights, losses] {
+        holds(len, &[rows])?;
+    }
+    let grid = Grid {
+        grid: (blocks(rows, 1)?, 1, 1),
+        block: (BLOCK, 1, 1),
+    };
+    Ok((grid, [int(rows)?, int(vocab)?]))
+}
+
+/// The number of partial sums `squares` writes for `len` values.
+pub(crate) fn partial_sums(len: usize) -> usize {
+    len.div_ceil(STRETCH as usize)
+}
+
+/// One block per stretch of the input, one partial sum each.
+pub(crate) fn squares([x, partial]: [usize; 2]) -> Result<(Grid, [i32; 2]), BadShape> {
+    holds(partial, &[partial_sums(x)])?;
+    let grid = Grid {
+        grid: (blocks(x, STRETCH)?, 1, 1),
+        block: (BLOCK, 1, 1),
+    };
+    Ok((grid, [int(x)?, int(STRETCH as usize)?]))
+}
+
 /// One block per row and head; rows `past..past + rows` attend to everything
 /// up to themselves.
 pub(crate) fn attention(
-    [q, keys, values, out]: [usize; 4],
+    [q, keys, values, out, stats]: [usize; 5],
     past: usize,
     rows: usize,
     heads: usize,
@@ -127,6 +221,7 @@ pub(crate) fn attention(
     int(seen)?;
     holds(q, &[rows, heads, head_dim])?;
     holds(out, &[rows, heads, head_dim])?;
+    holds(stats, &[rows, heads, 3])?;
     holds(keys, &[seen, heads, head_dim])?;
     holds(values, &[seen, heads, head_dim])?;
     let args = [
@@ -179,14 +274,15 @@ mod tests {
     #[test]
     fn attention_needs_every_key_up_to_the_last_row() {
         // 2 rows after 3 earlier ones, 2 heads of 4.
-        let (grid, args) = attention([16, 40, 40, 16], 3, 2, 2, 4).unwrap();
+        let (grid, args) = attention([16, 40, 40, 16, 12], 3, 2, 2, 4).unwrap();
         assert_eq!((grid.grid, args), ((2, 2, 1), [3, 2, 4]));
-        assert_eq!(attention([16, 39, 40, 16], 3, 2, 2, 4), Err(SHORT));
-        assert_eq!(attention([16, 40, 39, 16], 3, 2, 2, 4), Err(SHORT));
-        assert_eq!(attention([15, 40, 40, 16], 3, 2, 2, 4), Err(SHORT));
-        assert_eq!(attention([16, 40, 40, 15], 3, 2, 2, 4), Err(SHORT));
-        assert!(attention([usize::MAX; 4], usize::MAX, 1, 1, 2).is_err());
-        assert!(attention([usize::MAX; 4], 0, 1, 1, 258).is_err());
+        assert_eq!(attention([16, 39, 40, 16, 12], 3, 2, 2, 4), Err(SHORT));
+        assert_eq!(attention([16, 40, 39, 16, 12], 3, 2, 2, 4), Err(SHORT));
+        assert_eq!(attention([15, 40, 40, 16, 12], 3, 2, 2, 4), Err(SHORT));
+        assert_eq!(attention([16, 40, 40, 15, 12], 3, 2, 2, 4), Err(SHORT));
+        assert_eq!(attention([16, 40, 40, 16, 11], 3, 2, 2, 4), Err(SHORT));
+        assert!(attention([usize::MAX; 5], usize::MAX, 1, 1, 2).is_err());
+        assert!(attention([usize::MAX; 5], 0, 1, 1, 258).is_err());
     }
 
     #[test]
@@ -199,5 +295,21 @@ mod tests {
         assert!(rope(8, 1, 1, 8, usize::MAX).is_err());
         assert_eq!(elementwise(&[257, 300], 257).unwrap().0.grid, (2, 1, 1));
         assert_eq!(elementwise(&[257, 256], 257), Err(SHORT));
+    }
+
+    #[test]
+    fn the_training_kernels_buffers_are_checked() {
+        // 2 rows of 2 heads of 4: 16 values, 12 stats.
+        assert_eq!(attention_backward(&[16, 12], 2, 2, 4).unwrap().1, [2, 2, 4]);
+        assert_eq!(attention_backward(&[16, 11], 2, 2, 4), Err(SHORT));
+        assert!(rms_norm_bwd([8, 8, 4, 8, 8], 2, 4).is_ok());
+        assert_eq!(rms_norm_bwd([8, 8, 4, 8, 7], 2, 4), Err(SHORT));
+        assert_eq!(sum_rows([8, 4], 2, 4).unwrap().0.grid, (1, 1, 1));
+        assert_eq!(sum_rows([8, 3], 2, 4), Err(SHORT));
+        assert!(cross_entropy([8, 2, 2, 8, 2], 2, 4).is_ok());
+        assert_eq!(cross_entropy([8, 2, 1, 8, 2], 2, 4), Err(SHORT));
+        assert_eq!(squares([4097, 2]).unwrap().0.grid, (2, 1, 1));
+        assert_eq!(squares([4097, 1]), Err(SHORT));
+        assert_eq!(partial_sums(4096), 1);
     }
 }

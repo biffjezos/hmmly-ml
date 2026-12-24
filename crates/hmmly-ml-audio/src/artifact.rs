@@ -123,7 +123,7 @@ impl FullSongModel {
     }
 
     /// The weights, for an optimizer. Keep them finite.
-    pub(crate) fn weights_mut(&mut self) -> &mut [f32] {
+    pub fn weights_mut(&mut self) -> &mut [f32] {
         &mut self.weights
     }
 

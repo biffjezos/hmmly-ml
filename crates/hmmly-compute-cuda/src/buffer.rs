@@ -48,4 +48,29 @@ impl CudaRuntime {
     pub fn read(&self, from: &CudaView<'_, f32>) -> Result<Vec<f32>, ComputeError> {
         self.default_stream().clone_dtoh(from).map_err(failed)
     }
+
+    /// Sets every value of `buffer` to zero.
+    ///
+    /// # Errors
+    /// [`ComputeError::Launch`] if the driver refuses.
+    pub fn clear(&self, buffer: &mut CudaSlice<f32>) -> Result<(), ComputeError> {
+        self.default_stream().memset_zeros(buffer).map_err(failed)
+    }
+
+    /// Copies `from` into `to` on the device; they must have the same length.
+    ///
+    /// # Errors
+    /// As [`CudaRuntime::write`].
+    pub fn copy(
+        &self,
+        from: &CudaView<'_, f32>,
+        to: &mut CudaViewMut<'_, f32>,
+    ) -> Result<(), ComputeError> {
+        if from.len() != to.len() {
+            return Err(ComputeError::Unsupported(
+                "a transfer between buffers of different lengths".into(),
+            ));
+        }
+        self.default_stream().memcpy_dtod(from, to).map_err(failed)
+    }
 }

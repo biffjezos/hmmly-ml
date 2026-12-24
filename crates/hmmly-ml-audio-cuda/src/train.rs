@@ -1,0 +1,708 @@
+//! Training on a CUDA device: the CPU trainer's loss and gradient, kernel for
+//! kernel. Only the blocks' inputs are kept; each block's activations are
+//! computed again in its backward pass. The embedding gradient and the memory
+//! state are worked out on the host.
+
+use cudarc::driver::CudaSlice;
+use hmmly_compute::ComputeError;
+use hmmly_compute_cuda::CudaRuntime;
+use hmmly_ml_audio::artifact::{ArtifactError, FullSongModel};
+use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
+use hmmly_ml_audio::model::next_state;
+use hmmly_ml_audio::train::{Chunk, MAX_GRADIENT_NORM, TrainEngine, TrainError, check_example};
+use hmmly_ml_llm_ops::{AdamW, bias_corrections};
+
+use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
+use crate::kernels::{In, Kernels, Step, Stored};
+use crate::layout::{BlockRanges, Ranges};
+use crate::shape::partial_sums;
+
+/// The buffers only the backward pass needs, sized like [`Work`]'s.
+struct Back {
+    /// The gradient at a block's output, then at its input.
+    dy: CudaSlice<f32>,
+    /// The rows after the attention of the block being worked on.
+    x1: CudaSlice<f32>,
+    /// The gradient at those rows.
+    dx1: CudaSlice<f32>,
+    d_attended: CudaSlice<f32>,
+    dq: CudaSlice<f32>,
+    dk: CudaSlice<f32>,
+    dv: CudaSlice<f32>,
+    d_n: CudaSlice<f32>,
+    /// A product about to be added.
+    term: CudaSlice<f32>,
+    d_gated: CudaSlice<f32>,
+    d_gate: CudaSlice<f32>,
+    d_up: CudaSlice<f32>,
+}
+
+impl Back {
+    fn new(runtime: &CudaRuntime, sizes: Sizes) -> Result<Self, ComputeError> {
+        let rows = sizes.positions.max(sizes.memory);
+        let wide = || runtime.zeros(rows * sizes.hidden);
+        let deep = || runtime.zeros(rows * sizes.ffn);
+        Ok(Self {
+            dy: wide()?,
+            x1: wide()?,
+            dx1: wide()?,
+            d_attended: wide()?,
+            dq: wide()?,
+            dk: wide()?,
+            dv: wide()?,
+            d_n: wide()?,
+            term: wide()?,
+            d_gated: deep()?,
+            d_gate: deep()?,
+            d_up: deep()?,
+        })
+    }
+}
+
+/// Everything on the device but the weights, gradient and moments.
+struct Pass {
+    kernels: Kernels,
+    sizes: Sizes,
+    /// Keys and values of the block being worked on.
+    cache: BlockCache,
+    work: Work,
+    back: Back,
+    /// The input of each block.
+    inputs: Vec<CudaSlice<f32>>,
+}
+
+impl Pass {
+    /// Runs `inputs`-like `rows` rows through a block, leaving its activations
+    /// in the buffers and the output in `work.x`.
+    fn block(
+        &mut self,
+        runtime: &CudaRuntime,
+        w: &BlockWeights<'_>,
+        rows: usize,
+    ) -> Result<(), ComputeError> {
+        let wide = rows * self.sizes.hidden;
+        let (kernels, sizes) = (&self.kernels, self.sizes);
+        attend(kernels, sizes, w, &mut self.cache, &mut self.work, rows, 0)?;
+        runtime.copy(
+            &self.work.x.slice(0..wide),
+            &mut self.back.x1.slice_mut(0..wide),
+        )?;
+        feed_forward(kernels, sizes, w, &mut self.work, rows)
+    }
+
+    /// Takes the gradient at the output of the block just run from `back.dy`,
+    /// leaves the gradient at its `input` there and writes the gradients of
+    /// its matrices into `gradient`.
+    fn backward(
+        &mut self,
+        weights: &BlockWeights<'_>,
+        input: &In<'_>,
+        gradient: &mut CudaSlice<f32>,
+        ranges: &BlockRanges,
+        rows: usize,
+    ) -> Result<(), ComputeError> {
+        self.feed_forward_backward(weights, gradient, ranges, rows)?;
+        self.attention_backward(weights, input, gradient, ranges, rows)
+    }
+
+    /// From `back.dy` to `back.dx1`, the gradient between the two halves.
+    fn feed_forward_backward(
+        &mut self,
+        weights: &BlockWeights<'_>,
+        gradient: &mut CudaSlice<f32>,
+        ranges: &BlockRanges,
+        rows: usize,
+    ) -> Result<(), ComputeError> {
+        let Sizes { hidden, ffn, .. } = self.sizes;
+        let (kernels, work, back) = (&self.kernels, &self.work, &mut self.back);
+        let (wide, deep) = (rows * hidden, rows * ffn);
+        matrix_gradient(
+            kernels,
+            &back.dy.slice(0..wide),
+            &work.gated.slice(0..deep),
+            gradient,
+            &ranges.down,
+            [hidden, ffn],
+            rows,
+        )?;
+        kernels.matmul(
+            &back.dy.slice(0..wide),
+            &weights.down,
+            &mut back.d_gated.slice_mut(0..deep),
+            [rows, hidden, ffn],
+            Stored::Plain,
+        )?;
+        kernels.swiglu_bwd(
+            [
+                &back.d_gated.slice(0..deep),
+                &work.gate.slice(0..deep),
+                &work.up.slice(0..deep),
+            ],
+            &mut back.d_gate.slice_mut(0..deep),
+            &mut back.d_up.slice_mut(0..deep),
+            deep,
+        )?;
+        let (d_gate, d_up) = (back.d_gate.slice(0..deep), back.d_up.slice(0..deep));
+        let n2 = work.n2.slice(0..wide);
+        matrix_gradient(
+            kernels,
+            &d_gate,
+            &n2,
+            gradient,
+            &ranges.gate,
+            [ffn, hidden],
+            rows,
+        )?;
+        matrix_gradient(
+            kernels,
+            &d_up,
+            &n2,
+            gradient,
+            &ranges.up,
+            [ffn, hidden],
+            rows,
+        )?;
+        let back_shape = [rows, ffn, hidden];
+        let mut d_n = back.d_n.slice_mut(0..wide);
+        kernels.matmul(&d_gate, &weights.gate, &mut d_n, back_shape, Stored::Plain)?;
+        let mut term = back.term.slice_mut(0..wide);
+        kernels.matmul(&d_up, &weights.up, &mut term, back_shape, Stored::Plain)?;
+        kernels.add(
+            &mut back.d_n.slice_mut(0..wide),
+            &back.term.slice(0..wide),
+            wide,
+        )?;
+        kernels.rms_norm_bwd(
+            [
+                &back.d_n.slice(0..wide),
+                &back.x1.slice(0..wide),
+                &weights.norm2,
+            ],
+            &mut back.dx1.slice_mut(0..wide),
+            &mut back.term.slice_mut(0..wide),
+            rows,
+            hidden,
+        )?;
+        kernels.sum_rows(
+            &back.term.slice(0..wide),
+            &mut gradient.slice_mut(ranges.norm2.clone()),
+            rows,
+            hidden,
+        )?;
+        kernels.add(
+            &mut back.dx1.slice_mut(0..wide),
+            &back.dy.slice(0..wide),
+            wide,
+        )?;
+        Ok(())
+    }
+
+    /// From `back.dx1` to the gradient at the block's `input`, in `back.dy`.
+    fn attention_backward(
+        &mut self,
+        weights: &BlockWeights<'_>,
+        input: &In<'_>,
+        gradient: &mut CudaSlice<f32>,
+        ranges: &BlockRanges,
+        rows: usize,
+    ) -> Result<(), ComputeError> {
+        let Sizes { hidden, heads, .. } = self.sizes;
+        let (kernels, work, back) = (&self.kernels, &mut self.work, &mut self.back);
+        let wide = rows * hidden;
+        let shape = [rows, heads, hidden / heads];
+        let dx1 = back.dx1.slice(0..wide);
+        matrix_gradient(
+            kernels,
+            &dx1,
+            &work.attended.slice(0..wide),
+            gradient,
+            &ranges.o,
+            [hidden, hidden],
+            rows,
+        )?;
+        let square = [rows, hidden, hidden];
+        let mut d_attended = back.d_attended.slice_mut(0..wide);
+        kernels.matmul(&dx1, &weights.o, &mut d_attended, square, Stored::Plain)?;
+        let queries = work.queries.slice(0..wide);
+        let keys = self.cache.keys.slice(0..wide);
+        let values = self.cache.values.slice(0..wide);
+        let out = work.attended.slice(0..wide);
+        let d_out = back.d_attended.slice(0..wide);
+        kernels.attention_dq(
+            [&queries, &keys, &values, &out, &d_out],
+            &mut work.stats.as_view_mut(),
+            &mut back.dq.slice_mut(0..wide),
+            shape,
+        )?;
+        kernels.attention_dkv(
+            [&queries, &keys, &values, &d_out, &work.stats.as_view()],
+            &mut back.dk.slice_mut(0..wide),
+            &mut back.dv.slice_mut(0..wide),
+            shape,
+        )?;
+        kernels.rope(&mut back.dq.slice_mut(0..wide), shape, 0, true)?;
+        kernels.rope(&mut back.dk.slice_mut(0..wide), shape, 0, true)?;
+        let n1 = work.n1.slice(0..wide);
+        let parts = [
+            (&back.dv, &ranges.v, &weights.v),
+            (&back.dq, &ranges.q, &weights.q),
+            (&back.dk, &ranges.k, &weights.k),
+        ];
+        for (index, (grad, range, layer)) in parts.into_iter().enumerate() {
+            let grad = grad.slice(0..wide);
+            matrix_gradient(kernels, &grad, &n1, gradient, range, [hidden, hidden], rows)?;
+            if index == 0 {
+                let mut d_n = back.d_n.slice_mut(0..wide);
+                kernels.matmul(&grad, layer, &mut d_n, square, Stored::Plain)?;
+            } else {
+                let mut term = back.term.slice_mut(0..wide);
+                kernels.matmul(&grad, layer, &mut term, square, Stored::Plain)?;
+                kernels.add(
+                    &mut back.d_n.slice_mut(0..wide),
+                    &back.term.slice(0..wide),
+                    wide,
+                )?;
+            }
+        }
+        kernels.rms_norm_bwd(
+            [&back.d_n.slice(0..wide), input, &weights.norm1],
+            &mut back.dy.slice_mut(0..wide),
+            &mut back.term.slice_mut(0..wide),
+            rows,
+            hidden,
+        )?;
+        kernels.sum_rows(
+            &back.term.slice(0..wide),
+            &mut gradient.slice_mut(ranges.norm1.clone()),
+            rows,
+            hidden,
+        )?;
+        kernels.add(
+            &mut back.dy.slice_mut(0..wide),
+            &back.dx1.slice(0..wide),
+            wide,
+        )
+    }
+}
+
+/// The gradient `[out, ins]` of a layer's matrix: from the gradient at its
+/// output and its input.
+fn matrix_gradient(
+    kernels: &Kernels,
+    dy: &In<'_>,
+    x: &In<'_>,
+    gradient: &mut CudaSlice<f32>,
+    range: &std::ops::Range<usize>,
+    [out, ins]: [usize; 2],
+    rows: usize,
+) -> Result<(), ComputeError> {
+    let to = &mut gradient.slice_mut(range.clone());
+    kernels.matmul(dy, x, to, [out, rows, ins], Stored::Gradient)
+}
+
+/// What the heads are computed with.
+struct Heads {
+    logits: CudaSlice<f32>,
+    d_logits: CudaSlice<f32>,
+    targets: CudaSlice<f32>,
+    weights: CudaSlice<f32>,
+    losses: CudaSlice<f32>,
+}
+
+/// A model being trained on a CUDA device.
+pub struct CudaTrainer<'a> {
+    runtime: &'a CudaRuntime,
+    /// The embeddings are current after every step, the rest after a snapshot.
+    model: FullSongModel,
+    /// The step count is current, the moments after a snapshot.
+    optimizer: AdamW,
+    ranges: Ranges,
+    weights: CudaSlice<f32>,
+    gradient: CudaSlice<f32>,
+    first: CudaSlice<f32>,
+    second: CudaSlice<f32>,
+    /// Partial sums of the squared gradient.
+    sums: CudaSlice<f32>,
+    heads: Heads,
+    pass: Pass,
+}
+
+fn device(error: impl std::fmt::Display) -> TrainError {
+    TrainError::Other(error.to_string())
+}
+
+/// Refuses a chunk the model or the buffers cannot take; the kernels index
+/// rows of scores by the labels.
+fn check(chunk: &Chunk<'_>, config: &GeneratorConfig, sizes: Sizes) -> Result<(), TrainError> {
+    check_example(chunk.example, config)?;
+    if chunk.history.checked_add(chunk.example.input.len()) != Some(chunk.frames.len())
+        || chunk.frames.len() > sizes.positions - sizes.memory
+    {
+        return Err(TrainError::Data("chunk length"));
+    }
+    if chunk
+        .state
+        .as_ref()
+        .is_some_and(|s| s.len() != sizes.memory * sizes.hidden)
+    {
+        return Err(TrainError::Data("state length"));
+    }
+    Ok(())
+}
+
+impl<'a> CudaTrainer<'a> {
+    /// Puts `model` and `optimizer`, the saved state of a run to resume, on
+    /// the device of `runtime`, with the buffers of the longest chunk.
+    ///
+    /// # Errors
+    /// [`TrainError`] if the state has another size, the attention heads are
+    /// wider than 256, the device is older than Pascal, or it lacks the
+    /// memory. Nothing falls back to the CPU.
+    pub fn new(
+        runtime: &'a CudaRuntime,
+        model: FullSongModel,
+        optimizer: Option<AdamW>,
+    ) -> Result<Self, TrainError> {
+        let count = model.weights().len();
+        let optimizer = match optimizer {
+            Some(state) if state.first.len() != count || state.second.len() != count => {
+                return Err(ArtifactError::Manifest("optimizer size").into());
+            }
+            Some(state) => state,
+            None => AdamW::new(count)?,
+        };
+        let sizes = Sizes::of(&model).map_err(device)?;
+        let rows = sizes.positions.max(sizes.memory);
+        let build = || -> Result<_, ComputeError> {
+            let wide = sizes.positions * sizes.hidden;
+            let audio = sizes.positions - sizes.memory;
+            let pass = Pass {
+                kernels: Kernels::load(runtime)?,
+                sizes,
+                cache: BlockCache::new(runtime, rows * sizes.hidden)?,
+                work: Work::new(runtime, sizes)?,
+                back: Back::new(runtime, sizes)?,
+                inputs: (0..model.config().layers)
+                    .map(|_| runtime.zeros(wide))
+                    .collect::<Result<_, _>>()?,
+            };
+            let heads = Heads {
+                logits: runtime.zeros(audio * CODEBOOK_SIZE)?,
+                d_logits: runtime.zeros(audio * CODEBOOK_SIZE)?,
+                targets: runtime.zeros(audio)?,
+                weights: runtime.zeros(audio)?,
+                losses: runtime.zeros(audio)?,
+            };
+            Ok((
+                pass,
+                heads,
+                runtime.upload(model.weights())?,
+                runtime.zeros(count)?,
+                runtime.upload(&optimizer.first)?,
+                runtime.upload(&optimizer.second)?,
+                runtime.zeros(partial_sums(count))?,
+            ))
+        };
+        let (pass, heads, weights, gradient, first, second, sums) = build().map_err(device)?;
+        Ok(Self {
+            runtime,
+            ranges: Ranges::new(model.config()),
+            model,
+            optimizer,
+            weights,
+            gradient,
+            first,
+            second,
+            sums,
+            heads,
+            pass,
+        })
+    }
+
+    /// The trained model.
+    ///
+    /// # Errors
+    /// [`TrainError`] if it cannot be read from the device.
+    pub fn into_model(mut self) -> Result<FullSongModel, TrainError> {
+        self.snapshot()?;
+        Ok(self.model)
+    }
+
+    /// Runs the chunk to the outputs of the last block, in `work.x`. Returns
+    /// the number of rows and the rows of the embedded frames.
+    fn forward(&mut self, chunk: &Chunk<'_>) -> Result<usize, ComputeError> {
+        let Sizes { hidden, memory, .. } = self.pass.sizes;
+        let tokens = memory * hidden;
+        let mut frames = Vec::new();
+        self.model.embed(&mut frames, &chunk.frames);
+        let rows = memory + chunk.frames.len();
+        if let Some(state) = chunk.state.as_deref() {
+            self.runtime
+                .write(state, &mut self.pass.work.x.slice_mut(0..tokens))?;
+            let w = BlockWeights::of(&self.weights, &self.ranges.memory_block);
+            self.pass.block(self.runtime, &w, memory)?;
+        } else {
+            self.runtime.copy(
+                &self.weights.slice(self.ranges.memory_bank.clone()),
+                &mut self.pass.work.x.slice_mut(0..tokens),
+            )?;
+        }
+        self.runtime.write(
+            &frames,
+            &mut self.pass.work.x.slice_mut(tokens..rows * hidden),
+        )?;
+        for (index, range) in self.ranges.blocks.iter().enumerate() {
+            self.runtime.copy(
+                &self.pass.work.x.slice(0..rows * hidden),
+                &mut self.pass.inputs[index].slice_mut(0..rows * hidden),
+            )?;
+            let w = BlockWeights::of(&self.weights, range);
+            self.pass.block(self.runtime, &w, rows)?;
+        }
+        Ok(rows)
+    }
+
+    /// The loss of the chunk's outputs. With `learn`, also leaves the gradient
+    /// at all `rows` outputs in `back.dy` and writes the heads' gradients.
+    fn loss(&mut self, chunk: &Chunk<'_>, rows: usize, learn: bool) -> Result<f32, ComputeError> {
+        let Sizes { hidden, .. } = self.pass.sizes;
+        let example = chunk.example;
+        let audio = example.labels.len();
+        let start = (rows - audio) * hidden;
+        let end = rows * hidden;
+        let counted = example.mask.iter().filter(|&&m| m).count();
+        if learn {
+            self.runtime.clear(&mut self.pass.back.dy)?;
+        }
+        if counted == 0 {
+            return Ok(0.0);
+        }
+        // Each codebook's mean over the counted rows, and their mean.
+        #[expect(clippy::cast_precision_loss, reason = "a chunk's few thousand frames")]
+        let share = 1.0 / (counted * CODEBOOKS) as f32;
+        let weights: Vec<f32> = example
+            .mask
+            .iter()
+            .map(|&m| if m { share } else { 0.0 })
+            .collect();
+        let heads = &mut self.heads;
+        self.runtime
+            .write(&weights, &mut heads.weights.slice_mut(0..audio))?;
+        let kernels = &self.pass.kernels;
+        let outputs = self.pass.work.x.slice(start..end);
+        let scores = audio * CODEBOOK_SIZE;
+        let mut loss = 0.0;
+        for (book, range) in self.ranges.heads.iter().enumerate() {
+            // A row that does not count may hold any label.
+            let targets: Vec<f32> = example
+                .labels
+                .iter()
+                .zip(&example.mask)
+                .map(|(label, &m)| if m { f32::from(label[book]) } else { 0.0 })
+                .collect();
+            self.runtime
+                .write(&targets, &mut heads.targets.slice_mut(0..audio))?;
+            let head = self.weights.slice(range.clone());
+            let forward = [audio, hidden, CODEBOOK_SIZE];
+            let mut logits = heads.logits.slice_mut(0..scores);
+            kernels.matmul(&outputs, &head, &mut logits, forward, Stored::Layer)?;
+            kernels.cross_entropy(
+                [
+                    &heads.logits.slice(0..scores),
+                    &heads.targets.slice(0..audio),
+                    &heads.weights.slice(0..audio),
+                ],
+                &mut heads.d_logits.slice_mut(0..scores),
+                &mut heads.losses.slice_mut(0..audio),
+                audio,
+                CODEBOOK_SIZE,
+            )?;
+            loss += self
+                .runtime
+                .read(&heads.losses.slice(0..audio))?
+                .iter()
+                .sum::<f32>();
+            if !learn {
+                continue;
+            }
+            let d_logits = heads.d_logits.slice(0..scores);
+            kernels.matmul(
+                &d_logits,
+                &outputs,
+                &mut self.gradient.slice_mut(range.clone()),
+                [CODEBOOK_SIZE, audio, hidden],
+                Stored::Gradient,
+            )?;
+            let mut term = self.pass.back.term.slice_mut(0..audio * hidden);
+            let back = [audio, CODEBOOK_SIZE, hidden];
+            kernels.matmul(&d_logits, &head, &mut term, back, Stored::Plain)?;
+            kernels.add(
+                &mut self.pass.back.dy.slice_mut(start..end),
+                &self.pass.back.term.slice(0..audio * hidden),
+                audio * hidden,
+            )?;
+        }
+        Ok(loss)
+    }
+
+    /// The next state: from the memory outputs and the chunk's but the first,
+    /// which is the start token's.
+    fn state(&self, chunk: &Chunk<'_>, rows: usize) -> Result<Vec<f32>, TrainError> {
+        let Sizes { hidden, memory, .. } = self.pass.sizes;
+        let first = (rows - chunk.example.labels.len() + 1) * hidden;
+        let read = |range| {
+            self.runtime
+                .read(&self.pass.work.x.slice(range))
+                .map_err(device)
+        };
+        let outputs = read(first..rows * hidden)?;
+        Ok(next_state(read(0..memory * hidden)?, &outputs, hidden)?)
+    }
+
+    /// Fills the gradient buffer from the gradient at the last block's
+    /// outputs, in `back.dy`.
+    fn backward(&mut self, chunk: &Chunk<'_>, rows: usize) -> Result<(), ComputeError> {
+        let Sizes { hidden, memory, .. } = self.pass.sizes;
+        let (tokens, wide) = (memory * hidden, rows * hidden);
+        for (index, range) in self.ranges.blocks.iter().enumerate().rev() {
+            let w = BlockWeights::of(&self.weights, range);
+            // Run the block again for its activations.
+            self.runtime.copy(
+                &self.pass.inputs[index].slice(0..wide),
+                &mut self.pass.work.x.slice_mut(0..wide),
+            )?;
+            self.pass.block(self.runtime, &w, rows)?;
+            // The input is lent apart from the rest of the pass.
+            let input = std::mem::replace(&mut self.pass.inputs[index], self.runtime.zeros(1)?);
+            let done =
+                self.pass
+                    .backward(&w, &input.slice(0..wide), &mut self.gradient, range, rows);
+            self.pass.inputs[index] = input;
+            done?;
+        }
+
+        // The frames' rows go to the embedding tables.
+        let dx = self.runtime.read(&self.pass.back.dy.slice(tokens..wide))?;
+        let mut tables = vec![0.0; self.ranges.embeddings.len()];
+        for (frame, row) in chunk.frames.iter().zip(dx.chunks_exact(hidden)) {
+            for (book, &id) in frame.iter().enumerate() {
+                let id = usize::from(id);
+                if id < CODEBOOK_SIZE {
+                    let to = &mut tables[(book * CODEBOOK_SIZE + id) * hidden..][..hidden];
+                    for (to, &from) in to.iter_mut().zip(row) {
+                        *to += from;
+                    }
+                }
+            }
+        }
+        self.runtime.write(
+            &tables,
+            &mut self.gradient.slice_mut(self.ranges.embeddings.clone()),
+        )?;
+
+        // The memory rows go to the bank, or through the update block.
+        let Some(state) = chunk.state.as_deref() else {
+            return self.runtime.copy(
+                &self.pass.back.dy.slice(0..tokens),
+                &mut self.gradient.slice_mut(self.ranges.memory_bank.clone()),
+            );
+        };
+        let range = &self.ranges.memory_block;
+        let w = BlockWeights::of(&self.weights, range);
+        self.runtime
+            .write(state, &mut self.pass.work.x.slice_mut(0..tokens))?;
+        self.pass.block(self.runtime, &w, memory)?;
+        let input = self.runtime.upload(state)?;
+        self.pass
+            .backward(&w, &input.as_view(), &mut self.gradient, range, memory)
+    }
+
+    /// Clips the gradient and updates the weights, unless the loss or the
+    /// gradient is not finite.
+    fn update(&mut self, loss: f32, learning_rate: f32) -> Result<(), TrainError> {
+        let kernels = &self.pass.kernels;
+        kernels
+            .squares(&self.gradient.as_view(), &mut self.sums.as_view_mut())
+            .map_err(device)?;
+        let sums = self.runtime.read(&self.sums.as_view()).map_err(device)?;
+        let squares: f64 = sums.iter().map(|&v| f64::from(v)).sum();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a norm in the gradient's type"
+        )]
+        let norm = squares.sqrt() as f32;
+        if !loss.is_finite() || !norm.is_finite() {
+            return Err(TrainError::Diverged);
+        }
+        let step = self.optimizer.step.saturating_add(1);
+        let settings = Step {
+            rate: learning_rate,
+            clip: (MAX_GRADIENT_NORM / (norm + 1e-6)).min(1.0),
+            correct: bias_corrections(step),
+        };
+        kernels
+            .adamw(
+                [
+                    &mut self.weights.as_view_mut(),
+                    &mut self.first.as_view_mut(),
+                    &mut self.second.as_view_mut(),
+                ],
+                &self.gradient.as_view(),
+                settings,
+            )
+            .map_err(device)?;
+        self.optimizer.step = step;
+        let embeddings = self.ranges.embeddings.clone();
+        let current = self
+            .runtime
+            .read(&self.weights.slice(embeddings.clone()))
+            .map_err(device)?;
+        self.model.weights_mut()[embeddings].copy_from_slice(&current);
+        Ok(())
+    }
+}
+
+impl TrainEngine for CudaTrainer<'_> {
+    fn step(
+        &mut self,
+        chunk: &Chunk<'_>,
+        learning_rate: f32,
+    ) -> Result<(f32, Vec<f32>), TrainError> {
+        check(chunk, self.model.config(), self.pass.sizes)?;
+        self.runtime.clear(&mut self.gradient).map_err(device)?;
+        let rows = self.forward(chunk).map_err(device)?;
+        let loss = self.loss(chunk, rows, true).map_err(device)?;
+        let state = self.state(chunk, rows)?;
+        self.backward(chunk, rows).map_err(device)?;
+        self.update(loss, learning_rate)?;
+        Ok((loss, state))
+    }
+
+    fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
+        check(chunk, self.model.config(), self.pass.sizes)?;
+        let rows = self.forward(chunk).map_err(device)?;
+        let loss = self.loss(chunk, rows, false).map_err(device)?;
+        if !loss.is_finite() {
+            return Err(TrainError::Diverged);
+        }
+        Ok((loss, self.state(chunk, rows)?))
+    }
+
+    fn snapshot(&mut self) -> Result<(&FullSongModel, &AdamW), TrainError> {
+        let read = |buffer: &CudaSlice<f32>| self.runtime.read(&buffer.as_view()).map_err(device);
+        self.model
+            .weights_mut()
+            .copy_from_slice(&read(&self.weights)?);
+        self.optimizer.first = read(&self.first)?;
+        self.optimizer.second = read(&self.second)?;
+        Ok((&self.model, &self.optimizer))
+    }
+
+    fn steps(&self) -> u64 {
+        self.optimizer.step
+    }
+
+    fn config(&self) -> GeneratorConfig {
+        self.model.config().clone()
+    }
+}
