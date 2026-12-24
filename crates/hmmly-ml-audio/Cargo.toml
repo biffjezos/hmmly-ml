@@ -1,6 +1,6 @@
 [package]
 name = "hmmly-ml-audio"
-description = "Audio models: the Full-Song frame Transformer and EnCodec 48 kHz"
+description = "Audio models: the music Transformer and EnCodec 48 kHz"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

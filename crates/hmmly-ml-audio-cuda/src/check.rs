@@ -9,7 +9,7 @@ use std::time::Instant;
 use hmmly_audio::Planar;
 use hmmly_compute::ComputeDevice;
 use hmmly_compute_cuda::{CudaRuntime, device_count};
-use hmmly_ml_audio::artifact::FullSongModel;
+use hmmly_ml_audio::artifact::MusicTransformer;
 use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder, SAMPLES_PER_FRAME, SEGMENT_FRAMES};
 use hmmly_ml_audio::config::{
     ARCHITECTURE_ID, CODEBOOK_SIZE, CODEBOOKS, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE,
@@ -151,7 +151,7 @@ struct Case {
     memory: usize,
 }
 
-fn model(case: &Case) -> Result<FullSongModel, Box<dyn std::error::Error>> {
+fn model(case: &Case) -> Result<MusicTransformer, Box<dyn std::error::Error>> {
     let config = GeneratorConfig {
         architecture_id: ARCHITECTURE_ID.to_owned(),
         codec_id: CODEC_ID.to_owned(),
@@ -186,7 +186,11 @@ fn model(case: &Case) -> Result<FullSongModel, Box<dyn std::error::Error>> {
     }
     random(&mut weights, case.memory * d);
     block(&mut weights, &mut random);
-    Ok(FullSongModel::from_weights("gpu-check", config, weights)?)
+    Ok(MusicTransformer::from_weights(
+        "gpu-check",
+        config,
+        weights,
+    )?)
 }
 
 /// The largest difference relative to the largest reference value, but to no

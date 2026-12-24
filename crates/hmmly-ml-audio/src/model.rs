@@ -11,7 +11,7 @@ use hmmly_ml_llm_ops::{
     rmsnorm_fwd, rope_apply_at,
 };
 
-use crate::artifact::FullSongModel;
+use crate::artifact::MusicTransformer;
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS};
 
 /// The token that starts a chunk; it embeds as zero.
@@ -65,7 +65,7 @@ pub(crate) struct Cache {
 #[derive(Debug, Clone)]
 pub struct Chunk {
     /// The output vectors at the frame positions, `[frames, hidden_size]`.
-    /// Row `t` predicts frame `t + 1`; see [`FullSongModel::logits`].
+    /// Row `t` predicts frame `t + 1`; see [`MusicTransformer::logits`].
     pub hidden: Vec<f32>,
     /// The state to pass to the next chunk,
     /// `[memory_tokens, hidden_size]`.
@@ -128,7 +128,7 @@ pub struct Layout<'a> {
     pub memory_block: Block<'a>,
 }
 
-impl FullSongModel {
+impl MusicTransformer {
     /// Runs one chunk of `frames` after the memory tokens. `state` is what the
     /// previous chunk returned, `None` for the first. The next state averages
     /// the outputs from `memory_update_start` on.

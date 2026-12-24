@@ -98,7 +98,7 @@ mod tests {
         #[expect(clippy::cast_precision_loss, reason = "small positions")]
         let weights = (0..count).map(|i| i as f32).collect();
         let model =
-            hmmly_ml_audio::artifact::FullSongModel::from_weights("t", config, weights).unwrap();
+            hmmly_ml_audio::artifact::MusicTransformer::from_weights("t", config, weights).unwrap();
         let (layout, ranges) = (model.layout(), Ranges::new(model.config()));
         let all = model.weights();
         assert_eq!(&all[ranges.embeddings.clone()], layout.embeddings);

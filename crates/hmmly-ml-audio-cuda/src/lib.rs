@@ -1,4 +1,4 @@
-//! CUDA inference and training for the Full-Song frame Transformer, and the
+//! CUDA inference and training for the music Transformer, and the
 //! `EnCodec` encoder and decoder, checked against the CPU reference of `hmmly-ml-audio` by [`check::check_all`] (also
 //! the `gpu_check` example). One set of `f32` kernels serves every class from
 //! Pascal on.

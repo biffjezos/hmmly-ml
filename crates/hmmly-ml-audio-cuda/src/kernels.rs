@@ -16,8 +16,8 @@ const SOURCES: KernelSources = KernelSources {
     entries: &[(
         GpuClass::Pascal,
         SourceFile {
-            name: "full_song.cu",
-            text: include_str!("../kernels/full_song.cu"),
+            name: "music_transformer.cu",
+            text: include_str!("../kernels/music_transformer.cu"),
         },
     )],
     options: &[],
@@ -415,7 +415,7 @@ pub(crate) fn launch(
         block_dim: block,
         shared_mem_bytes: 0,
     };
-    // SAFETY: the indexing contract of `full_song.cu` and `encodec.cu` is
+    // SAFETY: the indexing contract of `music_transformer.cu` and `encodec.cu` is
     // that a kernel reads and writes only inside the sizes its `shape`
     // function names: matrices of [rows x inner] and [cols x inner],
     // [rows x width] and [len] buffers, keys and values of positions up to

@@ -23,7 +23,7 @@ const CHUNK_BYTES: usize = 64 * 1024;
 
 /// A loaded model: its checked shape and its weights in the file's order.
 #[derive(Debug, Clone)]
-pub struct FullSongModel {
+pub struct MusicTransformer {
     model_id: String,
     config: GeneratorConfig,
     decode_scale: f32,
@@ -31,7 +31,7 @@ pub struct FullSongModel {
     weights: Vec<f32>,
 }
 
-impl FullSongModel {
+impl MusicTransformer {
     /// A model from weights in memory, for new or trained weights.
     ///
     /// # Errors
@@ -268,7 +268,7 @@ pub(crate) fn digest(values: &[f32]) -> String {
 ///
 /// # Errors
 /// [`ArtifactError`] for anything but a complete, consistent file.
-pub fn load(mut source: impl Read) -> Result<FullSongModel, ArtifactError> {
+pub fn load(mut source: impl Read) -> Result<MusicTransformer, ArtifactError> {
     let header = read_header(&mut source)?;
     let manifest: Manifest = serde_json::from_str(&header.metadata.fahrstuhl_manifest)
         .map_err(|e| ArtifactError::Header(e.to_string()))?;
@@ -277,7 +277,7 @@ pub fn load(mut source: impl Read) -> Result<FullSongModel, ArtifactError> {
     if source.read(&mut [0; 1])? != 0 {
         return Err(ArtifactError::Trailing);
     }
-    Ok(FullSongModel {
+    Ok(MusicTransformer {
         model_id: manifest.model_id,
         config: manifest.config,
         decode_scale: manifest.decode_scale.unwrap_or(DEFAULT_DECODE_SCALE),
@@ -495,7 +495,8 @@ mod tests {
     fn weights_in_memory_are_checked_like_a_file() {
         let loaded = load(&smallest()[..]).unwrap();
         let config = loaded.config().clone();
-        let build = |id, weights| match FullSongModel::from_weights(id, config.clone(), weights) {
+        let build = |id, weights| match MusicTransformer::from_weights(id, config.clone(), weights)
+        {
             Ok(model) => model.weights().len().to_string(),
             Err(error) => error.to_string(),
         };

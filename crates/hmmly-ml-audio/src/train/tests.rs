@@ -38,7 +38,7 @@ fn check_gradient(state: Option<&[f32]>) {
     let loss_at = |index: usize, delta: f32| {
         let mut weights = model.weights().to_vec();
         weights[index] += delta;
-        let other = FullSongModel::from_weights("t", config.clone(), weights).unwrap();
+        let other = MusicTransformer::from_weights("t", config.clone(), weights).unwrap();
         run(&other, &sequence, None).unwrap().loss
     };
     let (d, f, tables) = (4, 4, 4 * 1024 * 4);

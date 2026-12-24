@@ -7,7 +7,7 @@ use hmmly_ml_llm_ops::{
     linear_bwd, linear_fwd, rmsnorm_bwd, rmsnorm_fwd,
 };
 
-use crate::artifact::FullSongModel;
+use crate::artifact::MusicTransformer;
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS};
 use crate::model::{
     Block, BlockCache, EPS, FeedForward, Frame, add, feed_forward, next_state, rotate, rotate_back,
@@ -39,7 +39,7 @@ pub(super) struct Outcome {
 }
 
 /// The length of one block's matrices.
-fn block_len(model: &FullSongModel) -> usize {
+fn block_len(model: &MusicTransformer) -> usize {
     let config = model.config();
     let (d, f) = (config.hidden_size, config.feed_forward_size);
     4 * d * d + 3 * d * f + 2 * d
@@ -48,7 +48,7 @@ fn block_len(model: &FullSongModel) -> usize {
 /// Runs a chunk and, if `gradient` is given (as long as the weights, zeroed),
 /// adds the gradient of the loss to it.
 pub(super) fn run(
-    model: &FullSongModel,
+    model: &MusicTransformer,
     sequence: &Sequence<'_>,
     gradient: Option<&mut [f32]>,
 ) -> Result<Outcome, TrainError> {
@@ -148,7 +148,7 @@ pub(super) fn run(
 /// The gradient at the input of one block, given it at its output; adds the
 /// gradients of its matrices to `gradient`, in the order of the file.
 fn backward_block(
-    model: &FullSongModel,
+    model: &MusicTransformer,
     weights: &Block<'_>,
     input: &[f32],
     dy: &[f32],

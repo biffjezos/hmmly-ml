@@ -1,4 +1,4 @@
-//! Training the Full-Song model: clipped `AdamW` steps chunk by chunk, with
+//! Training the music Transformer: clipped `AdamW` steps chunk by chunk, with
 //! the history and memory of each recording, validation after every epoch,
 //! checkpoints, settings that can change while it runs, and resume. It
 //! follows fahrstuhlmusik's reference trainer. Reading and splitting the
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use hmmly_ml_llm_ops::{ActivationError, AdamW, LossError, OpError};
 use thiserror::Error;
 
-use crate::artifact::{ArtifactError, FullSongModel};
+use crate::artifact::{ArtifactError, MusicTransformer};
 use crate::config::{CODEBOOK_SIZE, GeneratorConfig};
 use crate::generate::max_history;
 use crate::model::{BOS, EOS, ForwardError, Frame};
@@ -144,7 +144,7 @@ pub trait TrainEngine {
     ///
     /// # Errors
     /// [`TrainError`] if they cannot be read from the device.
-    fn snapshot(&mut self) -> Result<(&FullSongModel, &AdamW), TrainError>;
+    fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError>;
 
     /// The number of steps taken, including those before a resume.
     fn steps(&self) -> u64;
@@ -184,7 +184,7 @@ pub enum Event<'a> {
     /// and when cancelled.
     Checkpoint {
         /// The model so far.
-        model: &'a FullSongModel,
+        model: &'a MusicTransformer,
         /// The optimizer's state for it.
         optimizer: &'a AdamW,
     },

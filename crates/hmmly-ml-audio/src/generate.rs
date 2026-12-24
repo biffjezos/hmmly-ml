@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use hmmly_ml_llm_ops::Rng;
 
-use crate::artifact::FullSongModel;
+use crate::artifact::MusicTransformer;
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, FRAME_RATE, GeneratorConfig};
 use crate::model::{BOS, Cache, ForwardError, Frame, next_state};
 
@@ -54,7 +54,7 @@ pub enum GenerateError {
 /// The passes generation needs, so that the CPU and a GPU run the same loop.
 pub trait Engine {
     /// The model being run.
-    fn model(&self) -> &FullSongModel;
+    fn model(&self) -> &MusicTransformer;
 
     /// Starts a chunk: forgets the last one, takes the memory tokens of
     /// `state` and runs them followed by `frames`. Returns the output rows of
@@ -71,14 +71,14 @@ pub trait Engine {
 
 /// The CPU reference engine.
 pub struct CpuEngine<'a> {
-    model: &'a FullSongModel,
+    model: &'a MusicTransformer,
     cache: Cache,
 }
 
 impl<'a> CpuEngine<'a> {
     /// An engine that runs `model` on the CPU.
     #[must_use]
-    pub fn new(model: &'a FullSongModel) -> Self {
+    pub fn new(model: &'a MusicTransformer) -> Self {
         Self {
             model,
             cache: model.cache(),
@@ -87,7 +87,7 @@ impl<'a> CpuEngine<'a> {
 }
 
 impl Engine for CpuEngine<'_> {
-    fn model(&self) -> &FullSongModel {
+    fn model(&self) -> &MusicTransformer {
         self.model
     }
 
@@ -113,7 +113,7 @@ impl Engine for CpuEngine<'_> {
     }
 }
 
-impl FullSongModel {
+impl MusicTransformer {
     /// [`generate`] on the CPU.
     ///
     /// # Errors
@@ -261,7 +261,7 @@ mod tests {
         seed: 1,
     };
 
-    fn most_likely(model: &FullSongModel, row: &[f32]) -> Frame {
+    fn most_likely(model: &MusicTransformer, row: &[f32]) -> Frame {
         model.logits(row).unwrap().map(|scores| {
             let best = (0u16..).zip(scores).max_by(|a, b| a.1.total_cmp(&b.1));
             best.unwrap().0

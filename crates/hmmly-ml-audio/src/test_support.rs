@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::artifact::{FullSongModel, TENSOR_NAME, hex};
+use crate::artifact::{MusicTransformer, TENSOR_NAME, hex};
 use crate::config::{
     ARCHITECTURE_ID, CODEBOOK_SIZE, CODEBOOKS, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE,
     GeneratorConfig, Precision, SAMPLE_RATE,
@@ -39,7 +39,7 @@ pub(crate) fn smallest() -> Vec<u8> {
 }
 
 /// Width 4, two memory tokens, four frames of context, varied weights.
-pub(crate) fn tiny() -> FullSongModel {
+pub(crate) fn tiny() -> MusicTransformer {
     let config = GeneratorConfig {
         architecture_id: ARCHITECTURE_ID.to_owned(),
         codec_id: CODEC_ID.to_owned(),
@@ -61,5 +61,5 @@ pub(crate) fn tiny() -> FullSongModel {
     let weights = (0..count)
         .map(|i| f32::from(u16::try_from(i * 7919 % 1009).unwrap()) / 1009.0 - 0.5)
         .collect();
-    FullSongModel::from_weights("test", config, weights).unwrap()
+    MusicTransformer::from_weights("test", config, weights).unwrap()
 }

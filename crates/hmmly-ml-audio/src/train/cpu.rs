@@ -2,7 +2,7 @@
 
 use hmmly_ml_llm_ops::{AdamW, clip_grad_norm};
 
-use crate::artifact::{ArtifactError, FullSongModel};
+use crate::artifact::{ArtifactError, MusicTransformer};
 use crate::config::GeneratorConfig;
 
 use super::backward::{Outcome, Sequence, run};
@@ -11,7 +11,7 @@ use super::{Chunk, MAX_GRADIENT_NORM, TrainEngine, TrainError};
 /// A model being trained on the CPU.
 #[derive(Debug)]
 pub struct CpuTrainer {
-    model: FullSongModel,
+    model: MusicTransformer,
     optimizer: AdamW,
     gradient: Vec<f32>,
 }
@@ -21,7 +21,7 @@ impl CpuTrainer {
     ///
     /// # Errors
     /// [`TrainError`] if the state has another size or memory is short.
-    pub fn new(model: FullSongModel, optimizer: Option<AdamW>) -> Result<Self, TrainError> {
+    pub fn new(model: MusicTransformer, optimizer: Option<AdamW>) -> Result<Self, TrainError> {
         let count = model.weights().len();
         let optimizer = match optimizer {
             Some(state) if state.first.len() != count || state.second.len() != count => {
@@ -39,7 +39,7 @@ impl CpuTrainer {
 
     /// The trained model.
     #[must_use]
-    pub fn into_model(self) -> FullSongModel {
+    pub fn into_model(self) -> MusicTransformer {
         self.model
     }
 }
@@ -79,7 +79,7 @@ impl TrainEngine for CpuTrainer {
         Ok((loss, state))
     }
 
-    fn snapshot(&mut self) -> Result<(&FullSongModel, &AdamW), TrainError> {
+    fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
         Ok((&self.model, &self.optimizer))
     }
 

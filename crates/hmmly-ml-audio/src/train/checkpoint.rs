@@ -7,7 +7,7 @@ use hmmly_ml_llm_ops::AdamW;
 use serde::Deserialize;
 
 use crate::artifact::{
-    ArtifactError, FullSongModel, digest, read_header_bytes, read_weights, write_header,
+    ArtifactError, MusicTransformer, digest, read_header_bytes, read_weights, write_header,
     write_values,
 };
 
@@ -37,7 +37,7 @@ struct Metadata {
 /// [`ArtifactError::Io`] if writing fails.
 pub fn save_optimizer(
     state: &AdamW,
-    model: &FullSongModel,
+    model: &MusicTransformer,
     mut sink: impl Write,
 ) -> Result<(), ArtifactError> {
     let bytes = state.first.len() * 4;
@@ -62,7 +62,7 @@ pub fn save_optimizer(
 /// [`ArtifactError`] if the file is damaged, has another size or belongs to
 /// other weights.
 pub fn load_optimizer(
-    model: &FullSongModel,
+    model: &MusicTransformer,
     mut source: impl Read,
 ) -> Result<AdamW, ArtifactError> {
     let header: Header = serde_json::from_slice(&read_header_bytes(&mut source)?)
@@ -105,7 +105,7 @@ mod tests {
         save_optimizer(&state, &model, &mut file).unwrap();
         assert_eq!(load_optimizer(&model, &file[..]).unwrap(), state);
         assert!(load_optimizer(&model, &file[..file.len() - 1]).is_err());
-        let other = FullSongModel::initialize("o", model.config().clone(), 1).unwrap();
+        let other = MusicTransformer::initialize("o", model.config().clone(), 1).unwrap();
         assert!(load_optimizer(&other, &file[..]).is_err());
         let last = file.len() - 1;
         file[last] ^= 1;

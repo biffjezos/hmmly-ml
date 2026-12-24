@@ -1,10 +1,10 @@
-//! Audio models. So far: the Full-Song frame Transformer's configuration
+//! Audio models. So far: the music Transformer's configuration
 //! ([`config`]), the loader of its weight file ([`artifact`]), the CPU
 //! reference forward pass ([`model`]), generation ([`generate`]) and the
 //! `EnCodec` encoder and decoder between audio and frames ([`codec`]) and
 //! training on the CPU ([`train`]).
 //!
-//! The architecture is fahrstuhlmusik's `full-song-frame-transformer-v1`.
+//! The architecture is fahrstuhlmusik's `music-transformer-v1`.
 //! Audio decoding, resampling and conventional codecs are `hmmly-media`'s.
 
 pub mod artifact;
