@@ -8,7 +8,7 @@
 //! - **Authentication is a seam.** The caller supplies an [`Authenticator`]
 //!   that turns a bearer token into a [`Principal`] or refuses it. There is
 //!   no anonymous mode and no default authenticator; [`router`] cannot be
-//!   built without one. Only `GET /healthz` is public, and it says nothing
+//!   built without one. Only `GET /health` is public, and it says nothing
 //!   but `ok`. [`require_bearer`] puts the same check on an application's
 //!   own routes.
 //! - **Ids are scoped per owner.** A user's session, job and artifact ids
@@ -338,7 +338,7 @@ pub fn router(services: Services, config: Config) -> Result<Router, ConfigError>
         .layer(DefaultBodyLimit::max(state.config.max_body_bytes));
     let protected = require_bearer(protected, state.services.auth.clone());
     Ok(Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/health", get(|| async { "ok" }))
         .merge(protected)
         .layer(middleware::from_fn(safety_headers))
         .with_state(state))
@@ -1005,13 +1005,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_healthz_is_public() {
+    async fn only_health_is_public() {
         let h = harness();
-        let ok = send(
-            &h,
-            HttpRequest::get("/healthz").body(Body::empty()).unwrap(),
-        )
-        .await;
+        let ok = send(&h, HttpRequest::get("/health").body(Body::empty()).unwrap()).await;
         assert_eq!(ok.status, StatusCode::OK);
         assert_eq!(ok.body, b"ok");
         for (method, uri) in [
@@ -1677,7 +1673,7 @@ mod tests {
     #[tokio::test]
     async fn there_is_no_cors_and_every_response_has_safety_headers() {
         let h = harness();
-        for uri in ["/healthz", "/v1/jobs/j1"] {
+        for uri in ["/health", "/v1/jobs/j1"] {
             let request = HttpRequest::get(uri)
                 .header("origin", "https://app.example")
                 .body(Body::empty())
