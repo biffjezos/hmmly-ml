@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream, CudaViewMut, DeviceRepr, ValidAsZeroBits};
+use cudarc::driver::{CudaSlice, CudaStream, CudaView, CudaViewMut, DeviceRepr, ValidAsZeroBits};
 use hmmly_compute::{ComputeDevice, ComputeError, DType};
 use hmmly_compute_cublas::{CublasGemm, Factors, MatmulShape, Transpose};
 use hmmly_compute_cuda::CudaRuntime;
@@ -80,17 +80,59 @@ impl Matmul {
         }
     }
 
+    /// The half format its factors are in, if they are in one.
+    pub(crate) fn half_format(self) -> Option<DType> {
+        match self {
+            Self::CublasF16 => Some(DType::F16),
+            Self::CublasBf16 => Some(DType::Bf16),
+            Self::Kernel | Self::CublasF32 | Self::CublasTf32 => None,
+        }
+    }
+
     /// Whether the factors are rounded to 16 bits.
     pub(crate) fn is_half(self) -> bool {
         matches!(self, Self::CublasF16 | Self::CublasBf16)
     }
+}
 
-    /// What the trainer multiplies the loss by, so that small gradients keep
-    /// their digits. Only fp16 has too narrow an exponent without it.
-    pub(crate) fn loss_scale(self) -> f32 {
-        if self == Self::CublasF16 { 1024.0 } else { 1.0 }
+/// What the card holds a model of `model`'s format as: its own half format,
+/// with the crate's kernels or cuBLAS in that format; `f32` for a model in
+/// `f32` and for a choice that asks for other arithmetic.
+pub(crate) fn storage(model: DType, matmul: Matmul) -> DType {
+    if matmul == Matmul::Kernel || matmul.half_format() == Some(model) {
+        model
+    } else {
+        DType::F32
     }
 }
+
+/// What the trainer multiplies the loss by, so that small gradients keep
+/// their digits. Only fp16 has too narrow an exponent without it, whether
+/// the numbers are stored in it or only multiplied in it.
+pub(crate) fn loss_scale(storage: DType, matmul: Matmul) -> f32 {
+    if storage == DType::F16 || matmul == Matmul::CublasF16 {
+        1024.0
+    } else {
+        1.0
+    }
+}
+
+/// One of the two storages a model runs in.
+pub(crate) enum Held<F, H> {
+    Full(Box<F>),
+    Half(Box<H>),
+}
+
+/// Calls `$call` on what is held, whatever it stores.
+macro_rules! held {
+    ($held:expr, $it:ident => $call:expr) => {
+        match $held {
+            $crate::precision::Held::Full($it) => $call,
+            $crate::precision::Held::Half($it) => $call,
+        }
+    };
+}
+pub(crate) use held;
 
 /// cuBLAS and the half buffers the two factors of a product are converted
 /// into, which grow to the largest product seen.
@@ -99,6 +141,8 @@ pub(crate) struct Cublas {
     pub(crate) gemm: CublasGemm,
     stream: Arc<CudaStream>,
     halves: RefCell<[CudaSlice<u16>; 2]>,
+    /// The f32 result of a product whose caller stores halves.
+    pub(crate) product: RefCell<CudaSlice<f32>>,
     /// The per-head matrices of attention.
     pub(crate) heads: RefCell<Heads>,
 }
@@ -125,6 +169,7 @@ impl Cublas {
         let gemm = CublasGemm::new(runtime)?.ok_or_else(refused)?;
         let stream = runtime.default_stream();
         let halves = RefCell::new([empty(&stream)?, empty(&stream)?]);
+        let product = RefCell::new(empty(&stream)?);
         let heads = RefCell::new(Heads {
             split: [empty(&stream)?, empty(&stream)?, empty(&stream)?],
             narrow: [empty(&stream)?, empty(&stream)?],
@@ -135,6 +180,7 @@ impl Cublas {
             gemm,
             stream,
             halves,
+            product,
             heads,
         }))
     }
@@ -163,16 +209,15 @@ impl Cublas {
         Ok(halves)
     }
 
-    /// The product of the first `lens` elements of `halves`.
+    /// The product of two factors in the choice's half format, which the
+    /// caller has stored them in.
     pub(crate) fn multiply_halves(
         &self,
-        [a, b]: &[CudaSlice<u16>; 2],
-        lens: [usize; 2],
+        [a, b]: [CudaView<'_, u16>; 2],
         ops: [Transpose; 2],
         shape: MatmulShape,
         out: &mut CudaViewMut<'_, f32>,
     ) -> Result<(), ComputeError> {
-        let (a, b) = (a.slice(0..lens[0]), b.slice(0..lens[1]));
         let factors = if self.matmul == Matmul::CublasBf16 {
             Factors::Bf16(a, b)
         } else {

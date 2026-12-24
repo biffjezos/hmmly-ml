@@ -616,6 +616,10 @@ pub trait SessionStore: Send + Sync {
     /// Loads a job.
     async fn load_job(&self, id: &JobId) -> Result<Job>;
 
+    /// The job of `session` created last, whatever its state.
+    /// [`SessionError::NotFound`] if the session has none.
+    async fn newest_job(&self, session: &SessionId) -> Result<Job>;
+
     /// Stores `job` and appends `event` if the stored job's version is
     /// exactly `job.version - 1`; otherwise [`SessionError::Conflict`].
     /// Returns the event's sequence number.
@@ -667,6 +671,7 @@ pub struct MemoryStore {
 struct Inner {
     jobs: HashMap<JobId, Job>,
     logs: HashMap<SessionId, EventLog>,
+    newest: HashMap<SessionId, JobId>,
 }
 
 impl MemoryStore {
@@ -708,7 +713,18 @@ impl SessionStore for MemoryStore {
             .ok_or(SessionError::NotFound)?;
         let seq = log.append(&job.id, EventKind::JobCreated)?;
         inner.jobs.insert(job.id.clone(), job.clone());
+        inner.newest.insert(job.session.clone(), job.id.clone());
         Ok(seq)
+    }
+
+    async fn newest_job(&self, session: &SessionId) -> Result<Job> {
+        let inner = self.lock();
+        inner
+            .newest
+            .get(session)
+            .and_then(|id| inner.jobs.get(id))
+            .cloned()
+            .ok_or(SessionError::NotFound)
     }
 
     async fn load_job(&self, id: &JobId) -> Result<Job> {
@@ -1186,5 +1202,20 @@ mod tests {
             Err(SessionError::NotFound)
         );
         assert_eq!(MemoryStore::new(0).err(), Some(SessionError::ZeroCapacity));
+    }
+
+    #[test]
+    fn the_memory_store_knows_a_sessions_newest_job() {
+        let store = MemoryStore::new(8).unwrap();
+        let session = id(SessionId::parse, "sess-1");
+        assert_eq!(
+            block_on(store.newest_job(&session)),
+            Err(SessionError::NotFound)
+        );
+        let new = |name: &str| Job::new(id(JobId::parse, name), session.clone(), JobKind::Training);
+        for name in ["b", "a"] {
+            block_on(store.create_job(&new(name))).unwrap();
+        }
+        assert_eq!(block_on(store.newest_job(&session)), Ok(new("a")));
     }
 }

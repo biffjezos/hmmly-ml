@@ -5,7 +5,7 @@ use cudarc::driver::CudaSlice;
 use hmmly_compute::ComputeError;
 use hmmly_compute_cuda::CudaRuntime;
 
-use crate::kernels::{In, Kernels, Stored};
+use crate::kernels::{In, Kernels, Real, Stored};
 use crate::layout::BlockRanges;
 
 /// The model's sizes a pass needs.
@@ -20,20 +20,20 @@ pub(crate) struct Sizes {
 }
 
 /// One block's weights on the device.
-pub(crate) struct BlockWeights<'a> {
-    pub(crate) q: In<'a>,
-    pub(crate) k: In<'a>,
-    pub(crate) v: In<'a>,
-    pub(crate) o: In<'a>,
-    pub(crate) gate: In<'a>,
-    pub(crate) up: In<'a>,
-    pub(crate) down: In<'a>,
-    pub(crate) norm1: In<'a>,
-    pub(crate) norm2: In<'a>,
+pub(crate) struct BlockWeights<'a, R = f32> {
+    pub(crate) q: In<'a, R>,
+    pub(crate) k: In<'a, R>,
+    pub(crate) v: In<'a, R>,
+    pub(crate) o: In<'a, R>,
+    pub(crate) gate: In<'a, R>,
+    pub(crate) up: In<'a, R>,
+    pub(crate) down: In<'a, R>,
+    pub(crate) norm1: In<'a, R>,
+    pub(crate) norm2: In<'a, R>,
 }
 
-impl<'a> BlockWeights<'a> {
-    pub(crate) fn of(weights: &'a CudaSlice<f32>, r: &BlockRanges) -> Self {
+impl<'a, R> BlockWeights<'a, R> {
+    pub(crate) fn of(weights: &'a CudaSlice<R>, r: &BlockRanges) -> Self {
         let part = |range: &std::ops::Range<usize>| weights.slice(range.clone());
         Self {
             q: part(&r.q),
@@ -50,12 +50,12 @@ impl<'a> BlockWeights<'a> {
 }
 
 /// Keys and values of one block since the chunk started.
-pub(crate) struct BlockCache {
-    pub(crate) keys: CudaSlice<f32>,
-    pub(crate) values: CudaSlice<f32>,
+pub(crate) struct BlockCache<R = f32> {
+    pub(crate) keys: CudaSlice<R>,
+    pub(crate) values: CudaSlice<R>,
 }
 
-impl BlockCache {
+impl<R: Real> BlockCache<R> {
     pub(crate) fn new(runtime: &CudaRuntime, len: usize) -> Result<Self, ComputeError> {
         Ok(Self {
             keys: runtime.zeros(len)?,
@@ -66,24 +66,24 @@ impl BlockCache {
 
 /// The rows of a pass and what a block computes from them on the way, sized
 /// for the longest pass.
-pub(crate) struct Work {
-    pub(crate) x: CudaSlice<f32>,
+pub(crate) struct Work<R = f32> {
+    pub(crate) x: CudaSlice<R>,
     /// The first normalisation of `x`.
-    pub(crate) n1: CudaSlice<f32>,
-    pub(crate) queries: CudaSlice<f32>,
-    pub(crate) attended: CudaSlice<f32>,
+    pub(crate) n1: CudaSlice<R>,
+    pub(crate) queries: CudaSlice<R>,
+    pub(crate) attended: CudaSlice<R>,
     /// The largest score and the sum of exponentials of each row and head.
     pub(crate) stats: CudaSlice<f32>,
     /// A product about to be added to `x`.
-    pub(crate) out: CudaSlice<f32>,
+    pub(crate) out: CudaSlice<R>,
     /// The second normalisation.
-    pub(crate) n2: CudaSlice<f32>,
-    pub(crate) gate: CudaSlice<f32>,
-    pub(crate) up: CudaSlice<f32>,
-    pub(crate) gated: CudaSlice<f32>,
+    pub(crate) n2: CudaSlice<R>,
+    pub(crate) gate: CudaSlice<R>,
+    pub(crate) up: CudaSlice<R>,
+    pub(crate) gated: CudaSlice<R>,
 }
 
-impl Work {
+impl<R: Real> Work<R> {
     pub(crate) fn new(runtime: &CudaRuntime, sizes: Sizes) -> Result<Self, ComputeError> {
         let rows = sizes.positions.max(sizes.memory);
         let (wide, deep) = (rows * sizes.hidden, rows * sizes.ffn);
@@ -105,12 +105,12 @@ impl Work {
 /// The first half: causal self-attention of the `rows` rows of `x`, which come
 /// after `past` positions in `cache`, added back to `x`. The caller has
 /// checked that `past + rows` positions fit.
-pub(crate) fn attend(
-    kernels: &Kernels,
+pub(crate) fn attend<R: Real>(
+    kernels: &Kernels<R>,
     sizes: Sizes,
-    w: &BlockWeights<'_>,
-    cache: &mut BlockCache,
-    s: &mut Work,
+    w: &BlockWeights<'_, R>,
+    cache: &mut BlockCache<R>,
+    s: &mut Work<R>,
     rows: usize,
     past: usize,
 ) -> Result<(), ComputeError> {
@@ -156,11 +156,11 @@ pub(crate) fn attend(
 
 /// The second half: the gated feed-forward on the normalised `x`, added back
 /// to it.
-pub(crate) fn feed_forward(
-    kernels: &Kernels,
+pub(crate) fn feed_forward<R: Real>(
+    kernels: &Kernels<R>,
     sizes: Sizes,
-    w: &BlockWeights<'_>,
-    s: &mut Work,
+    w: &BlockWeights<'_, R>,
+    s: &mut Work<R>,
     rows: usize,
 ) -> Result<(), ComputeError> {
     let Sizes { hidden, ffn, .. } = sizes;

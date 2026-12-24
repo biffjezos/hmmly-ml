@@ -284,6 +284,21 @@ impl SessionStore for SqliteStore {
         serde_json::from_str(&body).map_err(storage)
     }
 
+    async fn newest_job(&self, session: &SessionId) -> Result<Job> {
+        let conn = self.lock();
+        // Jobs are only ever added, so the rowid is their order of creation.
+        let body: String = conn
+            .query_row(
+                "SELECT body FROM jobs WHERE session = ?1 ORDER BY rowid DESC LIMIT 1",
+                [session.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(SessionError::NotFound)?;
+        serde_json::from_str(&body).map_err(storage)
+    }
+
     async fn commit(&self, job: &Job, event: EventKind) -> Result<u64> {
         let body = job_body(job)?;
         let mut conn = self.lock();
@@ -681,6 +696,37 @@ mod tests {
         assert_eq!(
             block_on(store.events_since(&SessionId::parse("nope").unwrap(), 0, 1)),
             Err(SessionError::NotFound)
+        );
+    }
+
+    #[test]
+    fn the_newest_job_of_a_session_is_the_one_created_last() {
+        let dir = TempDir::new();
+        let store = open(&dir, LIMITS);
+        let session = SessionId::parse("sess-1").unwrap();
+        assert_eq!(
+            block_on(store.newest_job(&session)),
+            Err(SessionError::NotFound)
+        );
+        let new = |id: &str, session: &str| {
+            Job::new(
+                JobId::parse(id).unwrap(),
+                SessionId::parse(session).unwrap(),
+                JobKind::Training,
+            )
+        };
+        for (id, of) in [("b", "sess-1"), ("a", "sess-1"), ("c", "other")] {
+            block_on(store.create_job(&new(id, of))).unwrap();
+        }
+        assert_eq!(
+            block_on(store.newest_job(&session)).unwrap(),
+            new("a", "sess-1")
+        );
+        drop(store);
+        let store = open(&dir, LIMITS);
+        assert_eq!(
+            block_on(store.newest_job(&session)).unwrap(),
+            new("a", "sess-1")
         );
     }
 
