@@ -413,3 +413,66 @@ extern "C" __global__ void scale(float* __restrict__ y, int len, float factor) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < (size_t)len) y[i] *= factor;
 }
+
+// Attention as matrix products, for cuBLAS: the scores, the weights they
+// give and the gradients are [rows, seen] matrices of one head.
+
+// y[rows, head_dim] = one head's columns of x[rows, heads * head_dim], or with
+// merge the other way round.
+extern "C" __global__ void head_columns(const float* __restrict__ x, float* __restrict__ y,
+                                        int rows, int heads, int head_dim, int head,
+                                        int merge) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)rows * head_dim) return;
+    const size_t whole =
+        (i / head_dim) * (size_t)heads * head_dim + (size_t)head * head_dim + i % head_dim;
+    if (merge) y[whole] = x[i];
+    else y[i] = x[whole];
+}
+
+// The causal softmax of scale * s in place: row r sees its first
+// past + r + 1 columns, and the others become zero. One block per row.
+extern "C" __global__ void softmax_causal(float* __restrict__ s, int seen, int past,
+                                          float scale) {
+    __shared__ float shared[ATT_BLOCK];
+    const int me = threadIdx.x;
+    const int count = past + blockIdx.x + 1;
+    float* line = s + (size_t)blockIdx.x * seen;
+    float high = -3.4e38f;
+    for (int i = me; i < count; i += ATT_BLOCK) high = fmaxf(high, line[i] * scale);
+    shared[me] = high;
+    __syncthreads();
+    for (int step = ATT_BLOCK / 2; step > 0; step /= 2) {
+        if (me < step) shared[me] = fmaxf(shared[me], shared[me + step]);
+        __syncthreads();
+    }
+    high = shared[0];
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = me; i < count; i += ATT_BLOCK) {
+        line[i] = expf(line[i] * scale - high);
+        total += line[i];
+    }
+    shared[me] = total;
+    __syncthreads();
+    for (int step = ATT_BLOCK / 2; step > 0; step /= 2) {
+        if (me < step) shared[me] += shared[me + step];
+        __syncthreads();
+    }
+    for (int i = me; i < seen; i += ATT_BLOCK) line[i] = i < count ? line[i] / shared[0] : 0.0f;
+}
+
+// The gradient at one head's scores, in place: ds comes in as d_out values^T,
+// and each row becomes its weights times (that row less out . d_out). One
+// block per row.
+extern "C" __global__ void score_gradient(float* __restrict__ ds,
+                                          const float* __restrict__ weights,
+                                          const float* __restrict__ out,
+                                          const float* __restrict__ d_out,
+                                          int seen, int head_dim) {
+    const size_t at = (size_t)blockIdx.x * head_dim, line = (size_t)blockIdx.x * seen;
+    float centre = 0.0f;
+    for (int d = 0; d < head_dim; ++d) centre += out[at + d] * d_out[at + d];
+    for (int i = threadIdx.x; i < seen; i += blockDim.x)
+        ds[line + i] = weights[line + i] * (ds[line + i] - centre);
+}

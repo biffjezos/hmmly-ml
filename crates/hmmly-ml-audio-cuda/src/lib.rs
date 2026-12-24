@@ -2,7 +2,7 @@
 //! `EnCodec` encoder and decoder, checked against the CPU reference of `hmmly-ml-audio` by [`check::check_all`] (also
 //! the `gpu_check` example). One set of kernels serves every class from
 //! Pascal on. The matrix products of the music
-//! Transformer can run through cuBLAS instead, in fp32 on every card and in
+//! Transformer and `EnCodec` can run through cuBLAS instead, in fp32 on every card and in
 //! TF32, fp16 or bf16 on newer ones ([`Matmul`]).
 //!
 //! [`CudaEngine`] implements [`hmmly_ml_audio::generate::Engine`], so
@@ -10,6 +10,7 @@
 //! implements [`hmmly_ml_audio::train::TrainEngine`], so the run over the
 //! data, settings, checkpoints and resume are the CPU's too.
 
+mod attention;
 pub mod check;
 mod codec;
 mod codec_kernels;

@@ -10,7 +10,7 @@ use hmmly_compute::{ComputeDevice, ComputeError, DType};
 use hmmly_compute_cublas::{CublasGemm, Factors, MatmulShape, Transpose};
 use hmmly_compute_cuda::CudaRuntime;
 
-/// Who computes the matrix products of the music Transformer. The sums are
+/// Who computes the matrix products of the music Transformer and `EnCodec`. The sums are
 /// f32 in every case.
 ///
 /// The cuBLAS choices are NVIDIA's own routines, which use tensor cores where
@@ -99,6 +99,16 @@ pub(crate) struct Cublas {
     pub(crate) gemm: CublasGemm,
     stream: Arc<CudaStream>,
     halves: RefCell<[CudaSlice<u16>; 2]>,
+    /// The per-head matrices of attention.
+    pub(crate) heads: RefCell<Heads>,
+}
+
+/// One head's matrices during attention, grown to the largest seen: `q`, `k`,
+/// `v`, an output-shaped pair and two `[rows, seen]` score matrices.
+pub(crate) struct Heads {
+    pub(crate) split: [CudaSlice<f32>; 3],
+    pub(crate) narrow: [CudaSlice<f32>; 2],
+    pub(crate) scores: [CudaSlice<f32>; 2],
 }
 
 impl Cublas {
@@ -120,12 +130,34 @@ impl Cublas {
                 .map_err(|error| ComputeError::Launch(error.to_string()))
         };
         let halves = RefCell::new([empty()?, empty()?]);
+        let none = || {
+            stream
+                .alloc_zeros::<f32>(1)
+                .map_err(|error| ComputeError::Launch(error.to_string()))
+        };
+        let heads = RefCell::new(Heads {
+            split: [none()?, none()?, none()?],
+            narrow: [none()?, none()?],
+            scores: [none()?, none()?],
+        });
         Ok(Some(Self {
             matmul,
             gemm,
             stream,
             halves,
+            heads,
         }))
+    }
+
+    /// Grows `buffer` to at least `len` elements.
+    pub(crate) fn grow(&self, buffer: &mut CudaSlice<f32>, len: usize) -> Result<(), ComputeError> {
+        if buffer.len() < len {
+            *buffer = self
+                .stream
+                .alloc_zeros(len)
+                .map_err(|error| ComputeError::Launch(error.to_string()))?;
+        }
+        Ok(())
     }
 
     /// The two half buffers, each at least as long as `lens`.
