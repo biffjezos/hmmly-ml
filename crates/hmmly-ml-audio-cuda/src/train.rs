@@ -315,13 +315,19 @@ struct Heads<R> {
     losses: CudaSlice<f32>,
 }
 
-/// A model being trained on a CUDA device. A half-precision model is trained
+/// A model being trained on CUDA devices. A half-precision model is trained
 /// in half, weights, rows, gradients and moments, when the choice of matrix
 /// products reads its format (the second moment as its square root).
+///
+/// It runs on the cards the caller chose, each holding the whole model and
+/// optimizer state. A step takes one chunk per card; their gradients are
+/// summed on the host and every card applies the same update.
 pub struct CudaTrainer<'a> {
-    held: Held<Core<'a, f32>, Core<'a, u16>>,
+    held: Held<Vec<Core<'a, f32>>, Vec<Core<'a, u16>>>,
     /// Not saved: a resumed run finds its scale again.
     scale: LossScale,
+    /// Set if a card failed while updating, so that the replicas may differ.
+    broken: bool,
 }
 
 /// The trainer itself, by what the card holds the numbers as.
@@ -367,18 +373,18 @@ fn check(chunk: &Chunk<'_>, config: &GeneratorConfig, sizes: Sizes) -> Result<()
 
 impl<'a> CudaTrainer<'a> {
     /// Puts `model` and `optimizer`, the saved state of a run to resume, on
-    /// the device of `runtime`, with the buffers of the longest chunk.
+    /// each of `cards`, with the buffers of the longest chunk.
     ///
     /// # Errors
-    /// [`TrainError`] if the state has another size, the attention heads are
-    /// wider than 256, the device is older than Pascal, or it lacks the
-    /// memory. Nothing falls back to the CPU.
+    /// [`TrainError`] if no card is given, the state has another size, the
+    /// attention heads are wider than 256, a device is older than Pascal, or
+    /// it lacks the memory. Nothing falls back to the CPU.
     pub fn new(
-        runtime: &'a CudaRuntime,
+        cards: &'a [CudaRuntime],
         model: MusicTransformer,
         optimizer: Option<AdamW>,
     ) -> Result<Self, TrainError> {
-        Self::with_matmul(runtime, model, optimizer, Matmul::Kernel)
+        Self::with_matmul(cards, model, optimizer, Matmul::Kernel)
     }
 
     /// [`Self::new`] with the matrix products computed as `matmul` says. What
@@ -386,31 +392,42 @@ impl<'a> CudaTrainer<'a> {
     /// resume with another.
     ///
     /// # Errors
-    /// As [`Self::new`], and if the card or the machine lacks that
-    /// choice.
+    /// As [`Self::new`], and if a card or the machine lacks that choice.
     pub fn with_matmul(
-        runtime: &'a CudaRuntime,
+        cards: &'a [CudaRuntime],
         model: MusicTransformer,
         optimizer: Option<AdamW>,
         matmul: Matmul,
     ) -> Result<Self, TrainError> {
+        if cards.is_empty() {
+            return Err(TrainError::Other("no card was chosen".to_owned()));
+        }
         let dtype = storage(model.config().precision.dtype(), matmul);
         let held = if dtype == DType::F32 {
-            let kernels = Kernels::with_matmul(runtime, matmul).map_err(device)?;
-            Held::Full(Box::new(Core::new(
-                runtime, model, optimizer, kernels, dtype,
-            )?))
+            let cores = replicas(cards, model, optimizer, dtype, |card| {
+                Kernels::with_matmul(card, matmul)
+            })?;
+            Held::Full(Box::new(cores))
         } else {
-            let kernels = Kernels::with_matmul_storing(runtime, matmul, dtype).map_err(device)?;
-            Held::Half(Box::new(Core::new(
-                runtime, model, optimizer, kernels, dtype,
-            )?))
+            let cores = replicas(cards, model, optimizer, dtype, |card| {
+                Kernels::with_matmul_storing(card, matmul, dtype)
+            })?;
+            Held::Half(Box::new(cores))
         };
         let fp16 = dtype == DType::F16 || matmul == Matmul::CublasF16;
         Ok(Self {
             held,
+            broken: false,
             scale: LossScale::new(fp16),
         })
+    }
+
+    /// Whether every card holds bit for bit the same weights and moments.
+    ///
+    /// # Errors
+    /// [`TrainError`] if they cannot be read.
+    pub fn replicas_match(&mut self) -> Result<bool, TrainError> {
+        held!(&mut self.held, cores => same_state(cores))
     }
 
     /// The trained model.
@@ -419,7 +436,8 @@ impl<'a> CudaTrainer<'a> {
     /// [`TrainError`] if it cannot be read from the device.
     pub fn into_model(mut self) -> Result<MusicTransformer, TrainError> {
         self.snapshot()?;
-        Ok(held!(self.held, core => core.model))
+        held!(self.held, cores => cores.into_iter().next().map(|core| core.model))
+            .ok_or_else(|| TrainError::Other("no card was chosen".to_owned()))
     }
 }
 
@@ -762,24 +780,133 @@ impl<'a, R: Real> Core<'a, R> {
     }
 }
 
-/// One step on one card.
+/// The same model on every card.
+fn replicas<R: Real>(
+    cards: &[CudaRuntime],
+    model: MusicTransformer,
+    optimizer: Option<AdamW>,
+    dtype: DType,
+    kernels: impl Fn(&CudaRuntime) -> Result<Kernels<R>, ComputeError>,
+) -> Result<Vec<Core<'_, R>>, TrainError> {
+    // `repeat_n` moves the originals to the last card.
+    cards
+        .iter()
+        .zip(std::iter::repeat_n((model, optimizer), cards.len()))
+        .map(|(card, (model, optimizer))| {
+            let kernels = kernels(card).map_err(device)?;
+            Core::new(card, model, optimizer, kernels, dtype)
+        })
+        .collect()
+}
+
+/// `work` on every card at once, each on its own thread; the results in the
+/// cards' order. One card runs on the caller's.
+fn on_each<C: Send, T: Send>(
+    cores: &mut [C],
+    work: impl Fn(usize, &mut C) -> Result<T, TrainError> + Sync,
+) -> Result<Vec<T>, TrainError> {
+    if let [core] = cores {
+        return Ok(vec![work(0, core)?]);
+    }
+    let work = &work;
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = cores
+            .iter_mut()
+            .enumerate()
+            .map(|(index, core)| scope.spawn(move || work(index, core)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|_| Err(TrainError::Other("a card's thread failed".to_owned())))
+            })
+            .collect()
+    })
+}
+
+/// One step: chunk `i` on card `i`, then the same update on every card.
 fn step_on<R: Real>(
-    core: &mut Core<'_, R>,
-    chunk: &Chunk<'_>,
-    weight: f32,
+    cores: &mut [Core<'_, R>],
+    chunks: &[Chunk<'_>],
+    weights: &[f32],
     scale: &mut LossScale,
+    broken: &mut bool,
     learning_rate: f32,
-) -> Result<(f32, Vec<f32>), TrainError> {
-    check(chunk, core.model.config(), core.pass.sizes)?;
+) -> Result<Vec<(f32, Vec<f32>)>, TrainError> {
+    if chunks.len() > cores.len() {
+        return Err(TrainError::Data("more chunks than cards"));
+    }
+    for (core, chunk) in cores.iter().zip(chunks) {
+        check(chunk, core.model.config(), core.pass.sizes)?;
+    }
     scale.step(|scale| {
-        let (loss, state) = core.gradient(chunk, weight, scale)?;
-        let norm = core.norm()?;
-        let Some(factor) = update_factor([loss].into_iter(), norm, scale)? else {
+        let outcomes = on_each(&mut cores[..chunks.len()], |index, core| {
+            core.gradient(&chunks[index], weights[index], scale)
+        })?;
+        if cores.len() > 1 {
+            share_gradients(cores, chunks.len())?;
+        }
+        let norm = cores
+            .first_mut()
+            .ok_or_else(|| TrainError::Other("no card was chosen".to_owned()))?
+            .norm()?;
+        let losses = outcomes.iter().map(|&(loss, _)| loss);
+        let Some(factor) = update_factor(losses, norm, scale)? else {
             return Ok(None);
         };
-        core.update(factor, learning_rate)?;
-        Ok(Some((loss, state)))
+        let updated = on_each(cores, |_, core| core.update(factor, learning_rate));
+        *broken = updated.is_err();
+        updated?;
+        Ok(Some(outcomes))
     })
+}
+
+/// Sums the gradients of the first `used` cards on the host and gives every
+/// card the sum.
+fn share_gradients<R: Real>(cores: &mut [Core<'_, R>], used: usize) -> Result<(), TrainError> {
+    let mut sum: Vec<f32> = Vec::new();
+    for core in &cores[..used] {
+        let gradient = core.read(&core.gradient)?;
+        if sum.is_empty() {
+            sum = gradient;
+        } else {
+            for (sum, value) in sum.iter_mut().zip(gradient) {
+                *sum += value;
+            }
+        }
+    }
+    for core in cores {
+        let stored = R::store(core.pass.dtype, &sum);
+        core.runtime
+            .write(&stored, &mut core.gradient.as_view_mut())
+            .map_err(device)?;
+    }
+    Ok(())
+}
+
+fn same_state<R: Real>(cores: &[Core<'_, R>]) -> Result<bool, TrainError> {
+    let state = |core: &Core<'_, R>| -> Result<[Vec<u32>; 3], TrainError> {
+        let bits = |buffer| -> Result<Vec<u32>, TrainError> {
+            Ok(core.read(buffer)?.into_iter().map(f32::to_bits).collect())
+        };
+        Ok([
+            bits(&core.weights)?,
+            bits(&core.first)?,
+            bits(&core.second)?,
+        ])
+    };
+    let Some((first, rest)) = cores.split_first() else {
+        return Ok(true);
+    };
+    let reference = state(first)?;
+    for core in rest {
+        if state(core)? != reference {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl<R: Real> Core<'_, R> {
@@ -794,19 +921,20 @@ impl<R: Real> Core<'_, R> {
         Ok((loss, self.state(chunk, rows)?))
     }
 
+    /// A stored buffer as f32.
+    fn read(&self, buffer: &CudaSlice<R>) -> Result<Vec<f32>, TrainError> {
+        self.runtime
+            .read(&buffer.as_view())
+            .map(|stored| R::load(self.pass.dtype, stored))
+            .map_err(device)
+    }
+
     fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
         let dtype = self.pass.dtype;
-        let read = |buffer: &CudaSlice<R>| {
-            self.runtime
-                .read(&buffer.as_view())
-                .map(|stored| R::load(dtype, stored))
-                .map_err(device)
-        };
-        self.model
-            .weights_mut()
-            .copy_from_slice(&read(&self.weights)?);
-        self.optimizer.first = read(&self.first)?;
-        self.optimizer.second = read(&self.second)?;
+        let weights = self.read(&self.weights)?;
+        self.model.weights_mut().copy_from_slice(&weights);
+        self.optimizer.first = self.read(&self.first)?;
+        self.optimizer.second = self.read(&self.second)?;
         if dtype != DType::F32 {
             for value in &mut self.optimizer.second {
                 *value *= *value;
@@ -826,7 +954,7 @@ impl<R: Real> Core<'_, R> {
 
 impl TrainEngine for CudaTrainer<'_> {
     fn batch(&self) -> usize {
-        1
+        held!(&self.held, cores => cores.len())
     }
 
     fn step_batch(
@@ -834,31 +962,49 @@ impl TrainEngine for CudaTrainer<'_> {
         chunks: &[Chunk<'_>],
         learning_rate: f32,
     ) -> Result<Vec<(f32, Vec<f32>)>, TrainError> {
+        self.whole()?;
         let weights = batch_weights(chunks)?;
-        let (&[weight], [chunk]) = (weights.as_slice(), chunks) else {
-            return Err(TrainError::Data("more chunks than cards"));
-        };
-        let scale = &mut self.scale;
-        let outcome =
-            held!(&mut self.held, core => step_on(core, chunk, weight, scale, learning_rate))?;
-        Ok(vec![outcome])
+        let (scale, broken) = (&mut self.scale, &mut self.broken);
+        held!(&mut self.held, cores => {
+            step_on(cores, chunks, &weights, scale, broken, learning_rate)
+        })
     }
 
     fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
-        held!(&mut self.held, core => core.evaluate(chunk))
+        self.whole()?;
+        held!(&mut self.held, cores => first(cores)?.evaluate(chunk))
     }
 
     fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
-        held!(&mut self.held, core => core.snapshot())
+        self.whole()?;
+        held!(&mut self.held, cores => first(cores)?.snapshot())
     }
 
     fn steps(&self) -> u64 {
-        held!(&self.held, core => core.steps())
+        held!(&self.held, cores => cores.first().map_or(0, Core::steps))
     }
 
     fn config(&self) -> GeneratorConfig {
-        held!(&self.held, core => core.config())
+        held!(&self.held, cores => cores[0].config())
     }
+}
+
+impl CudaTrainer<'_> {
+    fn whole(&self) -> Result<(), TrainError> {
+        if self.broken {
+            return Err(TrainError::Other(
+                "a card failed during an update; start again from a checkpoint".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The card whose copy stands for all.
+fn first<'b, 'a, R>(cores: &'b mut [Core<'a, R>]) -> Result<&'b mut Core<'a, R>, TrainError> {
+    cores
+        .first_mut()
+        .ok_or_else(|| TrainError::Other("no card was chosen".to_owned()))
 }
 
 /// The second moment as half storage holds it: its square root.

@@ -70,7 +70,9 @@ impl CardReport {
     pub fn passed(&self) -> bool {
         self.error.is_none()
             && self.cases.len()
-                == COMPARISONS * self.matmuls.len() + 2 * half_runs(&self.matmuls).count()
+                == COMPARISONS * self.matmuls.len()
+                    + 2 * half_runs(&self.matmuls).count()
+                    + REPLICAS.len()
             && self.cublas_speeds.len() + 1 == self.matmuls.len()
             && self.cases.iter().all(|case| case.passed)
             && self.frames_per_second.is_some()
@@ -100,6 +102,8 @@ pub struct CublasSpeed {
 pub struct Report {
     /// One entry per card that was started.
     pub cards: Vec<CardReport>,
+    /// Training across all cards at once, if there are several.
+    pub together: Vec<CaseReport>,
     /// Why no card could be listed.
     pub error: Option<String>,
     /// Whether the check was cancelled before it finished.
@@ -114,6 +118,13 @@ impl Report {
             && self.error.is_none()
             && !self.cards.is_empty()
             && self.cards.iter().all(CardReport::passed)
+            && self.together.len()
+                == if self.cards.len() > 1 {
+                    REPLICAS.len()
+                } else {
+                    0
+                }
+            && self.together.iter().all(|case| case.passed)
     }
 }
 
@@ -158,6 +169,17 @@ const CASES: [Case; 3] = [
 /// For each choice of matrix products: every case's inference and training,
 /// and `EnCodec`'s encoder and decoder.
 const COMPARISONS: usize = 2 * CASES.len() + 2;
+
+/// The models two replicas are trained with, each with its comparison's name
+/// on one card and across the cards.
+const REPLICAS: [(Precision, &str, &str); 2] = [
+    (Precision::Float32, "two replicas", "all cards"),
+    (
+        Precision::Float16,
+        "two replicas, fp16 model",
+        "all cards, fp16 model",
+    ),
+];
 
 /// The half formats a model may be held in, each with the names of its two
 /// comparisons. Every card runs both, whichever its class would pick.
@@ -354,7 +376,7 @@ fn compare_training(
     let model = model(case, precision)?;
     let history = max_history(model.config());
     let mut cpu = CpuTrainer::new(model.clone(), None)?;
-    let mut gpu = CudaTrainer::with_matmul(runtime, model, None, matmul)?;
+    let mut gpu = CudaTrainer::with_matmul(std::slice::from_ref(runtime), model, None, matmul)?;
     let mut worst = 0.0f32;
     let mut state = None;
     for history in [0, history] {
@@ -377,6 +399,43 @@ fn compare_training(
     Ok(worst)
 }
 
+/// Three steps on a batch of two different chunks, on `cards` and on the CPU:
+/// losses, states, weights and first moments, and that every card holds the
+/// same. Differences between replicas count as infinite.
+fn compare_replicas(
+    cards: &[CudaRuntime],
+    case: &Case,
+    precision: Precision,
+) -> Result<f32, Box<dyn std::error::Error>> {
+    let model = model(case, precision)?;
+    let history = max_history(model.config());
+    let mut cpu = CpuTrainer::new(model.clone(), None)?;
+    let mut gpu = CudaTrainer::new(cards, model, None)?;
+    let examples = [example(case.chunk, 0), example(case.chunk, history)];
+    let chunks = [
+        chunk_of(&examples[0], 0, None),
+        chunk_of(&examples[1], history, None),
+    ];
+    let mut worst = 0.0f32;
+    for _ in 0..3 {
+        let reference = cpu.step_batch(&chunks, 1e-4)?;
+        let other = gpu.step_batch(&chunks, 1e-4)?;
+        for ((loss, state), (other_loss, other_state)) in reference.iter().zip(&other) {
+            worst = worst.max(difference(&[*loss], &[*other_loss], 1.0));
+            worst = worst.max(difference(state, other_state, 1.0));
+        }
+        if !gpu.replicas_match()? {
+            return Ok(f32::INFINITY);
+        }
+    }
+    let (model, optimizer) = cpu.snapshot()?;
+    let (other_model, other_optimizer) = gpu.snapshot()?;
+    worst = worst.max(difference(model.weights(), other_model.weights(), 1.0));
+    let floor = f32::MIN_POSITIVE;
+    worst = worst.max(difference(&optimizer.first, &other_optimizer.first, floor));
+    Ok(worst)
+}
+
 /// Seconds for one training step of `case`'s model on a full chunk after a
 /// full history, the longest there is.
 fn training_speed(
@@ -389,7 +448,7 @@ fn training_speed(
     let state = vec![1.0; case.memory * case.hidden];
     let example = example(case.chunk, history);
     let chunk = chunk_of(&example, history, Some(state));
-    let mut trainer = CudaTrainer::with_matmul(runtime, model, None, matmul)?;
+    let mut trainer = CudaTrainer::with_matmul(std::slice::from_ref(runtime), model, None, matmul)?;
     let started = Instant::now();
     one_step(&mut trainer, &chunk)?;
     Ok(started.elapsed().as_secs_f64())
@@ -452,7 +511,8 @@ fn record(
 ) {
     let half_model = HALVES
         .iter()
-        .any(|&(_, run, training)| name == run || name == training);
+        .chain(&REPLICAS[1..])
+        .any(|&(_, run, other)| name == run || name == other);
     let tolerance = match matmul {
         Matmul::Kernel | Matmul::CublasF32 if !half_model => TOLERANCE,
         _ => COARSE_TOLERANCE,
@@ -569,6 +629,18 @@ fn check_card(
         let difference = compare_training(&runtime, &CASES[0], precision, matmul)?;
         record(card, log, training, matmul, difference);
     }
+    // Two copies of the model on one card run the path of several cards.
+    let twice = [
+        CudaRuntime::new(card.ordinal)?,
+        CudaRuntime::new(card.ordinal)?,
+    ];
+    for (precision, name, _) in REPLICAS {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let difference = compare_replicas(&twice, &CASES[0], precision)?;
+        record(card, log, name, Matmul::Kernel, difference);
+    }
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -607,6 +679,29 @@ fn check_card(
     Ok(())
 }
 
+/// Training with a replica on every card that was checked.
+fn check_together(
+    report: &mut Report,
+    cancel: &AtomicBool,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cards = report
+        .cards
+        .iter()
+        .map(|card| CudaRuntime::new(card.ordinal))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (precision, _, name) in REPLICAS {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let difference = compare_replicas(&cards, &CASES[0], precision)?;
+        let mut card = CardReport::default();
+        record(&mut card, log, name, Matmul::Kernel, difference);
+        report.together.append(&mut card.cases);
+    }
+    Ok(())
+}
+
 /// Checks every installed NVIDIA card, handing each line of the report to
 /// `log` as it happens. Setting `cancel` stops it between comparisons and
 /// between generated frames. It blocks for a while and uses the cards'
@@ -632,6 +727,13 @@ pub fn check_all(cancel: &AtomicBool, log: &mut dyn FnMut(&str)) -> Report {
             }
         }
         Err(error) => report.error = Some(error.to_string()),
+    }
+    if report.cards.len() > 1
+        && !cancel.load(Ordering::Relaxed)
+        && let Err(error) = check_together(&mut report, cancel, log)
+    {
+        log(&format!("all cards: ERROR: {error}"));
+        report.error = Some(error.to_string());
     }
     if let Some(error) = &report.error {
         log(&format!("ERROR: {error}"));
@@ -661,7 +763,7 @@ mod tests {
         };
         let card = CardReport {
             matmuls: vec![Matmul::Kernel],
-            cases: vec![case(true); COMPARISONS + 4],
+            cases: vec![case(true); COMPARISONS + 6],
             frames_per_second: Some(1.0),
             seconds_per_step: Some(1.0),
             encode_seconds: Some(1.0),

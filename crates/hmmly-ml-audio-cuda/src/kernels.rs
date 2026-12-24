@@ -56,7 +56,7 @@ pub(crate) type Out<'a, T = f32> = CudaViewMut<'a, T>;
 
 /// What weights, rows and caches are stored as on the card: `f32`, or the bits
 /// of a 16-bit float. Kernels compute in `f32` either way.
-pub(crate) trait Real: DeviceRepr + ValidAsZeroBits + Copy + 'static {
+pub(crate) trait Real: DeviceRepr + ValidAsZeroBits + Copy + Send + 'static {
     /// `values` as stored in `dtype`.
     fn store(dtype: DType, values: &[f32]) -> Cow<'_, [Self]>;
 
