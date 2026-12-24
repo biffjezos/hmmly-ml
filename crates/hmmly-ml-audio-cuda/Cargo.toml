@@ -1,6 +1,6 @@
 [package]
 name = "hmmly-ml-audio-cuda"
-description = "CUDA inference for the Full-Song frame Transformer"
+description = "CUDA inference and training for the Full-Song frame Transformer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

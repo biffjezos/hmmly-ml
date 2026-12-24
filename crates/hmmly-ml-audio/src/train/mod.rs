@@ -22,6 +22,9 @@ use crate::model::{BOS, EOS, ForwardError, Frame};
 pub use checkpoint::{load_optimizer, save_optimizer};
 pub use cpu::CpuTrainer;
 
+/// The largest norm of a step's gradient.
+pub const MAX_GRADIENT_NORM: f32 = 1.0;
+
 /// Why training stopped with an error.
 #[derive(Debug, Error)]
 pub enum TrainError {

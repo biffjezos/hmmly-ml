@@ -3,10 +3,14 @@
 
 use hmmly_compute_cpu::{OpError, zeroed_f32};
 
-const BETA1: f32 = 0.9;
-const BETA2: f32 = 0.999;
-const EPS: f32 = 1e-8;
-const WEIGHT_DECAY: f32 = 0.01;
+/// The decay of the first moment.
+pub const ADAM_BETA1: f32 = 0.9;
+/// The decay of the second moment.
+pub const ADAM_BETA2: f32 = 0.999;
+/// Added to the root of the second moment.
+pub const ADAM_EPS: f32 = 1e-8;
+/// The decay of the weights per unit of learning rate.
+pub const ADAM_WEIGHT_DECAY: f32 = 0.01;
 
 /// Scales `gradient` so that its norm is at most `max_norm`, and returns the
 /// norm it had.
@@ -66,25 +70,32 @@ impl AdamW {
             return Err(OpError::ShapeMismatch);
         }
         self.step = self.step.saturating_add(1);
-        let power = i32::try_from(self.step).unwrap_or(i32::MAX);
-        let correct1 = 1.0 - f64::from(BETA1).powi(power);
-        let correct2 = 1.0 - f64::from(BETA2).powi(power);
-        #[expect(clippy::cast_possible_truncation, reason = "corrections near one")]
-        let (correct1, correct2) = (correct1 as f32, correct2 as f32);
-        let decay = 1.0 - learning_rate * WEIGHT_DECAY;
+        let [correct1, correct2] = bias_corrections(self.step);
+        let decay = 1.0 - learning_rate * ADAM_WEIGHT_DECAY;
         for (((w, &g), m), v) in weights
             .iter_mut()
             .zip(gradient)
             .zip(&mut self.first)
             .zip(&mut self.second)
         {
-            *m = BETA1 * *m + (1.0 - BETA1) * g;
-            *v = BETA2 * *v + (1.0 - BETA2) * g * g;
-            let denominator = (*v / correct2).sqrt() + EPS;
+            *m = ADAM_BETA1 * *m + (1.0 - ADAM_BETA1) * g;
+            *v = ADAM_BETA2 * *v + (1.0 - ADAM_BETA2) * g * g;
+            let denominator = (*v / correct2).sqrt() + ADAM_EPS;
             *w = *w * decay - learning_rate * (*m / correct1) / denominator;
         }
         Ok(())
     }
+}
+
+/// What the two moments are divided by at step `step`, counted from 1.
+#[must_use]
+pub fn bias_corrections(step: u64) -> [f32; 2] {
+    let power = i32::try_from(step).unwrap_or(i32::MAX);
+    [ADAM_BETA1, ADAM_BETA2].map(|beta| {
+        #[expect(clippy::cast_possible_truncation, reason = "corrections near one")]
+        let correction = (1.0 - f64::from(beta).powi(power)) as f32;
+        correction
+    })
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
-//! The Full-Song pass on a CUDA device, step for step the CPU reference's
-//! block. Embedding lookups and the memory state stay on the host.
+//! Generation on a CUDA device. Embedding lookups and the memory state stay on
+//! the host.
 
 use cudarc::driver::CudaSlice;
 use hmmly_compute::ComputeError;
@@ -7,51 +7,12 @@ use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_audio::artifact::FullSongModel;
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS};
 use hmmly_ml_audio::generate::{Engine, GenerateError, max_history};
-use hmmly_ml_audio::model::{Block, Frame};
+use hmmly_ml_audio::model::Frame;
 
-use crate::kernels::Kernels;
+use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
+use crate::kernels::{Kernels, Stored};
+use crate::layout::Ranges;
 use crate::shape::MAX_HEAD_DIM;
-
-/// One block's weights on the device.
-struct DeviceBlock {
-    q: CudaSlice<f32>,
-    k: CudaSlice<f32>,
-    v: CudaSlice<f32>,
-    o: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
-    up: CudaSlice<f32>,
-    down: CudaSlice<f32>,
-    norm1: CudaSlice<f32>,
-    norm2: CudaSlice<f32>,
-}
-
-/// Keys and values of one block since the chunk started.
-struct BlockCache {
-    keys: CudaSlice<f32>,
-    values: CudaSlice<f32>,
-}
-
-/// Buffers for the intermediate results, sized for the longest pass.
-struct Scratch {
-    x: CudaSlice<f32>,
-    normed: CudaSlice<f32>,
-    queries: CudaSlice<f32>,
-    attended: CudaSlice<f32>,
-    out: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
-    up: CudaSlice<f32>,
-    gated: CudaSlice<f32>,
-}
-
-#[derive(Clone, Copy)]
-struct Sizes {
-    hidden: usize,
-    ffn: usize,
-    heads: usize,
-    memory: usize,
-    /// The most positions one chunk holds.
-    positions: usize,
-}
 
 /// A model on a CUDA device, ready to generate.
 pub struct CudaEngine<'a> {
@@ -59,98 +20,38 @@ pub struct CudaEngine<'a> {
     runtime: &'a CudaRuntime,
     kernels: Kernels,
     sizes: Sizes,
-    blocks: Vec<DeviceBlock>,
-    memory_block: DeviceBlock,
-    heads: Vec<CudaSlice<f32>>,
+    ranges: Ranges,
+    weights: CudaSlice<f32>,
     caches: Vec<BlockCache>,
     memory_cache: BlockCache,
     /// Positions in the caches.
     past: usize,
-    scratch: Scratch,
+    work: Work,
     row: CudaSlice<f32>,
     scores: CudaSlice<f32>,
 }
 
-fn upload_block(runtime: &CudaRuntime, w: &Block<'_>) -> Result<DeviceBlock, ComputeError> {
-    Ok(DeviceBlock {
-        q: runtime.upload(w.q)?,
-        k: runtime.upload(w.k)?,
-        v: runtime.upload(w.v)?,
-        o: runtime.upload(w.o)?,
-        gate: runtime.upload(w.gate)?,
-        up: runtime.upload(w.up)?,
-        down: runtime.upload(w.down)?,
-        norm1: runtime.upload(w.norm1)?,
-        norm2: runtime.upload(w.norm2)?,
-    })
-}
-
-fn cache(runtime: &CudaRuntime, len: usize) -> Result<BlockCache, ComputeError> {
-    Ok(BlockCache {
-        keys: runtime.zeros(len)?,
-        values: runtime.zeros(len)?,
-    })
-}
-
-/// Runs the first `rows` rows of the scratch `x` through one block, after
-/// `past` positions in `cache`.
-fn run_block(
-    kernels: &Kernels,
-    sizes: Sizes,
-    w: &DeviceBlock,
-    cache: &mut BlockCache,
-    s: &mut Scratch,
-    rows: usize,
-    past: usize,
-) -> Result<(), ComputeError> {
-    let Sizes {
-        hidden, ffn, heads, ..
-    } = sizes;
-    let head_dim = hidden / heads;
-    let square = [rows, hidden, hidden];
-    // The callers have checked that `past + rows` positions fit.
-    let start = past * hidden;
-    let end = start + rows * hidden;
-
-    kernels.rms_norm(&s.x, &w.norm1, &mut s.normed, rows, hidden)?;
-    kernels.matmul(&s.normed, &w.q, &mut s.queries.as_view_mut(), square)?;
-    kernels.rope(&mut s.queries.as_view_mut(), rows, heads, head_dim, past)?;
-    let mut keys = cache.keys.slice_mut(start..end);
-    kernels.matmul(&s.normed, &w.k, &mut keys, square)?;
-    kernels.rope(&mut keys, rows, heads, head_dim, past)?;
-    let mut values = cache.values.slice_mut(start..end);
-    kernels.matmul(&s.normed, &w.v, &mut values, square)?;
-    kernels.attention(
-        &s.queries,
-        &cache.keys,
-        &cache.values,
-        &mut s.attended,
-        [past, rows, heads, head_dim],
-    )?;
-    kernels.matmul(&s.attended, &w.o, &mut s.out.as_view_mut(), square)?;
-    kernels.add(&mut s.x, &s.out, rows * hidden)?;
-
-    kernels.rms_norm(&s.x, &w.norm2, &mut s.normed, rows, hidden)?;
-    kernels.matmul(
-        &s.normed,
-        &w.gate,
-        &mut s.gate.as_view_mut(),
-        [rows, hidden, ffn],
-    )?;
-    kernels.matmul(
-        &s.normed,
-        &w.up,
-        &mut s.up.as_view_mut(),
-        [rows, hidden, ffn],
-    )?;
-    kernels.swiglu(&s.gate, &s.up, &mut s.gated, rows * ffn)?;
-    kernels.matmul(
-        &s.gated,
-        &w.down,
-        &mut s.out.as_view_mut(),
-        [rows, ffn, hidden],
-    )?;
-    kernels.add(&mut s.x, &s.out, rows * hidden)
+impl Sizes {
+    /// The sizes of `model`'s passes.
+    ///
+    /// # Errors
+    /// [`ComputeError::Unsupported`] if the attention heads are wider than 256.
+    pub(crate) fn of(model: &FullSongModel) -> Result<Self, ComputeError> {
+        let config = model.config();
+        if config.hidden_size / config.attention_heads > MAX_HEAD_DIM {
+            return Err(ComputeError::Unsupported(
+                "attention heads wider than 256".into(),
+            ));
+        }
+        // The loader's bounds keep these far from overflowing.
+        Ok(Self {
+            hidden: config.hidden_size,
+            ffn: config.feed_forward_size,
+            heads: config.attention_heads,
+            memory: config.memory_tokens,
+            positions: config.memory_tokens + max_history(config) + 1 + config.chunk_frames,
+        })
+    }
 }
 
 fn failed(error: impl std::fmt::Display) -> GenerateError {
@@ -166,67 +67,30 @@ impl<'a> CudaEngine<'a> {
     /// is older than Pascal, or it lacks the memory. Nothing falls back to
     /// the CPU.
     pub fn new(runtime: &'a CudaRuntime, model: &'a FullSongModel) -> Result<Self, ComputeError> {
-        let config = model.config();
-        if config.hidden_size / config.attention_heads > MAX_HEAD_DIM {
-            return Err(ComputeError::Unsupported(
-                "attention heads wider than 256".into(),
-            ));
-        }
-        // The loader's bounds keep these far from overflowing.
-        let sizes = Sizes {
-            hidden: config.hidden_size,
-            ffn: config.feed_forward_size,
-            heads: config.attention_heads,
-            memory: config.memory_tokens,
-            positions: config.memory_tokens + max_history(config) + 1 + config.chunk_frames,
-        };
-        let layout = model.layout();
-        let rows = sizes.positions.max(sizes.memory);
-        let (wide, deep) = (rows * sizes.hidden, rows * sizes.ffn);
-        let kernels = Kernels::load(runtime)?;
-        let blocks = layout
-            .blocks
-            .iter()
-            .map(|w| upload_block(runtime, w))
-            .collect::<Result<_, _>>()?;
-        let heads = layout
-            .heads
-            .chunks_exact(CODEBOOK_SIZE * sizes.hidden)
-            .map(|head| runtime.upload(head))
-            .collect::<Result<_, _>>()?;
-        let caches = (0..config.layers)
-            .map(|_| cache(runtime, sizes.positions * sizes.hidden))
+        let sizes = Sizes::of(model)?;
+        let caches = (0..model.config().layers)
+            .map(|_| BlockCache::new(runtime, sizes.positions * sizes.hidden))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             model,
             runtime,
-            kernels,
+            kernels: Kernels::load(runtime)?,
             sizes,
-            blocks,
-            memory_block: upload_block(runtime, &layout.memory_block)?,
-            heads,
+            ranges: Ranges::new(model.config()),
+            weights: runtime.upload(model.weights())?,
             caches,
-            memory_cache: cache(runtime, sizes.memory * sizes.hidden)?,
+            memory_cache: BlockCache::new(runtime, sizes.memory * sizes.hidden)?,
             past: 0,
-            scratch: Scratch {
-                x: runtime.zeros(wide)?,
-                normed: runtime.zeros(wide)?,
-                queries: runtime.zeros(wide)?,
-                attended: runtime.zeros(wide)?,
-                out: runtime.zeros(wide)?,
-                gate: runtime.zeros(deep)?,
-                up: runtime.zeros(deep)?,
-                gated: runtime.zeros(deep)?,
-            },
+            work: Work::new(runtime, sizes)?,
             row: runtime.zeros(sizes.hidden)?,
             scores: runtime.zeros(CODEBOOK_SIZE)?,
         })
     }
 
-    /// Puts `input` into the scratch `x` and returns its number of rows.
+    /// Puts `input` into the work buffer `x` and returns its number of rows.
     fn load_rows(&mut self, input: &[f32]) -> Result<usize, ComputeError> {
         self.runtime
-            .write(input, &mut self.scratch.x.slice_mut(0..input.len()))?;
+            .write(input, &mut self.work.x.slice_mut(0..input.len()))?;
         Ok(input.len() / self.sizes.hidden)
     }
 
@@ -238,21 +102,15 @@ impl<'a> CudaEngine<'a> {
             return Err(GenerateError::Engine("the chunk is full".into()));
         }
         let rows = self.load_rows(input).map_err(failed)?;
-        for (w, cache) in self.blocks.iter().zip(&mut self.caches) {
-            run_block(
-                &self.kernels,
-                self.sizes,
-                w,
-                cache,
-                &mut self.scratch,
-                rows,
-                self.past,
-            )
-            .map_err(failed)?;
+        for (range, cache) in self.ranges.blocks.iter().zip(&mut self.caches) {
+            let w = BlockWeights::of(&self.weights, range);
+            let (kernels, sizes, work) = (&self.kernels, self.sizes, &mut self.work);
+            attend(kernels, sizes, &w, cache, work, rows, self.past).map_err(failed)?;
+            feed_forward(kernels, sizes, &w, work, rows).map_err(failed)?;
         }
         self.past += rows;
         self.runtime
-            .read(&self.scratch.x.slice(0..input.len()))
+            .read(&self.work.x.slice(0..input.len()))
             .map_err(failed)
     }
 
@@ -266,18 +124,12 @@ impl<'a> CudaEngine<'a> {
             ));
         }
         let rows = self.load_rows(state).map_err(failed)?;
-        run_block(
-            &self.kernels,
-            self.sizes,
-            &self.memory_block,
-            &mut self.memory_cache,
-            &mut self.scratch,
-            rows,
-            0,
-        )
-        .map_err(failed)?;
+        let w = BlockWeights::of(&self.weights, &self.ranges.memory_block);
+        let (kernels, sizes, work) = (&self.kernels, self.sizes, &mut self.work);
+        attend(kernels, sizes, &w, &mut self.memory_cache, work, rows, 0).map_err(failed)?;
+        feed_forward(kernels, sizes, &w, work, rows).map_err(failed)?;
         self.runtime
-            .read(&self.scratch.x.slice(0..state.len()))
+            .read(&self.work.x.slice(0..state.len()))
             .map_err(failed)
     }
 }
@@ -310,13 +162,14 @@ impl Engine for CudaEngine<'_> {
             .write(row, &mut self.row.as_view_mut())
             .map_err(failed)?;
         let mut logits: [Vec<f32>; CODEBOOKS] = Default::default();
-        for (head, out) in self.heads.iter().zip(&mut logits) {
+        for (head, out) in self.ranges.heads.iter().zip(&mut logits) {
             self.kernels
                 .matmul(
-                    &self.row,
-                    head,
+                    &self.row.as_view(),
+                    &self.weights.slice(head.clone()),
                     &mut self.scores.as_view_mut(),
                     [1, hidden, CODEBOOK_SIZE],
+                    Stored::Layer,
                 )
                 .map_err(failed)?;
             *out = self.runtime.read(&self.scores.as_view()).map_err(failed)?;
