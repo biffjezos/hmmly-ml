@@ -1,10 +1,11 @@
-//! The weight file: a safetensors file with one `F32` tensor and a JSON
-//! manifest in its metadata. The file is untrusted: the header is bounded
+//! The weight file: a safetensors file with one tensor, `F32`, `F16` or `BF16`
+//! as the configuration's precision says, and a JSON manifest in its metadata. The file is untrusted: the header is bounded
 //! before it is read, and the weights are allocated only after the manifest's
 //! sizes have been checked and agree with each other.
 
 use std::io::{Read, Write};
 
+use hmmly_ml_llm_ops::number::{DType, decode, encode, round, size};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -40,13 +41,18 @@ impl MusicTransformer {
     pub fn from_weights(
         model_id: &str,
         config: GeneratorConfig,
-        weights: Vec<f32>,
+        mut weights: Vec<f32>,
     ) -> Result<Self, ArtifactError> {
         if !valid_id(model_id) {
             return Err(ArtifactError::Manifest("model_id"));
         }
         if u64::try_from(weights.len()).ok() != Some(config.parameter_count()?) {
             return Err(ArtifactError::Manifest("parameter_count"));
+        }
+        // As a saved file will hold them.
+        let dtype = config.precision.dtype();
+        for weight in &mut weights {
+            *weight = round(dtype, *weight);
         }
         if weights.iter().any(|w| !w.is_finite()) {
             return Err(ArtifactError::NotFinite);
@@ -69,6 +75,9 @@ impl MusicTransformer {
     /// [`ArtifactError::Io`] if writing fails.
     pub fn save(&self, mut sink: impl Write) -> Result<(), ArtifactError> {
         let count = self.weights.len();
+        let precision = self.config.precision;
+        let (dtype, name) = (precision.dtype(), precision.tensor_name());
+        let bytes = count * size(dtype);
         let manifest = Manifest {
             format: "safetensors".to_owned(),
             format_version: FORMAT_VERSION,
@@ -78,11 +87,11 @@ impl MusicTransformer {
             codec_id: CODEC_ID.to_owned(),
             codec_format_version: CODEC_FORMAT_VERSION,
             tensor_name: TENSOR_NAME.to_owned(),
-            tensor_dtype: "F32".to_owned(),
+            tensor_dtype: name.to_owned(),
             tensor_shape: vec![count as u64],
             parameter_count: count as u64,
-            payload_bytes: count as u64 * 4,
-            payload_sha256: digest(&self.weights),
+            payload_bytes: bytes as u64,
+            payload_sha256: digest(dtype, &self.weights),
             initialization: self.initialization.clone(),
             decode_scale: Some(self.decode_scale),
         };
@@ -90,10 +99,10 @@ impl MusicTransformer {
             serde_json::to_string(&manifest).map_err(|e| ArtifactError::Header(e.to_string()))?;
         let header = serde_json::json!({
             "__metadata__": {"fahrstuhl_manifest": manifest},
-            TENSOR_NAME: {"dtype": "F32", "shape": [count], "data_offsets": [0, count * 4]},
+            TENSOR_NAME: {"dtype": name, "shape": [count], "data_offsets": [0, bytes]},
         });
         write_header(&mut sink, &header)?;
-        write_values(&mut sink, &self.weights)?;
+        write_values(&mut sink, dtype, &self.weights)?;
         Ok(())
     }
 
@@ -119,7 +128,7 @@ impl MusicTransformer {
     /// The SHA-256 of the weights, as the file records it.
     #[must_use]
     pub fn weights_sha256(&self) -> String {
-        digest(&self.weights)
+        digest(self.config.precision.dtype(), &self.weights)
     }
 
     /// The weights, for an optimizer. Keep them finite.
@@ -245,21 +254,30 @@ pub(crate) fn write_header(
 }
 
 /// Writes `values` in little-endian order.
-pub(crate) fn write_values(sink: &mut impl Write, values: &[f32]) -> Result<(), ArtifactError> {
+pub(crate) fn write_values(
+    sink: &mut impl Write,
+    dtype: DType,
+    values: &[f32],
+) -> Result<(), ArtifactError> {
     let mut buffer = Vec::with_capacity(CHUNK_BYTES);
-    for chunk in values.chunks(CHUNK_BYTES / 4) {
+    for chunk in values.chunks(CHUNK_BYTES / size(dtype)) {
         buffer.clear();
-        buffer.extend(chunk.iter().flat_map(|v| v.to_le_bytes()));
+        for &value in chunk {
+            encode(dtype, value, &mut buffer);
+        }
         sink.write_all(&buffer)?;
     }
     Ok(())
 }
 
-/// The SHA-256 of `values` in little-endian order.
-pub(crate) fn digest(values: &[f32]) -> String {
+/// The SHA-256 of `values` as [`write_values`] writes them.
+pub(crate) fn digest(dtype: DType, values: &[f32]) -> String {
     let mut hash = Sha256::new();
-    for value in values {
-        hash.update(value.to_le_bytes());
+    let mut buffer = Vec::with_capacity(size(dtype));
+    for &value in values {
+        buffer.clear();
+        encode(dtype, value, &mut buffer);
+        hash.update(&buffer);
     }
     hex(&hash.finalize())
 }
@@ -273,7 +291,8 @@ pub fn load(mut source: impl Read) -> Result<MusicTransformer, ArtifactError> {
     let manifest: Manifest = serde_json::from_str(&header.metadata.fahrstuhl_manifest)
         .map_err(|e| ArtifactError::Header(e.to_string()))?;
     let count = check(&manifest, &header.flat_parameters_v1)?;
-    let weights = read_weights(&mut source, count, &manifest.payload_sha256)?;
+    let dtype = manifest.config.precision.dtype();
+    let weights = read_weights(&mut source, dtype, count, &manifest.payload_sha256)?;
     if source.read(&mut [0; 1])? != 0 {
         return Err(ArtifactError::Trailing);
     }
@@ -309,7 +328,8 @@ pub(crate) fn read_header_bytes(source: &mut impl Read) -> Result<Vec<u8>, Artif
 /// entry, and returns the parameter count.
 fn check(manifest: &Manifest, tensor: &Tensor) -> Result<usize, ArtifactError> {
     let count = manifest.config.parameter_count()?;
-    let bytes = count * 4;
+    let precision = manifest.config.precision;
+    let bytes = count * size(precision.dtype()) as u64;
     let id = &manifest.model_id;
     let fields = [
         (manifest.format == "safetensors", "format"),
@@ -325,7 +345,10 @@ fn check(manifest: &Manifest, tensor: &Tensor) -> Result<usize, ArtifactError> {
             "codec_format_version",
         ),
         (manifest.tensor_name == TENSOR_NAME, "tensor_name"),
-        (manifest.tensor_dtype == "F32", "tensor_dtype"),
+        (
+            manifest.tensor_dtype == precision.tensor_name(),
+            "tensor_dtype",
+        ),
         (manifest.tensor_shape == [count], "tensor_shape"),
         (manifest.parameter_count == count, "parameter_count"),
         (manifest.payload_bytes == bytes, "payload_bytes"),
@@ -335,7 +358,7 @@ fn check(manifest: &Manifest, tensor: &Tensor) -> Result<usize, ArtifactError> {
                 .is_none_or(|s| s.is_finite() && s > 0.0),
             "decode_scale",
         ),
-        (tensor.dtype == "F32", "dtype"),
+        (tensor.dtype == precision.tensor_name(), "dtype"),
         (tensor.shape == [count], "shape"),
         (tensor.data_offsets == [0, bytes], "data_offsets"),
     ];
@@ -356,6 +379,7 @@ fn valid_id(id: &str) -> bool {
 
 pub(crate) fn read_weights(
     source: &mut impl Read,
+    dtype: DType,
     count: usize,
     sha256: &str,
 ) -> Result<Vec<f32>, ArtifactError> {
@@ -366,12 +390,12 @@ pub(crate) fn read_weights(
     let mut hash = Sha256::new();
     let mut buffer = vec![0; CHUNK_BYTES];
     while weights.len() < count {
-        let take = (count - weights.len()).min(CHUNK_BYTES / 4) * 4;
+        let take = (count - weights.len()).min(CHUNK_BYTES / size(dtype)) * size(dtype);
         let chunk = &mut buffer[..take];
         source.read_exact(chunk)?;
         hash.update(&*chunk);
-        for value in chunk.chunks_exact(4) {
-            let value = f32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+        for value in chunk.chunks_exact(size(dtype)) {
+            let value = decode(dtype, value);
             if !value.is_finite() {
                 return Err(ArtifactError::NotFinite);
             }
@@ -473,20 +497,20 @@ mod tests {
             .collect();
         let sha256 = hex(&Sha256::digest(&bytes));
         assert_eq!(
-            read_weights(&mut &bytes[..], 2, &sha256).unwrap(),
+            read_weights(&mut &bytes[..], DType::F32, 2, &sha256).unwrap(),
             [1.0, -2.0]
         );
         assert!(matches!(
-            read_weights(&mut &bytes[..7], 2, &sha256),
+            read_weights(&mut &bytes[..7], DType::F32, 2, &sha256),
             Err(ArtifactError::Io(_))
         ));
         assert!(matches!(
-            read_weights(&mut &bytes[..], 2, "0"),
+            read_weights(&mut &bytes[..], DType::F32, 2, "0"),
             Err(ArtifactError::Hash)
         ));
         let nan = f32::NAN.to_le_bytes();
         assert!(matches!(
-            read_weights(&mut &nan[..], 1, ""),
+            read_weights(&mut &nan[..], DType::F32, 1, ""),
             Err(ArtifactError::NotFinite)
         ));
     }

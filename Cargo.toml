@@ -35,6 +35,7 @@ module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 
 [workspace.dependencies]
+half = "2.7"
 # Loaded at run time, so nothing CUDA is needed to build. Each crate adds only
 # its own feature.
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cuda-12090", "dynamic-loading"] }

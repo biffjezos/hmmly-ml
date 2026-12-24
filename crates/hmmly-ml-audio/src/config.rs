@@ -1,6 +1,7 @@
 //! The shape of a music Transformer, with the bounds that make a shape read
 //! from a file safe to size buffers from.
 
+use hmmly_ml_llm_ops::number::DType;
 use serde::{Deserialize, Serialize};
 
 /// The one architecture this crate knows.
@@ -33,8 +34,43 @@ pub const MAX_PARAMETERS: u64 = 130_000_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Precision {
-    /// 32-bit floats, the only supported type.
+    /// 32-bit floats.
     Float32,
+    /// 16-bit floats, for Volta and Turing tensor cores.
+    Float16,
+    /// bfloat16, for Ampere and newer tensor cores.
+    Bfloat16,
+}
+
+impl Precision {
+    /// The format to create a model in on a device that computes with
+    /// `dtypes`: bfloat16 where it has it, else fp16, else fp32.
+    #[must_use]
+    pub fn best(dtypes: &[DType]) -> Self {
+        [(DType::Bf16, Self::Bfloat16), (DType::F16, Self::Float16)]
+            .into_iter()
+            .find(|(dtype, _)| dtypes.contains(dtype))
+            .map_or(Self::Float32, |(_, precision)| precision)
+    }
+
+    /// The number format.
+    #[must_use]
+    pub fn dtype(self) -> DType {
+        match self {
+            Self::Float32 => DType::F32,
+            Self::Float16 => DType::F16,
+            Self::Bfloat16 => DType::Bf16,
+        }
+    }
+
+    /// The format's name in a safetensors file.
+    pub(crate) fn tensor_name(self) -> &'static str {
+        match self {
+            Self::Float32 => "F32",
+            Self::Float16 => "F16",
+            Self::Bfloat16 => "BF16",
+        }
+    }
 }
 
 /// A model's configuration as the artifact states it. Call
