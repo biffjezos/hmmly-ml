@@ -1,6 +1,6 @@
 //! Generation on a CUDA device. Embedding lookups and the memory state stay on
 //! the host. A half-precision model is held in half on the card, weights, rows
-//! and caches, when the crate's own kernels compute it.
+//! and caches, with the crate's own kernels or cuBLAS in the same format.
 
 use cudarc::driver::CudaSlice;
 use hmmly_compute::{ComputeError, DType};
@@ -98,12 +98,15 @@ impl<'a> CudaEngine<'a> {
         matmul: Matmul,
     ) -> Result<Self, ComputeError> {
         let dtype = model.config().precision.dtype();
-        let held = if dtype == DType::F32 || matmul != Matmul::Kernel {
+        // A half model stays in half unless the caller chose other arithmetic.
+        let in_half = dtype != DType::F32
+            && (matmul == Matmul::Kernel || matmul.half_format() == Some(dtype));
+        let held = if in_half {
+            let kernels = Kernels::with_matmul_storing(runtime, matmul, dtype)?;
+            Held::Half(Box::new(Core::new(runtime, model, kernels, dtype)?))
+        } else {
             let kernels = Kernels::with_matmul(runtime, matmul)?;
             Held::Full(Box::new(Core::new(runtime, model, kernels, DType::F32)?))
-        } else {
-            let kernels = Kernels::load_storing(runtime, dtype)?;
-            Held::Half(Box::new(Core::new(runtime, model, kernels, dtype)?))
         };
         Ok(Self { held })
     }

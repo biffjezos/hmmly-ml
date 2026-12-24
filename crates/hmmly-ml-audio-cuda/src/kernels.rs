@@ -125,8 +125,8 @@ impl Real for f32 {
     }
 }
 
-/// Half storage runs on the crate's own kernels only: `load` gives it no
-/// cuBLAS.
+/// Half storage runs its matrix products on the crate's own kernels or on
+/// cuBLAS in the stored format, and its attention on the own kernel.
 impl Real for u16 {
     fn store(dtype: DType, values: &[f32]) -> Cow<'_, [Self]> {
         Cow::Owned(to_bits16(dtype, values))
@@ -144,7 +144,12 @@ impl Real for u16 {
         sizes: [usize; 3],
         stored: Stored,
     ) -> Result<(), ComputeError> {
-        kernels.own_matmul(x, w, y, sizes, stored)
+        let Some(cublas) = &kernels.cublas else {
+            return kernels.own_matmul(x, w, y, sizes, stored);
+        };
+        shape::matmul([x.len(), w.len(), y.len()], sizes[0], sizes[1], sizes[2])
+            .map_err(refused)?;
+        kernels.cublas_on_halves(cublas, x, w, y, sizes, stored)
     }
 
     fn attention(
@@ -260,6 +265,69 @@ impl<R: Real> Kernels<R> {
             head_columns: load("head_columns")?,
             cublas: None,
         })
+    }
+
+    /// The kernels storing `dtype`, with their matrix products computed as
+    /// `matmul` says; a half `dtype` takes no cuBLAS format but its own.
+    pub(crate) fn with_matmul_storing(
+        runtime: &CudaRuntime,
+        matmul: Matmul,
+        dtype: DType,
+    ) -> Result<Self, ComputeError> {
+        if dtype != DType::F32 && matmul != Matmul::Kernel && matmul.half_format() != Some(dtype) {
+            return Err(ComputeError::Unsupported(format!(
+                "{} does not read the model's half format",
+                matmul.name()
+            )));
+        }
+        Ok(Self {
+            cublas: Cublas::new(runtime, matmul)?,
+            ..Self::load_storing(runtime, dtype)?
+        })
+    }
+
+    /// `to[..len] = from[..len]` in the half format of `matmul`.
+    fn to_half(
+        &self,
+        from: &In<'_>,
+        to: &mut Out<'_, u16>,
+        len: usize,
+        matmul: Matmul,
+    ) -> Result<(), ComputeError> {
+        let (grid, len) = shape::elementwise(&[from.len(), to.len()], len).map_err(refused)?;
+        let brain = i32::from(matmul == Matmul::CublasBf16);
+        let mut call = self.stream.launch_builder(&self.to_half);
+        call.arg(from);
+        call.arg(to);
+        call.arg(&len).arg(&brain);
+        launch(&mut call, grid)
+    }
+
+    /// The product of stored halves through cuBLAS, which reads them as they
+    /// are; its f32 result is then stored in half.
+    fn cublas_on_halves(
+        &self,
+        cublas: &Cublas,
+        x: &In<'_, u16>,
+        w: &In<'_, u16>,
+        y: &mut Out<'_, u16>,
+        [rows, inner, cols]: [usize; 3],
+        stored: Stored,
+    ) -> Result<(), ComputeError> {
+        let mut product = cublas.product.borrow_mut();
+        cublas.grow(&mut product, rows * cols)?;
+        cublas.multiply_halves(
+            [x.slice(0..rows * inner), w.slice(0..inner * cols)],
+            stored.transposes(),
+            MatmulShape { rows, inner, cols },
+            &mut product.slice_mut(0..rows * cols),
+        )?;
+        self.to_half(
+            &product.slice(0..rows * cols),
+            y,
+            rows * cols,
+            cublas.matmul,
+        )
     }
 
     /// `y = x * w`, the operands stored as `stored` says.
@@ -413,16 +481,9 @@ impl<R: Real> Kernels<R> {
 }
 
 impl Kernels {
-    pub(crate) fn load(runtime: &CudaRuntime) -> Result<Self, ComputeError> {
-        Self::load_storing(runtime, DType::F32)
-    }
-
     /// The kernels with their matrix products computed as `matmul` says.
     pub(crate) fn with_matmul(runtime: &CudaRuntime, matmul: Matmul) -> Result<Self, ComputeError> {
-        Ok(Self {
-            cublas: Cublas::new(runtime, matmul)?,
-            ..Self::load(runtime)?
-        })
+        Self::with_matmul_storing(runtime, matmul, DType::F32)
     }
 
     /// Who computes the matrix products.
@@ -457,16 +518,12 @@ impl Kernels {
             return cublas.gemm.multiply(factors, ops, shape, &mut y);
         }
         let mut halves = cublas.halves(lens)?;
-        let brain = i32::from(cublas.matmul == Matmul::CublasBf16);
         for ((from, to), len) in [x, w].into_iter().zip(halves.iter_mut()).zip(lens) {
-            let (grid, len) = shape::elementwise(&[from.len(), to.len()], len).map_err(refused)?;
-            let mut call = self.stream.launch_builder(&self.to_half);
-            call.arg(from);
-            call.arg(to);
-            call.arg(&len).arg(&brain);
-            launch(&mut call, grid)?;
+            self.to_half(from, &mut to.as_view_mut(), len, cublas.matmul)?;
         }
-        cublas.multiply_halves(&halves, lens, ops, shape, &mut y)
+        let [first, second] = &*halves;
+        let factors = [first.slice(0..lens[0]), second.slice(0..lens[1])];
+        cublas.multiply_halves(factors, ops, shape, &mut y)
     }
 
     /// `y[..len] *= factor`
