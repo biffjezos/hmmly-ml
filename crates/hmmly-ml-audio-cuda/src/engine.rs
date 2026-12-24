@@ -1,8 +1,9 @@
 //! Generation on a CUDA device. Embedding lookups and the memory state stay on
-//! the host.
+//! the host. A half-precision model is held in half on the card, weights, rows
+//! and caches, when the crate's own kernels compute it.
 
 use cudarc::driver::CudaSlice;
-use hmmly_compute::ComputeError;
+use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_audio::artifact::MusicTransformer;
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS};
@@ -11,25 +12,37 @@ use hmmly_ml_audio::model::Frame;
 
 use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
-use crate::kernels::{Kernels, Stored};
+use crate::kernels::{Kernels, Real, Stored};
 use crate::layout::Ranges;
 use crate::shape::MAX_HEAD_DIM;
 
 /// A model on a CUDA device, ready to generate.
 pub struct CudaEngine<'a> {
+    held: Held<'a>,
+}
+
+/// The engine by what the card holds the numbers as.
+enum Held<'a> {
+    Full(Box<Core<'a, f32>>),
+    Half(Box<Core<'a, u16>>),
+}
+
+/// The engine itself.
+struct Core<'a, R> {
     model: &'a MusicTransformer,
     runtime: &'a CudaRuntime,
-    kernels: Kernels,
+    dtype: DType,
+    kernels: Kernels<R>,
     sizes: Sizes,
     ranges: Ranges,
-    weights: CudaSlice<f32>,
-    caches: Vec<BlockCache>,
-    memory_cache: BlockCache,
+    weights: CudaSlice<R>,
+    caches: Vec<BlockCache<R>>,
+    memory_cache: BlockCache<R>,
     /// Positions in the caches.
     past: usize,
-    work: Work,
-    row: CudaSlice<f32>,
-    scores: CudaSlice<f32>,
+    work: Work<R>,
+    row: CudaSlice<R>,
+    scores: CudaSlice<R>,
 }
 
 impl Sizes {
@@ -84,6 +97,25 @@ impl<'a> CudaEngine<'a> {
         model: &'a MusicTransformer,
         matmul: Matmul,
     ) -> Result<Self, ComputeError> {
+        let dtype = model.config().precision.dtype();
+        let held = if dtype == DType::F32 || matmul != Matmul::Kernel {
+            let kernels = Kernels::with_matmul(runtime, matmul)?;
+            Held::Full(Box::new(Core::new(runtime, model, kernels, DType::F32)?))
+        } else {
+            let kernels = Kernels::load_storing(runtime, dtype)?;
+            Held::Half(Box::new(Core::new(runtime, model, kernels, dtype)?))
+        };
+        Ok(Self { held })
+    }
+}
+
+impl<'a, R: Real> Core<'a, R> {
+    fn new(
+        runtime: &'a CudaRuntime,
+        model: &'a MusicTransformer,
+        kernels: Kernels<R>,
+        dtype: DType,
+    ) -> Result<Self, ComputeError> {
         let sizes = Sizes::of(model)?;
         let caches = (0..model.config().layers)
             .map(|_| BlockCache::new(runtime, sizes.positions * sizes.hidden))
@@ -91,10 +123,11 @@ impl<'a> CudaEngine<'a> {
         Ok(Self {
             model,
             runtime,
-            kernels: Kernels::with_matmul(runtime, matmul)?,
+            dtype,
+            kernels,
             sizes,
             ranges: Ranges::new(model.config()),
-            weights: runtime.upload(model.weights())?,
+            weights: runtime.upload(&R::store(dtype, model.weights()))?,
             caches,
             memory_cache: BlockCache::new(runtime, sizes.memory * sizes.hidden)?,
             past: 0,
@@ -104,10 +137,21 @@ impl<'a> CudaEngine<'a> {
         })
     }
 
+    /// The values of the first `len` rows' worth of the work buffer `x`.
+    fn read_rows(&self, len: usize) -> Result<Vec<f32>, GenerateError> {
+        let stored = self
+            .runtime
+            .read(&self.work.x.slice(0..len))
+            .map_err(failed)?;
+        Ok(R::load(self.dtype, stored))
+    }
+
     /// Puts `input` into the work buffer `x` and returns its number of rows.
     fn load_rows(&mut self, input: &[f32]) -> Result<usize, ComputeError> {
-        self.runtime
-            .write(input, &mut self.work.x.slice_mut(0..input.len()))?;
+        self.runtime.write(
+            &R::store(self.dtype, input),
+            &mut self.work.x.slice_mut(0..input.len()),
+        )?;
         Ok(input.len() / self.sizes.hidden)
     }
 
@@ -126,9 +170,7 @@ impl<'a> CudaEngine<'a> {
             feed_forward(kernels, sizes, &w, work, rows).map_err(failed)?;
         }
         self.past += rows;
-        self.runtime
-            .read(&self.work.x.slice(0..input.len()))
-            .map_err(failed)
+        self.read_rows(input.len())
     }
 
     fn memory_tokens(&mut self, state: Option<&[f32]>) -> Result<Vec<f32>, GenerateError> {
@@ -145,13 +187,11 @@ impl<'a> CudaEngine<'a> {
         let (kernels, sizes, work) = (&self.kernels, self.sizes, &mut self.work);
         attend(kernels, sizes, &w, &mut self.memory_cache, work, rows, 0).map_err(failed)?;
         feed_forward(kernels, sizes, &w, work, rows).map_err(failed)?;
-        self.runtime
-            .read(&self.work.x.slice(0..state.len()))
-            .map_err(failed)
+        self.read_rows(state.len())
     }
 }
 
-impl Engine for CudaEngine<'_> {
+impl<R: Real> Engine for Core<'_, R> {
     fn model(&self) -> &MusicTransformer {
         self.model
     }
@@ -176,7 +216,7 @@ impl Engine for CudaEngine<'_> {
     fn logits(&mut self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], GenerateError> {
         let hidden = self.sizes.hidden;
         self.runtime
-            .write(row, &mut self.row.as_view_mut())
+            .write(&R::store(self.dtype, row), &mut self.row.as_view_mut())
             .map_err(failed)?;
         let mut logits: [Vec<f32>; CODEBOOKS] = Default::default();
         for (head, out) in self.ranges.heads.iter().zip(&mut logits) {
@@ -189,8 +229,41 @@ impl Engine for CudaEngine<'_> {
                     Stored::Layer,
                 )
                 .map_err(failed)?;
-            *out = self.runtime.read(&self.scores.as_view()).map_err(failed)?;
+            let scores = self.runtime.read(&self.scores.as_view()).map_err(failed)?;
+            *out = R::load(self.dtype, scores);
         }
         Ok(logits)
+    }
+}
+
+/// Calls `$call` on the engine of either storage.
+macro_rules! held {
+    ($held:expr, $engine:ident => $call:expr) => {
+        match $held {
+            Held::Full($engine) => $call,
+            Held::Half($engine) => $call,
+        }
+    };
+}
+
+impl Engine for CudaEngine<'_> {
+    fn model(&self) -> &MusicTransformer {
+        held!(&self.held, engine => engine.model)
+    }
+
+    fn start(
+        &mut self,
+        state: Option<&[f32]>,
+        frames: &[Frame],
+    ) -> Result<Vec<f32>, GenerateError> {
+        held!(&mut self.held, engine => engine.start(state, frames))
+    }
+
+    fn step(&mut self, frame: Frame) -> Result<Vec<f32>, GenerateError> {
+        held!(&mut self.held, engine => engine.step(frame))
+    }
+
+    fn logits(&mut self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], GenerateError> {
+        held!(&mut self.held, engine => engine.logits(row))
     }
 }

@@ -1,14 +1,18 @@
 //! The embedded kernels and the one place that launches them.
 
+use std::borrow::Cow;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use cudarc::driver::{
-    CudaFunction, CudaStream, CudaView, CudaViewMut, LaunchArgs, LaunchConfig, PushKernelArg,
+    CudaFunction, CudaStream, CudaView, CudaViewMut, DeviceRepr, LaunchArgs, LaunchConfig,
+    PushKernelArg, ValidAsZeroBits,
 };
-use hmmly_compute::ComputeError;
+use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_cublas::{Factors, MatmulShape, Transpose};
 use hmmly_compute_cuda::{CudaRuntime, GpuClass, KernelSources, SourceFile};
 use hmmly_ml_audio::model::{EPS, ROPE_THETA};
+use hmmly_ml_llm_ops::number::{from_bits16, to_bits16};
 use hmmly_ml_llm_ops::{ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY};
 
 use crate::precision::{Cublas, Matmul};
@@ -20,27 +24,139 @@ pub(crate) const REDUCE: SourceFile = SourceFile {
     text: include_str!("../kernels/reduce.cuh"),
 };
 
-/// The stored number type of the kernels that include it; `f32` as compiled
-/// here.
-const REAL: SourceFile = SourceFile {
-    name: "real.cuh",
-    text: include_str!("../kernels/real.cuh"),
-};
+/// The kernels with `real.cuh` typing their stored buffers as `$define` says.
+macro_rules! sources {
+    ($define:literal) => {
+        KernelSources {
+            entries: &[(
+                GpuClass::Pascal,
+                SourceFile {
+                    name: "music_transformer.cu",
+                    text: include_str!("../kernels/music_transformer.cu"),
+                },
+            )],
+            options: &[],
+            headers: &[
+                SourceFile {
+                    name: "real.cuh",
+                    text: concat!($define, include_str!("../kernels/real.cuh")),
+                },
+                REDUCE,
+            ],
+        }
+    };
+}
 
-const SOURCES: KernelSources = KernelSources {
-    entries: &[(
-        GpuClass::Pascal,
-        SourceFile {
-            name: "music_transformer.cu",
-            text: include_str!("../kernels/music_transformer.cu"),
-        },
-    )],
-    options: &[],
-    headers: &[REAL, REDUCE],
-};
+const SOURCES_F32: KernelSources = sources!("");
+const SOURCES_F16: KernelSources = sources!("#define REAL_F16\n");
+const SOURCES_BF16: KernelSources = sources!("#define REAL_BF16\n");
 
-pub(crate) type In<'a> = CudaView<'a, f32>;
-pub(crate) type Out<'a> = CudaViewMut<'a, f32>;
+pub(crate) type In<'a, T = f32> = CudaView<'a, T>;
+pub(crate) type Out<'a, T = f32> = CudaViewMut<'a, T>;
+
+/// What weights, rows and caches are stored as on the card: `f32`, or the bits
+/// of a 16-bit float. Kernels compute in `f32` either way.
+pub(crate) trait Real: DeviceRepr + ValidAsZeroBits + Copy + 'static {
+    /// `values` as stored in `dtype`.
+    fn store(dtype: DType, values: &[f32]) -> Cow<'_, [Self]>;
+
+    /// The values of `stored`.
+    fn load(dtype: DType, stored: Vec<Self>) -> Vec<f32>;
+
+    /// See [`Kernels::matmul`].
+    fn matmul(
+        kernels: &Kernels<Self>,
+        x: &In<'_, Self>,
+        w: &In<'_, Self>,
+        y: &mut Out<'_, Self>,
+        sizes: [usize; 3],
+        stored: Stored,
+    ) -> Result<(), ComputeError>;
+
+    /// See [`Kernels::attention`].
+    fn attention(
+        kernels: &Kernels<Self>,
+        qkv: [&In<'_, Self>; 3],
+        out: &mut Out<'_, Self>,
+        stats: &mut Out<'_>,
+        shape: [usize; 4],
+    ) -> Result<(), ComputeError>;
+}
+
+impl Real for f32 {
+    fn store(_: DType, values: &[f32]) -> Cow<'_, [Self]> {
+        Cow::Borrowed(values)
+    }
+
+    fn load(_: DType, stored: Vec<Self>) -> Vec<f32> {
+        stored
+    }
+
+    fn matmul(
+        kernels: &Kernels<Self>,
+        x: &In<'_>,
+        w: &In<'_>,
+        y: &mut Out<'_>,
+        sizes: [usize; 3],
+        stored: Stored,
+    ) -> Result<(), ComputeError> {
+        let Some(cublas) = &kernels.cublas else {
+            return kernels.own_matmul(x, w, y, sizes, stored);
+        };
+        // The same bounds as for the own kernel.
+        shape::matmul([x.len(), w.len(), y.len()], sizes[0], sizes[1], sizes[2])
+            .map_err(refused)?;
+        kernels.cublas_matmul(cublas, x, w, y, sizes, stored)
+    }
+
+    fn attention(
+        kernels: &Kernels<Self>,
+        [queries, keys, values]: [&In<'_>; 3],
+        out: &mut Out<'_>,
+        stats: &mut Out<'_>,
+        shape: [usize; 4],
+    ) -> Result<(), ComputeError> {
+        // Chunks run as matrix products; the single frames of generation
+        // are too small for a cuBLAS call to pay off.
+        if kernels.cublas.is_some() && shape[1] >= CUBLAS_ATTENTION_ROWS {
+            return kernels.matrix_attention([queries, keys, values], out, shape);
+        }
+        kernels.own_attention([queries, keys, values], out, stats, shape)
+    }
+}
+
+/// Half storage runs on the crate's own kernels only: `load` gives it no
+/// cuBLAS.
+impl Real for u16 {
+    fn store(dtype: DType, values: &[f32]) -> Cow<'_, [Self]> {
+        Cow::Owned(to_bits16(dtype, values))
+    }
+
+    fn load(dtype: DType, stored: Vec<Self>) -> Vec<f32> {
+        from_bits16(dtype, &stored)
+    }
+
+    fn matmul(
+        kernels: &Kernels<Self>,
+        x: &In<'_, Self>,
+        w: &In<'_, Self>,
+        y: &mut Out<'_, Self>,
+        sizes: [usize; 3],
+        stored: Stored,
+    ) -> Result<(), ComputeError> {
+        kernels.own_matmul(x, w, y, sizes, stored)
+    }
+
+    fn attention(
+        kernels: &Kernels<Self>,
+        qkv: [&In<'_, Self>; 3],
+        out: &mut Out<'_, Self>,
+        stats: &mut Out<'_>,
+        shape: [usize; 4],
+    ) -> Result<(), ComputeError> {
+        kernels.own_attention(qkv, out, stats, shape)
+    }
+}
 
 pub(crate) fn refused(BadShape(why): BadShape) -> ComputeError {
     ComputeError::Unsupported(format!("kernel launch refused: {why}"))
@@ -80,8 +196,9 @@ pub(crate) struct Step {
     pub(crate) correct: [f32; 2],
 }
 
-/// The loaded kernels and the stream they run on.
-pub(crate) struct Kernels {
+/// The loaded kernels, typed by what they store, and the stream they run on.
+pub(crate) struct Kernels<R = f32> {
+    stored: PhantomData<R>,
     pub(crate) stream: Arc<CudaStream>,
     matmul: CudaFunction,
     rms_norm: CudaFunction,
@@ -105,15 +222,22 @@ pub(crate) struct Kernels {
     pub(crate) cublas: Option<Cublas>,
 }
 
-impl Kernels {
-    pub(crate) fn load(runtime: &CudaRuntime) -> Result<Self, ComputeError> {
-        let module = runtime.compile_kernels(&SOURCES)?.module;
+impl<R: Real> Kernels<R> {
+    /// The kernels storing `dtype`, which must be a format `R` holds.
+    pub(crate) fn load_storing(runtime: &CudaRuntime, dtype: DType) -> Result<Self, ComputeError> {
+        let sources = match dtype {
+            DType::F32 => &SOURCES_F32,
+            DType::F16 => &SOURCES_F16,
+            DType::Bf16 => &SOURCES_BF16,
+        };
+        let module = runtime.compile_kernels(sources)?.module;
         let load = |name| {
             module
                 .load_function(name)
                 .map_err(|error| ComputeError::Compilation(error.to_string()))
         };
         Ok(Self {
+            stored: PhantomData,
             stream: runtime.default_stream(),
             matmul: load("matmul")?,
             rms_norm: load("rms_norm")?,
@@ -138,36 +262,43 @@ impl Kernels {
         })
     }
 
-    /// The kernels with their matrix products computed as `matmul` says.
-    pub(crate) fn with_matmul(runtime: &CudaRuntime, matmul: Matmul) -> Result<Self, ComputeError> {
-        Ok(Self {
-            cublas: Cublas::new(runtime, matmul)?,
-            ..Self::load(runtime)?
-        })
-    }
-
-    /// Who computes the matrix products.
-    pub(crate) fn choice(&self) -> Matmul {
-        self.cublas
-            .as_ref()
-            .map_or(Matmul::Kernel, |cublas| cublas.matmul)
-    }
-
+    /// `y = x * w`, the operands stored as `stored` says.
     pub(crate) fn matmul(
         &self,
-        x: &In<'_>,
-        w: &In<'_>,
-        y: &mut Out<'_>,
+        x: &In<'_, R>,
+        w: &In<'_, R>,
+        y: &mut Out<'_, R>,
+        sizes: [usize; 3],
+        stored: Stored,
+    ) -> Result<(), ComputeError> {
+        R::matmul(self, x, w, y, sizes, stored)
+    }
+
+    /// Causal attention of the rows after `past` positions; `shape` is
+    /// `[past, rows, heads, head_dim]`.
+    pub(crate) fn attention(
+        &self,
+        queries: &In<'_, R>,
+        keys: &In<'_, R>,
+        values: &In<'_, R>,
+        out: &mut Out<'_, R>,
+        stats: &mut Out<'_>,
+        shape: [usize; 4],
+    ) -> Result<(), ComputeError> {
+        R::attention(self, [queries, keys, values], out, stats, shape)
+    }
+
+    fn own_matmul(
+        &self,
+        x: &In<'_, R>,
+        w: &In<'_, R>,
+        y: &mut Out<'_, R>,
         [rows, inner, cols]: [usize; 3],
         stored: Stored,
     ) -> Result<(), ComputeError> {
         let lens = [x.len(), w.len(), y.len()];
         let (grid, [rows, inner, cols]) =
             shape::matmul(lens, rows, inner, cols).map_err(refused)?;
-        if let Some(cublas) = &self.cublas {
-            let shape = [rows, inner, cols].map(|n| usize::try_from(n).unwrap_or(0));
-            return self.cublas_matmul(cublas, x, w, y, shape, stored);
-        }
         let mut call = self.stream.launch_builder(&self.matmul);
         let [ta, tb] = stored
             .transposes()
@@ -181,6 +312,124 @@ impl Kernels {
         call.arg(&ta);
         call.arg(&tb);
         launch(&mut call, grid)
+    }
+
+    fn own_attention(
+        &self,
+        [queries, keys, values]: [&In<'_, R>; 3],
+        out: &mut Out<'_, R>,
+        stats: &mut Out<'_>,
+        [past, rows, heads, head_dim]: [usize; 4],
+    ) -> Result<(), ComputeError> {
+        let lens = [
+            queries.len(),
+            keys.len(),
+            values.len(),
+            out.len(),
+            stats.len(),
+        ];
+        let (grid, [past, heads, head_dim]) =
+            shape::attention(lens, past, rows, heads, head_dim).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.attention);
+        call.arg(queries);
+        call.arg(keys);
+        call.arg(values);
+        call.arg(out);
+        call.arg(stats);
+        call.arg(&past);
+        call.arg(&heads);
+        call.arg(&head_dim);
+        launch(&mut call, grid)
+    }
+
+    pub(crate) fn rms_norm(
+        &self,
+        x: &In<'_, R>,
+        gain: &In<'_, R>,
+        y: &mut Out<'_, R>,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), ComputeError> {
+        let lens = [x.len(), gain.len(), y.len()];
+        let (grid, [rows, dim]) = shape::rms_norm(lens, rows, dim).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.rms_norm);
+        call.arg(x);
+        call.arg(gain);
+        call.arg(y);
+        call.arg(&rows);
+        call.arg(&dim);
+        call.arg(&EPS);
+        launch(&mut call, grid)
+    }
+
+    pub(crate) fn rope(
+        &self,
+        values: &mut Out<'_, R>,
+        [rows, heads, head_dim]: [usize; 3],
+        pos0: usize,
+        inverse: bool,
+    ) -> Result<(), ComputeError> {
+        let (grid, [rows, heads, head_dim, pos0]) =
+            shape::rope(values.len(), rows, heads, head_dim, pos0).map_err(refused)?;
+        let inverse = i32::from(inverse);
+        let mut call = self.stream.launch_builder(&self.rope);
+        call.arg(values);
+        call.arg(&rows).arg(&heads).arg(&head_dim).arg(&pos0);
+        call.arg(&ROPE_THETA).arg(&inverse);
+        launch(&mut call, grid)
+    }
+
+    pub(crate) fn swiglu(
+        &self,
+        gate: &In<'_, R>,
+        up: &In<'_, R>,
+        y: &mut Out<'_, R>,
+        len: usize,
+    ) -> Result<(), ComputeError> {
+        let lens = [gate.len(), up.len(), y.len()];
+        let (grid, len) = shape::elementwise(&lens, len).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.swiglu);
+        call.arg(gate);
+        call.arg(up);
+        call.arg(y);
+        call.arg(&len);
+        launch(&mut call, grid)
+    }
+
+    pub(crate) fn add(
+        &self,
+        x: &mut Out<'_, R>,
+        y: &In<'_, R>,
+        len: usize,
+    ) -> Result<(), ComputeError> {
+        let lens = [x.len(), y.len()];
+        let (grid, len) = shape::elementwise(&lens, len).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.add);
+        call.arg(x);
+        call.arg(y);
+        call.arg(&len);
+        launch(&mut call, grid)
+    }
+}
+
+impl Kernels {
+    pub(crate) fn load(runtime: &CudaRuntime) -> Result<Self, ComputeError> {
+        Self::load_storing(runtime, DType::F32)
+    }
+
+    /// The kernels with their matrix products computed as `matmul` says.
+    pub(crate) fn with_matmul(runtime: &CudaRuntime, matmul: Matmul) -> Result<Self, ComputeError> {
+        Ok(Self {
+            cublas: Cublas::new(runtime, matmul)?,
+            ..Self::load(runtime)?
+        })
+    }
+
+    /// Who computes the matrix products.
+    pub(crate) fn choice(&self) -> Matmul {
+        self.cublas
+            .as_ref()
+            .map_or(Matmul::Kernel, |cublas| cublas.matmul)
     }
 
     /// The same product through cuBLAS, which wants buffers of exactly the
@@ -231,109 +480,6 @@ impl Kernels {
         let mut call = self.stream.launch_builder(&self.scale);
         call.arg(y);
         call.arg(&len).arg(&factor);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn rms_norm(
-        &self,
-        x: &In<'_>,
-        gain: &In<'_>,
-        y: &mut Out<'_>,
-        rows: usize,
-        dim: usize,
-    ) -> Result<(), ComputeError> {
-        let lens = [x.len(), gain.len(), y.len()];
-        let (grid, [rows, dim]) = shape::rms_norm(lens, rows, dim).map_err(refused)?;
-        let mut call = self.stream.launch_builder(&self.rms_norm);
-        call.arg(x);
-        call.arg(gain);
-        call.arg(y);
-        call.arg(&rows);
-        call.arg(&dim);
-        call.arg(&EPS);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn rope(
-        &self,
-        values: &mut Out<'_>,
-        [rows, heads, head_dim]: [usize; 3],
-        pos0: usize,
-        inverse: bool,
-    ) -> Result<(), ComputeError> {
-        let (grid, [rows, heads, head_dim, pos0]) =
-            shape::rope(values.len(), rows, heads, head_dim, pos0).map_err(refused)?;
-        let inverse = i32::from(inverse);
-        let mut call = self.stream.launch_builder(&self.rope);
-        call.arg(values);
-        call.arg(&rows).arg(&heads).arg(&head_dim).arg(&pos0);
-        call.arg(&ROPE_THETA).arg(&inverse);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn attention(
-        &self,
-        queries: &In<'_>,
-        keys: &In<'_>,
-        values: &In<'_>,
-        out: &mut Out<'_>,
-        stats: &mut Out<'_>,
-        [past, rows, heads, head_dim]: [usize; 4],
-    ) -> Result<(), ComputeError> {
-        // Chunks run as matrix products; the single frames of generation
-        // are too small for a cuBLAS call to pay off.
-        if self.cublas.is_some() && rows >= CUBLAS_ATTENTION_ROWS {
-            return self.matrix_attention(
-                [queries, keys, values],
-                out,
-                [past, rows, heads, head_dim],
-            );
-        }
-        let lens = [
-            queries.len(),
-            keys.len(),
-            values.len(),
-            out.len(),
-            stats.len(),
-        ];
-        let (grid, [past, heads, head_dim]) =
-            shape::attention(lens, past, rows, heads, head_dim).map_err(refused)?;
-        let mut call = self.stream.launch_builder(&self.attention);
-        call.arg(queries);
-        call.arg(keys);
-        call.arg(values);
-        call.arg(out);
-        call.arg(stats);
-        call.arg(&past);
-        call.arg(&heads);
-        call.arg(&head_dim);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn swiglu(
-        &self,
-        gate: &In<'_>,
-        up: &In<'_>,
-        y: &mut Out<'_>,
-        len: usize,
-    ) -> Result<(), ComputeError> {
-        let lens = [gate.len(), up.len(), y.len()];
-        let (grid, len) = shape::elementwise(&lens, len).map_err(refused)?;
-        let mut call = self.stream.launch_builder(&self.swiglu);
-        call.arg(gate);
-        call.arg(up);
-        call.arg(y);
-        call.arg(&len);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn add(&self, x: &mut Out<'_>, y: &In<'_>, len: usize) -> Result<(), ComputeError> {
-        let lens = [x.len(), y.len()];
-        let (grid, len) = shape::elementwise(&lens, len).map_err(refused)?;
-        let mut call = self.stream.launch_builder(&self.add);
-        call.arg(x);
-        call.arg(y);
-        call.arg(&len);
         launch(&mut call, grid)
     }
 

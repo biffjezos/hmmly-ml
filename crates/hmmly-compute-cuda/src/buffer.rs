@@ -1,6 +1,6 @@
 //! `f32` buffers on the device and transfers to and from them.
 
-use cudarc::driver::{CudaSlice, CudaView, CudaViewMut};
+use cudarc::driver::{CudaSlice, CudaView, CudaViewMut, DeviceRepr, ValidAsZeroBits};
 use hmmly_compute::ComputeError;
 
 use crate::CudaRuntime;
@@ -15,7 +15,10 @@ impl CudaRuntime {
     /// # Errors
     /// [`ComputeError::Launch`] if the driver refuses, for example for lack
     /// of memory.
-    pub fn zeros(&self, len: usize) -> Result<CudaSlice<f32>, ComputeError> {
+    pub fn zeros<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        len: usize,
+    ) -> Result<CudaSlice<T>, ComputeError> {
         self.default_stream().alloc_zeros(len).map_err(failed)
     }
 
@@ -23,7 +26,7 @@ impl CudaRuntime {
     ///
     /// # Errors
     /// As [`CudaRuntime::zeros`].
-    pub fn upload(&self, data: &[f32]) -> Result<CudaSlice<f32>, ComputeError> {
+    pub fn upload<T: DeviceRepr>(&self, data: &[T]) -> Result<CudaSlice<T>, ComputeError> {
         self.default_stream().clone_htod(data).map_err(failed)
     }
 
@@ -32,7 +35,11 @@ impl CudaRuntime {
     /// # Errors
     /// [`ComputeError::Unsupported`] if the lengths differ,
     /// [`ComputeError::Launch`] if the driver refuses.
-    pub fn write(&self, data: &[f32], to: &mut CudaViewMut<'_, f32>) -> Result<(), ComputeError> {
+    pub fn write<T: DeviceRepr>(
+        &self,
+        data: &[T],
+        to: &mut CudaViewMut<'_, T>,
+    ) -> Result<(), ComputeError> {
         if data.len() != to.len() {
             return Err(ComputeError::Unsupported(
                 "a transfer between buffers of different lengths".into(),
@@ -45,7 +52,7 @@ impl CudaRuntime {
     ///
     /// # Errors
     /// [`ComputeError::Launch`] if the driver refuses.
-    pub fn read(&self, from: &CudaView<'_, f32>) -> Result<Vec<f32>, ComputeError> {
+    pub fn read<T: DeviceRepr>(&self, from: &CudaView<'_, T>) -> Result<Vec<T>, ComputeError> {
         self.default_stream().clone_dtoh(from).map_err(failed)
     }
 
@@ -53,7 +60,10 @@ impl CudaRuntime {
     ///
     /// # Errors
     /// [`ComputeError::Launch`] if the driver refuses.
-    pub fn clear(&self, buffer: &mut CudaSlice<f32>) -> Result<(), ComputeError> {
+    pub fn clear<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        buffer: &mut CudaSlice<T>,
+    ) -> Result<(), ComputeError> {
         self.default_stream().memset_zeros(buffer).map_err(failed)
     }
 
@@ -61,10 +71,10 @@ impl CudaRuntime {
     ///
     /// # Errors
     /// As [`CudaRuntime::write`].
-    pub fn copy(
+    pub fn copy<T: DeviceRepr>(
         &self,
-        from: &CudaView<'_, f32>,
-        to: &mut CudaViewMut<'_, f32>,
+        from: &CudaView<'_, T>,
+        to: &mut CudaViewMut<'_, T>,
     ) -> Result<(), ComputeError> {
         if from.len() != to.len() {
             return Err(ComputeError::Unsupported(

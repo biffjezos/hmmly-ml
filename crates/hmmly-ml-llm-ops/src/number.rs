@@ -37,6 +37,35 @@ pub fn decode(dtype: DType, bytes: &[u8]) -> f32 {
     }
 }
 
+/// The bits of `values` in a 16-bit format, rounded to nearest.
+///
+/// # Panics
+/// If `dtype` is [`DType::F32`].
+#[must_use]
+pub fn to_bits16(dtype: DType, values: &[f32]) -> Vec<u16> {
+    match dtype {
+        DType::F32 => panic!("f32 is no 16-bit format"),
+        DType::F16 => values.iter().map(|&v| f16::from_f32(v).to_bits()).collect(),
+        DType::Bf16 => values
+            .iter()
+            .map(|&v| bf16::from_f32(v).to_bits())
+            .collect(),
+    }
+}
+
+/// The values of 16-bit floats.
+///
+/// # Panics
+/// If `dtype` is [`DType::F32`].
+#[must_use]
+pub fn from_bits16(dtype: DType, bits: &[u16]) -> Vec<f32> {
+    match dtype {
+        DType::F32 => panic!("f32 is no 16-bit format"),
+        DType::F16 => bits.iter().map(|&b| f16::from_bits(b).to_f32()).collect(),
+        DType::Bf16 => bits.iter().map(|&b| bf16::from_bits(b).to_f32()).collect(),
+    }
+}
+
 /// `value` rounded to nearest, as stored.
 #[must_use]
 pub fn round(dtype: DType, value: f32) -> f32 {
@@ -112,6 +141,15 @@ mod tests {
             round_stochastic(DType::F16, 0.5, 0.0).to_bits(),
             0.5_f32.to_bits()
         );
+    }
+
+    #[test]
+    fn sixteen_bit_values_come_back_from_their_bits() {
+        for dtype in [DType::F16, DType::Bf16] {
+            let values = [0.1_f32, -2.5, 0.0];
+            let back = from_bits16(dtype, &to_bits16(dtype, &values));
+            assert_eq!(back, values.map(|v| round(dtype, v)));
+        }
     }
 
     #[test]
