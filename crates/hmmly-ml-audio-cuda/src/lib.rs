@@ -1,7 +1,9 @@
 //! CUDA inference and training for the music Transformer, and the
 //! `EnCodec` encoder and decoder, checked against the CPU reference of `hmmly-ml-audio` by [`check::check_all`] (also
-//! the `gpu_check` example). One set of `f32` kernels serves every class from
-//! Pascal on.
+//! the `gpu_check` example). One set of kernels serves every class from
+//! Pascal on. The matrix products of the music
+//! Transformer can run through cuBLAS instead, in fp32 on every card and in
+//! fp16 or bf16 on newer ones ([`Matmul`]).
 //!
 //! [`CudaEngine`] implements [`hmmly_ml_audio::generate::Engine`], so
 //! sampling, history and cancel are the CPU's own code. [`CudaTrainer`]
@@ -15,9 +17,11 @@ mod engine;
 mod forward;
 mod kernels;
 mod layout;
+mod precision;
 mod shape;
 mod train;
 
 pub use codec::{CudaCodecError, CudaEncodecDecoder, CudaEncodecEncoder};
 pub use engine::CudaEngine;
+pub use precision::Matmul;
 pub use train::CudaTrainer;

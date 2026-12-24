@@ -376,3 +376,39 @@ extern "C" __global__ void adamw(float* __restrict__ w, const float* __restrict_
     v[i] = beta2 * v[i] + (1.0f - beta2) * grad * grad;
     w[i] = w[i] * (1.0f - rate * decay) - rate * (m[i] / c1) / (sqrtf(v[i] / c2) + eps);
 }
+
+// The bits of v rounded to the nearest 16-bit float (ties to even), or with
+// brain to the nearest bfloat16.
+__device__ __forceinline__ unsigned short narrow(float v, int brain) {
+    union { float f; unsigned u; } bits;
+    bits.f = v;
+    unsigned u = bits.u;
+    if (brain) {
+        if ((u & 0x7fffffffu) > 0x7f800000u) return 0x7fc0;
+        return (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    }
+    const unsigned sign = (u >> 16) & 0x8000u;
+    u &= 0x7fffffffu;
+    if (u >= 0x47800000u) return (unsigned short)(sign | (u > 0x7f800000u ? 0x7e00u : 0x7c00u));
+    if (u < 0x38800000u) {
+        // Adding 0.5 leaves v in units of 2^-24 in the low bits.
+        bits.u = u;
+        bits.f += 0.5f;
+        return (unsigned short)(sign | (bits.u - 0x3f000000u));
+    }
+    u += 0xc8000000u + 0xfffu + ((u >> 13) & 1u);
+    return (unsigned short)(sign | (u >> 13));
+}
+
+// y[len] = x in a half format.
+extern "C" __global__ void to_half(const float* __restrict__ x,
+                                   unsigned short* __restrict__ y, int len, int brain) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t)len) y[i] = narrow(x[i], brain);
+}
+
+// y[len] *= factor
+extern "C" __global__ void scale(float* __restrict__ y, int len, float factor) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t)len) y[i] *= factor;
+}

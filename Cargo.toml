@@ -45,6 +45,7 @@ thiserror = "2"
 async-trait = "0.1"
 hmmly-compute = { path = "crates/hmmly-compute" }
 hmmly-compute-cpu = { path = "crates/hmmly-compute-cpu" }
+hmmly-compute-cublas = { path = "crates/hmmly-compute-cublas" }
 hmmly-compute-cuda = { path = "crates/hmmly-compute-cuda" }
 hmmly-ml-artifact = { path = "crates/hmmly-ml-artifact" }
 hmmly-ml-llm-ops = { path = "crates/hmmly-ml-llm-ops" }
