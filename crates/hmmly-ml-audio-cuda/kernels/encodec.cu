@@ -1,6 +1,8 @@
 // EnCodec layers, fp32. Signals are [channels, time], row-major. Matrix
 // products are music_transformer.cu's matmul. The one code path runs on every class
-// from Pascal (sm_60) on. No includes.
+// from Pascal (sm_60) on.
+
+#include "reduce.cuh"
 
 #define GROUP 256
 
@@ -53,8 +55,7 @@ extern "C" __global__ void add_rows(float* __restrict__ x, const float* __restri
 // the block's stretch of x, in double precision.
 extern "C" __global__ void moments(const float* __restrict__ x, double* __restrict__ sums,
                                    int len, int stretch) {
-    __shared__ double values[GROUP];
-    __shared__ double squares[GROUP];
+    __shared__ double shared[2 * GROUP];
     const long long start = (long long)blockIdx.x * stretch;
     double value = 0.0, square = 0.0;
     for (int i = threadIdx.x; i < stretch && start + i < len; i += blockDim.x) {
@@ -62,19 +63,11 @@ extern "C" __global__ void moments(const float* __restrict__ x, double* __restri
         value += v;
         square += v * v;
     }
-    values[threadIdx.x] = value;
-    squares[threadIdx.x] = square;
-    __syncthreads();
-    for (int step = blockDim.x / 2; step > 0; step /= 2) {
-        if (threadIdx.x < step) {
-            values[threadIdx.x] += values[threadIdx.x + step];
-            squares[threadIdx.x] += squares[threadIdx.x + step];
-        }
-        __syncthreads();
-    }
+    double both[2] = {value, square};
+    reduce<false>(shared, both);
     if (threadIdx.x == 0) {
-        sums[2 * blockIdx.x] = values[0];
-        sums[2 * blockIdx.x + 1] = squares[0];
+        sums[2 * blockIdx.x] = both[0];
+        sums[2 * blockIdx.x + 1] = both[1];
     }
 }
 
@@ -108,7 +101,7 @@ extern "C" __global__ void lstm_step(const float* __restrict__ from_input,
                                      const float* __restrict__ hidden,
                                      const float* __restrict__ bias, float* __restrict__ cell,
                                      float* __restrict__ out, int size, int time, int t) {
-    __shared__ float partial[4][GROUP];
+    __shared__ float shared[4 * GROUP];
     const int unit = blockIdx.x;
     float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (t > 0) {
@@ -118,17 +111,11 @@ extern "C" __global__ void lstm_step(const float* __restrict__ from_input,
                 sums[g] += hidden[(size_t)(g * size + unit) * size + j] * previous;
         }
     }
-    for (int g = 0; g < 4; ++g) partial[g][threadIdx.x] = sums[g];
-    __syncthreads();
-    for (int step = blockDim.x / 2; step > 0; step /= 2) {
-        if (threadIdx.x < step)
-            for (int g = 0; g < 4; ++g) partial[g][threadIdx.x] += partial[g][threadIdx.x + step];
-        __syncthreads();
-    }
+    reduce<false>(shared, sums);
     if (threadIdx.x != 0) return;
     float gate[4];
     for (int g = 0; g < 4; ++g)
-        gate[g] = from_input[(size_t)(g * size + unit) * time + t] + partial[g][0] +
+        gate[g] = from_input[(size_t)(g * size + unit) * time + t] + sums[g] +
                   bias[g * size + unit];
     const float input = 1.0f / (1.0f + expf(-gate[0]));
     const float forget = 1.0f / (1.0f + expf(-gate[1]));

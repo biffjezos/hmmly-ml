@@ -2,6 +2,8 @@
 // The one code path runs on every class from Pascal (sm_60) on; block sizes are tuned for Pascal.
 // No includes: NVRTC provides exp and sqrt.
 
+#include "reduce.cuh"
+
 #define TILE 16
 #define KSTEP 32
 #define ATT_BLOCK 256
@@ -47,13 +49,7 @@ extern "C" __global__ void rms_norm(const float* __restrict__ x,
     const float* in = x + (size_t)row * dim;
     float sum = 0.0f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) sum += in[i] * in[i];
-    partial[threadIdx.x] = sum;
-    __syncthreads();
-    for (int step = blockDim.x / 2; step > 0; step /= 2) {
-        if (threadIdx.x < step) partial[threadIdx.x] += partial[threadIdx.x + step];
-        __syncthreads();
-    }
-    const float scale = rsqrtf(partial[0] / dim + eps);
+    const float scale = rsqrtf(reduce<false>(partial, sum) / dim + eps);
     for (int i = threadIdx.x; i < dim; i += blockDim.x)
         y[(size_t)row * dim + i] = in[i] * scale * gain[i];
 }
@@ -104,16 +100,9 @@ extern "C" __global__ void attention(const float* __restrict__ q,
             for (int d = 0; d < head_dim; ++d) dot += query[d] * key[d];
             score = dot * scale;
         }
-        shared[me] = score;
-        __syncthreads();
-        for (int step = ATT_BLOCK / 2; step > 0; step /= 2) {
-            if (me < step) shared[me] = fmaxf(shared[me], shared[me + step]);
-            __syncthreads();
-        }
-        const float next = fmaxf(high, shared[0]);
+        const float next = fmaxf(high, reduce<true>(shared, score));
         const float rescale = expf(high - next);
         high = next;
-        __syncthreads();
         shared[me] = me < count ? expf(score - high) : 0.0f;
         __syncthreads();
         float part = 0.0f;
@@ -253,8 +242,7 @@ extern "C" __global__ void rms_norm_bwd(const float* __restrict__ dy,
                                         float* __restrict__ dx,
                                         float* __restrict__ per_row,
                                         int rows, int dim, float eps) {
-    __shared__ float squares[ATT_BLOCK];
-    __shared__ float dots[ATT_BLOCK];
+    __shared__ float shared[2 * ATT_BLOCK];
     const int row = blockIdx.x;
     if (row >= rows) return;
     const size_t at = (size_t)row * dim;
@@ -263,18 +251,10 @@ extern "C" __global__ void rms_norm_bwd(const float* __restrict__ dy,
         square += x[at + i] * x[at + i];
         dot += dy[at + i] * gain[i] * x[at + i];
     }
-    squares[threadIdx.x] = square;
-    dots[threadIdx.x] = dot;
-    __syncthreads();
-    for (int step = blockDim.x / 2; step > 0; step /= 2) {
-        if (threadIdx.x < step) {
-            squares[threadIdx.x] += squares[threadIdx.x + step];
-            dots[threadIdx.x] += dots[threadIdx.x + step];
-        }
-        __syncthreads();
-    }
-    const float n = rsqrtf(squares[0] / dim + eps);
-    const float back = n * n * n / dim * dots[0];
+    float both[2] = {square, dot};
+    reduce<false>(shared, both);
+    const float n = rsqrtf(both[0] / dim + eps);
+    const float back = n * n * n / dim * both[1];
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
         dx[at + i] = n * gain[i] * dy[at + i] - back * x[at + i];
         per_row[at + i] = dy[at + i] * x[at + i] * n;
@@ -319,24 +299,10 @@ extern "C" __global__ void cross_entropy(const float* __restrict__ logits,
     const float* in = logits + (size_t)row * vocab;
     float high = -3.4e38f;
     for (int i = threadIdx.x; i < vocab; i += blockDim.x) high = fmaxf(high, in[i]);
-    partial[threadIdx.x] = high;
-    __syncthreads();
-    for (int step = blockDim.x / 2; step > 0; step /= 2) {
-        if (threadIdx.x < step)
-            partial[threadIdx.x] = fmaxf(partial[threadIdx.x], partial[threadIdx.x + step]);
-        __syncthreads();
-    }
-    high = partial[0];
-    __syncthreads();
+    high = reduce<true>(partial, high);
     float sum = 0.0f;
     for (int i = threadIdx.x; i < vocab; i += blockDim.x) sum += expf(in[i] - high);
-    partial[threadIdx.x] = sum;
-    __syncthreads();
-    for (int step = blockDim.x / 2; step > 0; step /= 2) {
-        if (threadIdx.x < step) partial[threadIdx.x] += partial[threadIdx.x + step];
-        __syncthreads();
-    }
-    sum = partial[0];
+    sum = reduce<false>(partial, sum);
     const int target = (int)targets[row];
     const float weight = weights[row];
     for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
@@ -354,13 +320,8 @@ extern "C" __global__ void squares(const float* __restrict__ x,
     float sum = 0.0f;
     for (int i = threadIdx.x; i < stretch && start + i < len; i += blockDim.x)
         sum += x[start + i] * x[start + i];
-    shared[threadIdx.x] = sum;
-    __syncthreads();
-    for (int step = blockDim.x / 2; step > 0; step /= 2) {
-        if (threadIdx.x < step) shared[threadIdx.x] += shared[threadIdx.x + step];
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) partial[blockIdx.x] = shared[0];
+    sum = reduce<false>(shared, sum);
+    if (threadIdx.x == 0) partial[blockIdx.x] = sum;
 }
 
 // One AdamW step with the gradient scaled by clip; c1 and c2 are the bias
@@ -440,26 +401,14 @@ extern "C" __global__ void softmax_causal(float* __restrict__ s, int seen, int p
     float* line = s + (size_t)blockIdx.x * seen;
     float high = -3.4e38f;
     for (int i = me; i < count; i += ATT_BLOCK) high = fmaxf(high, line[i] * scale);
-    shared[me] = high;
-    __syncthreads();
-    for (int step = ATT_BLOCK / 2; step > 0; step /= 2) {
-        if (me < step) shared[me] = fmaxf(shared[me], shared[me + step]);
-        __syncthreads();
-    }
-    high = shared[0];
-    __syncthreads();
+    high = reduce<true>(shared, high);
     float total = 0.0f;
     for (int i = me; i < count; i += ATT_BLOCK) {
         line[i] = expf(line[i] * scale - high);
         total += line[i];
     }
-    shared[me] = total;
-    __syncthreads();
-    for (int step = ATT_BLOCK / 2; step > 0; step /= 2) {
-        if (me < step) shared[me] += shared[me + step];
-        __syncthreads();
-    }
-    for (int i = me; i < seen; i += ATT_BLOCK) line[i] = i < count ? line[i] / shared[0] : 0.0f;
+    total = reduce<false>(shared, total);
+    for (int i = me; i < seen; i += ATT_BLOCK) line[i] = i < count ? line[i] / total : 0.0f;
 }
 
 // The gradient at one head's scores, in place: ds comes in as d_out values^T,

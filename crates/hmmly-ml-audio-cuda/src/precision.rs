@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream, CudaViewMut};
+use cudarc::driver::{CudaSlice, CudaStream, CudaViewMut, DeviceRepr, ValidAsZeroBits};
 use hmmly_compute::{ComputeDevice, ComputeError, DType};
 use hmmly_compute_cublas::{CublasGemm, Factors, MatmulShape, Transpose};
 use hmmly_compute_cuda::CudaRuntime;
@@ -124,21 +124,11 @@ impl Cublas {
         }
         let gemm = CublasGemm::new(runtime)?.ok_or_else(refused)?;
         let stream = runtime.default_stream();
-        let empty = || {
-            stream
-                .alloc_zeros::<u16>(1)
-                .map_err(|error| ComputeError::Launch(error.to_string()))
-        };
-        let halves = RefCell::new([empty()?, empty()?]);
-        let none = || {
-            stream
-                .alloc_zeros::<f32>(1)
-                .map_err(|error| ComputeError::Launch(error.to_string()))
-        };
+        let halves = RefCell::new([empty(&stream)?, empty(&stream)?]);
         let heads = RefCell::new(Heads {
-            split: [none()?, none()?, none()?],
-            narrow: [none()?, none()?],
-            scores: [none()?, none()?],
+            split: [empty(&stream)?, empty(&stream)?, empty(&stream)?],
+            narrow: [empty(&stream)?, empty(&stream)?],
+            scores: [empty(&stream)?, empty(&stream)?],
         });
         Ok(Some(Self {
             matmul,
@@ -150,12 +140,13 @@ impl Cublas {
     }
 
     /// Grows `buffer` to at least `len` elements.
-    pub(crate) fn grow(&self, buffer: &mut CudaSlice<f32>, len: usize) -> Result<(), ComputeError> {
+    pub(crate) fn grow<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        buffer: &mut CudaSlice<T>,
+        len: usize,
+    ) -> Result<(), ComputeError> {
         if buffer.len() < len {
-            *buffer = self
-                .stream
-                .alloc_zeros(len)
-                .map_err(|error| ComputeError::Launch(error.to_string()))?;
+            *buffer = zeros(&self.stream, len)?;
         }
         Ok(())
     }
@@ -167,12 +158,7 @@ impl Cublas {
     ) -> Result<std::cell::RefMut<'_, [CudaSlice<u16>; 2]>, ComputeError> {
         let mut halves = self.halves.borrow_mut();
         for (half, len) in halves.iter_mut().zip(lens) {
-            if half.len() < len {
-                *half = self
-                    .stream
-                    .alloc_zeros(len)
-                    .map_err(|error| ComputeError::Launch(error.to_string()))?;
-            }
+            self.grow(half, len)?;
         }
         Ok(halves)
     }
@@ -194,4 +180,20 @@ impl Cublas {
         };
         self.gemm.multiply(factors, ops, shape, out)
     }
+}
+
+fn zeros<T: DeviceRepr + ValidAsZeroBits>(
+    stream: &Arc<CudaStream>,
+    len: usize,
+) -> Result<CudaSlice<T>, ComputeError> {
+    stream
+        .alloc_zeros(len)
+        .map_err(|error| ComputeError::Launch(error.to_string()))
+}
+
+/// A buffer of one element, to be grown.
+fn empty<T: DeviceRepr + ValidAsZeroBits>(
+    stream: &Arc<CudaStream>,
+) -> Result<CudaSlice<T>, ComputeError> {
+    zeros(stream, 1)
 }

@@ -14,6 +14,12 @@ use hmmly_ml_llm_ops::{ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY};
 use crate::precision::{Cublas, Matmul};
 use crate::shape::{self, BadShape, Grid};
 
+/// The header both kernel files include.
+pub(crate) const REDUCE: SourceFile = SourceFile {
+    name: "reduce.cuh",
+    text: include_str!("../kernels/reduce.cuh"),
+};
+
 const SOURCES: KernelSources = KernelSources {
     entries: &[(
         GpuClass::Pascal,
@@ -23,7 +29,7 @@ const SOURCES: KernelSources = KernelSources {
         },
     )],
     options: &[],
-    headers: &[],
+    headers: &[REDUCE],
 };
 
 pub(crate) type In<'a> = CudaView<'a, f32>;
