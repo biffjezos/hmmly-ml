@@ -193,6 +193,17 @@ pub(crate) fn partial_sums(len: usize) -> usize {
     len.div_ceil(STRETCH as usize)
 }
 
+/// One block per `stretch` values of the input, two sums each.
+pub(crate) fn moments([x, sums]: [usize; 2], stretch: usize) -> Result<(Grid, [i32; 2]), BadShape> {
+    holds(sums, &[2, x.div_ceil(stretch.max(1))])?;
+    let block = u32::try_from(stretch).map_err(|_| BadShape("a size is too large"))?;
+    let grid = Grid {
+        grid: (blocks(x, block.max(1))?, 1, 1),
+        block: (BLOCK, 1, 1),
+    };
+    Ok((grid, [int(x)?, int(stretch)?]))
+}
+
 /// One block per stretch of the input, one partial sum each.
 pub(crate) fn squares([x, partial]: [usize; 2]) -> Result<(Grid, [i32; 2]), BadShape> {
     holds(partial, &[partial_sums(x)])?;
@@ -245,11 +256,117 @@ pub(crate) fn elementwise(lens: &[usize], len: usize) -> Result<(Grid, i32), Bad
     for &buffer in lens {
         holds(buffer, &[len])?;
     }
+    Ok((per_element(len)?, int(len)?))
+}
+
+/// One thread per sample of each output step's inputs. `length` is the signal
+/// extended to more than the padding.
+pub(crate) fn gather(
+    [x, columns]: [usize; 2],
+    [channels, kernel, time, outputs]: [usize; 4],
+    [stride, left, length]: [usize; 3],
+) -> Result<(Grid, [i32; 7]), BadShape> {
+    holds(x, &[channels, time])?;
+    let total = holds(columns, &[channels, kernel, outputs])?;
+    // The last index any thread forms.
+    int(outputs
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(kernel))
+        .ok_or(BadShape("a position overflows"))?)?;
+    int(length.checked_mul(2).ok_or(BadShape("a size overflows"))?)?;
+    let args = [
+        int(channels)?,
+        int(kernel)?,
+        int(time)?,
+        int(outputs)?,
+        int(stride)?,
+        i32::try_from(left).map_err(|_| BadShape("a position is too large"))?,
+        int(length)?,
+    ];
+    Ok((per_element(total)?, args))
+}
+
+/// One thread per element of a grid of `items`.
+fn per_element(items: usize) -> Result<Grid, BadShape> {
+    Ok(Grid {
+        grid: (blocks(items, BLOCK)?, 1, 1),
+        block: (BLOCK, 1, 1),
+    })
+}
+
+/// `full` is the untrimmed length of the output.
+pub(crate) fn overlap(
+    [parts, bias, y]: [usize; 3],
+    [channels, kernel, time, stride, full]: [usize; 5],
+) -> Result<(Grid, [i32; 5]), BadShape> {
+    holds(parts, &[channels, kernel, time])?;
+    holds(bias, &[channels])?;
+    let total = holds(y, &[channels, full])?;
+    let args = [
+        int(channels)?,
+        int(kernel)?,
+        int(time)?,
+        int(stride)?,
+        int(full)?,
+    ];
+    Ok((per_element(total)?, args))
+}
+
+/// One thread per element of `x[channels, time]`; `rows` are buffers of one
+/// value per channel.
+pub(crate) fn per_channel(
+    x: usize,
+    rows: &[usize],
+    channels: usize,
+    time: usize,
+) -> Result<(Grid, [i32; 2]), BadShape> {
+    let total = holds(x, &[channels, time])?;
+    for &row in rows {
+        holds(row, &[channels])?;
+    }
+    Ok((per_element(total)?, [int(channels)?, int(time)?]))
+}
+
+/// The columns of `x[channels, full]` from `left` on, `kept` of them.
+pub(crate) fn trim(
+    [x, y]: [usize; 2],
+    [channels, full, kept, left]: [usize; 4],
+) -> Result<(Grid, [i32; 4]), BadShape> {
+    holds(x, &[channels, full])?;
+    let total = holds(y, &[channels, kept])?;
+    if left.checked_add(kept).is_none_or(|end| end > full) {
+        return Err(BadShape("the trim leaves the signal"));
+    }
+    let left = i32::try_from(left).map_err(|_| BadShape("a position is too large"))?;
+    let args = [int(channels)?, int(full)?, int(kept)?, left];
+    Ok((per_element(total)?, args))
+}
+
+/// One block per unit at step `t`.
+pub(crate) fn lstm_step(
+    [from_input, hidden, bias, cell, out]: [usize; 5],
+    size: usize,
+    time: usize,
+    t: usize,
+) -> Result<(Grid, [i32; 3]), BadShape> {
+    holds(from_input, &[4, size, time])?;
+    holds(hidden, &[4, size, size])?;
+    holds(bias, &[4, size])?;
+    holds(cell, &[size])?;
+    holds(out, &[size, time])?;
+    if t >= time {
+        return Err(BadShape("a time step past the signal"));
+    }
+    let args = [
+        int(size)?,
+        int(time)?,
+        i32::try_from(t).map_err(|_| BadShape("a position is too large"))?,
+    ];
     let grid = Grid {
-        grid: (blocks(len, BLOCK)?, 1, 1),
+        grid: (blocks(size, 1)?, 1, 1),
         block: (BLOCK, 1, 1),
     };
-    Ok((grid, int(len)?))
+    Ok((grid, args))
 }
 
 #[cfg(test)]
@@ -311,5 +428,30 @@ mod tests {
         assert_eq!(squares([4097, 2]).unwrap().0.grid, (2, 1, 1));
         assert_eq!(squares([4097, 1]), Err(SHORT));
         assert_eq!(partial_sums(4096), 1);
+    }
+
+    #[test]
+    fn the_codec_kernels_buffers_are_checked() {
+        let gathered = |lens| gather(lens, [2, 3, 5, 3], [2, 1, 5]);
+        assert_eq!(gathered([10, 18]).unwrap().1, [2, 3, 5, 3, 2, 1, 5]);
+        assert_eq!(gathered([9, 18]), Err(SHORT));
+        assert_eq!(gathered([10, 17]), Err(SHORT));
+        assert!(overlap([12, 2, 10], [2, 2, 3, 2, 5]).is_ok());
+        assert_eq!(overlap([11, 2, 10], [2, 2, 3, 2, 5]), Err(SHORT));
+        assert_eq!(overlap([12, 1, 10], [2, 2, 3, 2, 5]), Err(SHORT));
+        assert_eq!(overlap([12, 2, 9], [2, 2, 3, 2, 5]), Err(SHORT));
+        // The kernel divides by the stride.
+        assert!(overlap([12, 2, 10], [2, 2, 3, 0, 5]).is_err());
+        assert_eq!(moments([4097, 4], 4096).unwrap().0.grid, (2, 1, 1));
+        assert_eq!(moments([4097, 3], 4096), Err(SHORT));
+        assert!(per_channel(6, &[2, 2], 2, 3).is_ok());
+        assert_eq!(per_channel(5, &[2], 2, 3), Err(SHORT));
+        assert_eq!(per_channel(6, &[2, 1], 2, 3), Err(SHORT));
+        assert!(trim([10, 6], [2, 5, 3, 2]).is_ok());
+        assert!(trim([10, 6], [2, 5, 3, 3]).is_err());
+        assert_eq!(trim([10, 5], [2, 5, 3, 0]), Err(SHORT));
+        assert!(lstm_step([24, 16, 8, 2, 6], 2, 3, 2).is_ok());
+        assert!(lstm_step([24, 16, 8, 2, 6], 2, 3, 3).is_err());
+        assert_eq!(lstm_step([24, 15, 8, 2, 6], 2, 3, 0), Err(SHORT));
     }
 }

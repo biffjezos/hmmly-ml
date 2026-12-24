@@ -1,14 +1,16 @@
-//! The check of the installed cards: the CUDA engine and trainer against the
-//! CPU reference on random models, and their speed. It reads no files, takes no input and needs no network. Its [`Report`] and the lines it
+//! The check of the installed cards: the CUDA engine, trainer and `EnCodec`
+//! against the CPU reference on random models, and their speed. It reads no files, takes no input and needs no network. Its [`Report`] and the lines it
 //! logs hold only the cards' names, sizes, results and error texts.
 
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use hmmly_audio::Planar;
 use hmmly_compute::ComputeDevice;
 use hmmly_compute_cuda::{CudaRuntime, device_count};
 use hmmly_ml_audio::artifact::FullSongModel;
+use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder, SAMPLES_PER_FRAME, SEGMENT_FRAMES};
 use hmmly_ml_audio::config::{
     ARCHITECTURE_ID, CODEBOOK_SIZE, CODEBOOKS, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE,
     GeneratorConfig, Precision, SAMPLE_RATE,
@@ -18,7 +20,7 @@ use hmmly_ml_audio::model::{BOS, Frame};
 use hmmly_ml_audio::train::{Chunk, CpuTrainer, Example, TrainEngine};
 use hmmly_ml_llm_ops::Rng;
 
-use crate::{CudaEngine, CudaTrainer};
+use crate::{CudaEncodecDecoder, CudaEncodecEncoder, CudaEngine, CudaTrainer};
 
 /// What one comparison with the CPU reference found.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,19 +50,25 @@ pub struct CardReport {
     pub frames_per_second: Option<f64>,
     /// Seconds for one training step on a full chunk with the default preset.
     pub seconds_per_step: Option<f64>,
+    /// Seconds to encode one second of audio with `EnCodec`.
+    pub encode_seconds: Option<f64>,
+    /// Seconds to decode one second of audio with `EnCodec`.
+    pub decode_seconds: Option<f64>,
     /// What stopped the check of this card.
     pub error: Option<String>,
 }
 
 impl CardReport {
-    /// Whether every comparison ran and passed and both speeds were measured.
+    /// Whether every comparison ran and passed and every speed was measured.
     #[must_use]
     pub fn passed(&self) -> bool {
         self.error.is_none()
-            && self.cases.len() == 2 * CASES.len()
+            && self.cases.len() == COMPARISONS
             && self.cases.iter().all(|case| case.passed)
             && self.frames_per_second.is_some()
             && self.seconds_per_step.is_some()
+            && self.encode_seconds.is_some()
+            && self.decode_seconds.is_some()
     }
 }
 
@@ -123,6 +131,9 @@ const CASES: [Case; 3] = [
         memory: 40,
     },
 ];
+
+/// Every case's inference and training, and `EnCodec`'s encoder and decoder.
+const COMPARISONS: usize = 2 * CASES.len() + 2;
 
 /// Largest allowed difference, relative to the largest reference value.
 const TOLERANCE: f32 = 1e-3;
@@ -346,6 +357,61 @@ fn speed(
     ))
 }
 
+/// Logs one comparison and adds it to `card`.
+fn record(card: &mut CardReport, log: &mut dyn FnMut(&str), name: &'static str, difference: f32) {
+    let passed = difference <= TOLERANCE;
+    log(&format!(
+        "{name}: {} (largest difference {difference:e})",
+        if passed { "PASS" } else { "FAIL" }
+    ));
+    card.cases.push(CaseReport {
+        name,
+        difference,
+        passed,
+    });
+}
+
+/// `EnCodec` on one second of a made-up tone, with made-up weights of the real
+/// sizes: the encoder's output and the decoded audio against the CPU's, and
+/// the card's time for each.
+fn check_codec(
+    card: &mut CardReport,
+    runtime: &CudaRuntime,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[expect(clippy::cast_precision_loss, reason = "a test tone")]
+    let wave: Vec<f32> = (0..SEGMENT_FRAMES * SAMPLES_PER_FRAME)
+        .map(|i| (i as f32 * 0.0576).sin() * 0.3)
+        .collect();
+    let audio = Planar::from_channels(vec![wave.clone(), wave])?;
+    let encoder = EncodecEncoder::random(1)?;
+    let device = CudaEncodecEncoder::new(runtime, &encoder)?;
+    let reference = encoder.embedding(&audio)?;
+    let started = Instant::now();
+    let other = device.embedding(&audio)?;
+    let encode = started.elapsed().as_secs_f64();
+    let floor = f32::MIN_POSITIVE;
+    let worst = difference(&reference.data, &other.data, floor);
+    record(card, log, "EnCodec encoder", worst);
+
+    let frames: Vec<Frame> = (0..SEGMENT_FRAMES).map(frame).collect();
+    let decoder = EncodecDecoder::random(2)?;
+    let device = CudaEncodecDecoder::new(runtime, &decoder)?;
+    let [left, right] = decoder.decode_segment(&frames)?;
+    let started = Instant::now();
+    let [other_left, other_right] = device.decode_segment(&frames)?;
+    let decode = started.elapsed().as_secs_f64();
+    let worst = difference(&left, &other_left, floor).max(difference(&right, &other_right, floor));
+    record(card, log, "EnCodec decoder", worst);
+
+    log(&format!(
+        "EnCodec speed: 1 s of audio encodes in {encode:.2} s and decodes in {decode:.2} s"
+    ));
+    card.encode_seconds = Some(encode);
+    card.decode_seconds = Some(decode);
+    Ok(())
+}
+
 /// Fills `card` as the checks of one card run.
 fn check_card(
     card: &mut CardReport,
@@ -375,18 +441,13 @@ fn check_card(
             } else {
                 compare(&runtime, case)?
             };
-            let passed = difference <= TOLERANCE;
-            log(&format!(
-                "{name}: {} (largest difference {difference:e})",
-                if passed { "PASS" } else { "FAIL" }
-            ));
-            card.cases.push(CaseReport {
-                name,
-                difference,
-                passed,
-            });
+            record(card, log, name, difference);
         }
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    check_codec(card, &runtime, log)?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -458,9 +519,11 @@ mod tests {
             passed,
         };
         let card = CardReport {
-            cases: vec![case(true); 2 * CASES.len()],
+            cases: vec![case(true); COMPARISONS],
             frames_per_second: Some(1.0),
             seconds_per_step: Some(1.0),
+            encode_seconds: Some(1.0),
+            decode_seconds: Some(1.0),
             ..CardReport::default()
         };
         let report = |card: CardReport| Report {

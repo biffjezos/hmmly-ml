@@ -1,45 +1,61 @@
-//! The layers of the `EnCodec` decoder on the CPU. Signals are
+//! The layers of `EnCodec` and their operations on the CPU. Signals are
 //! `[channels, time]`, row-major.
 
 use hmmly_compute_cpu::{MatmulShape, OpError, Transpose, matmul_f32, reserve_f32, zeroed_f32};
 use hmmly_ml_llm_ops::sigmoid;
 
-const NORM_EPS: f32 = 1e-5;
+use super::net::Ops;
+
+/// Added to the variance before the square root of a normalisation.
+pub const NORM_EPS: f32 = 1e-5;
 
 /// A signal of several channels.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Signal {
-    pub(super) channels: usize,
-    pub(super) time: usize,
-    pub(super) data: Vec<f32>,
+pub struct Signal {
+    /// Rows of `data`.
+    pub channels: usize,
+    /// Columns of `data`.
+    pub time: usize,
+    /// `[channels, time]`, row-major.
+    pub data: Vec<f32>,
 }
 
 /// A 1-D convolution followed by one-group normalisation. `weight` is
 /// `[out, in, kernel]`.
 #[derive(Debug)]
-pub(super) struct Conv {
-    pub(super) weight: Vec<f32>,
-    pub(super) bias: Vec<f32>,
-    pub(super) norm: Norm,
-    pub(super) stride: usize,
+pub struct Conv {
+    /// The weights, as the layer says.
+    pub weight: Vec<f32>,
+    /// One per output channel.
+    pub bias: Vec<f32>,
+    /// The normalisation after it.
+    pub norm: Norm,
+    /// Samples per step.
+    pub stride: usize,
 }
 
 /// A transposed convolution followed by one-group normalisation and the trim
 /// of `kernel - stride` samples. `weight` is `[in, out, kernel]`.
 #[derive(Debug)]
-pub(super) struct Upsample {
-    pub(super) weight: Vec<f32>,
-    pub(super) bias: Vec<f32>,
-    pub(super) norm: Norm,
-    pub(super) stride: usize,
+pub struct Upsample {
+    /// The weights, as the layer says.
+    pub weight: Vec<f32>,
+    /// One per output channel.
+    pub bias: Vec<f32>,
+    /// The normalisation after it.
+    pub norm: Norm,
+    /// Samples per step.
+    pub stride: usize,
 }
 
 /// Normalisation over all channels and times, then a gain and shift per
 /// channel.
 #[derive(Debug)]
-pub(super) struct Norm {
-    pub(super) weight: Vec<f32>,
-    pub(super) bias: Vec<f32>,
+pub struct Norm {
+    /// The gain of each channel.
+    pub weight: Vec<f32>,
+    /// The shift of each channel.
+    pub bias: Vec<f32>,
 }
 
 impl Norm {
@@ -211,10 +227,13 @@ impl Upsample {
 /// One LSTM layer. `input` and `hidden` are `[4 * size, size]`, the gates in
 /// the order input, forget, cell, output; `bias` is the sum of both biases.
 #[derive(Debug)]
-pub(super) struct Lstm {
-    pub(super) input: Vec<f32>,
-    pub(super) hidden: Vec<f32>,
-    pub(super) bias: Vec<f32>,
+pub struct Lstm {
+    /// The gates' weights of the input.
+    pub input: Vec<f32>,
+    /// The gates' weights of the previous output.
+    pub hidden: Vec<f32>,
+    /// One per output channel.
+    pub bias: Vec<f32>,
 }
 
 impl Lstm {
@@ -267,50 +286,46 @@ impl Lstm {
     }
 }
 
-/// A residual unit: two convolutions beside a shortcut.
-#[derive(Debug)]
-pub(super) struct Residual {
-    pub(super) narrow: Conv,
-    pub(super) widen: Conv,
-    pub(super) shortcut: Conv,
-}
+/// The CPU reference.
+pub(super) struct Cpu;
 
-impl Residual {
-    pub(super) fn apply(&self, x: Signal) -> Result<Signal, OpError> {
-        let shortcut = self.shortcut.apply(&x)?;
-        let narrow = self.narrow.apply(&elu(x))?;
-        add(self.widen.apply(&elu(narrow))?, &shortcut)
+impl Ops for Cpu {
+    type Signal = Signal;
+    type Conv = Conv;
+    type Upsample = Upsample;
+    type Lstm = Lstm;
+    type Error = OpError;
+
+    fn conv(&self, layer: &Conv, x: &Signal) -> Result<Signal, OpError> {
+        layer.apply(x)
     }
-}
 
-/// The LSTM layers with the input added to their output.
-pub(super) fn recurrent(layers: &[Lstm], mut x: Signal) -> Result<Signal, OpError> {
-    let skip = x.clone();
-    for layer in layers {
-        x = layer.apply(&x)?;
+    fn upsample(&self, layer: &Upsample, x: &Signal) -> Result<Signal, OpError> {
+        layer.apply(x)
     }
-    add(x, &skip)
-}
 
-/// ELU with alpha 1.
-pub(super) fn elu(mut x: Signal) -> Signal {
-    for v in &mut x.data {
-        if *v < 0.0 {
-            *v = v.exp_m1();
+    fn lstm(&self, layer: &Lstm, x: &Signal) -> Result<Signal, OpError> {
+        layer.apply(x)
+    }
+
+    fn elu(&self, mut x: Signal) -> Result<Signal, OpError> {
+        for v in &mut x.data {
+            if *v < 0.0 {
+                *v = v.exp_m1();
+            }
         }
+        Ok(x)
     }
-    x
-}
 
-/// Adds `other`, of the same shape, to `x`.
-pub(super) fn add(mut x: Signal, other: &Signal) -> Result<Signal, OpError> {
-    if x.channels != other.channels || x.time != other.time {
-        return Err(OpError::ShapeMismatch);
+    fn add(&self, mut x: Signal, other: &Signal) -> Result<Signal, OpError> {
+        if x.channels != other.channels || x.time != other.time {
+            return Err(OpError::ShapeMismatch);
+        }
+        for (a, b) in x.data.iter_mut().zip(&other.data) {
+            *a += b;
+        }
+        Ok(x)
     }
-    for (a, b) in x.data.iter_mut().zip(&other.data) {
-        *a += b;
-    }
-    Ok(x)
 }
 
 #[cfg(test)]

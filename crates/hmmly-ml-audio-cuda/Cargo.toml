@@ -1,6 +1,6 @@
 [package]
 name = "hmmly-ml-audio-cuda"
-description = "CUDA inference and training for the Full-Song frame Transformer"
+description = "CUDA inference and training for the Full-Song frame Transformer and EnCodec"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,8 @@ hmmly-compute-cuda.workspace = true
 hmmly-ml-audio = { path = "../hmmly-ml-audio" }
 hmmly-ml-llm-ops = { path = "../hmmly-ml-llm-ops" }
 cudarc = { workspace = true, features = ["nvrtc"] }
+hmmly-audio.workspace = true
+thiserror.workspace = true
 
 # The workspace sets `unsafe_code = "forbid"`, which cannot be lowered in one
 # module, so this crate restates the workspace lints with

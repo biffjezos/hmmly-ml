@@ -8,6 +8,7 @@
 //! by 1%.
 
 mod encoder;
+mod net;
 mod ops;
 mod weights;
 
@@ -20,7 +21,9 @@ use thiserror::Error;
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, FRAME_RATE};
 use crate::model::Frame;
 pub use encoder::EncodecEncoder;
-use ops::{Conv, Lstm, Residual, Signal, Upsample, elu, recurrent};
+pub use net::{DecoderNet, Down, EncoderNet, Ops, Residual, Up};
+use ops::Cpu;
+pub use ops::{Conv, Lstm, NORM_EPS, Norm, Signal, Upsample};
 pub use weights::{WEIGHTS_BYTES, WEIGHTS_SHA256, WeightsError};
 
 /// Frames in a full segment: one second.
@@ -49,27 +52,28 @@ pub enum CodecError {
     Cancelled,
 }
 
-/// One upsampling stage.
-#[derive(Debug)]
-struct Stage {
-    up: Upsample,
-    residual: Residual,
-}
-
 /// The loaded decoder.
 #[derive(Debug)]
 pub struct EncodecDecoder {
     /// Each `[CODEBOOK_SIZE, 128]`.
     codebooks: Vec<Vec<f32>>,
-    input: Conv,
-    lstm: Vec<Lstm>,
-    stages: Vec<Stage>,
-    output: Conv,
+    net: DecoderNet<Conv, Upsample, Lstm>,
 }
 
 impl EncodecDecoder {
-    /// The sum of the codebook vectors of every frame, `[128, frames]`.
-    fn embed(&self, frames: &[Frame]) -> Result<Signal, CodecError> {
+    /// The layers, for a device to run.
+    #[must_use]
+    pub fn net(&self) -> &DecoderNet<Conv, Upsample, Lstm> {
+        &self.net
+    }
+
+    /// The network's input for a segment: the sum of the codebook vectors of
+    /// every frame, `[128, frames]`.
+    ///
+    /// # Errors
+    /// [`CodecError`] for an empty or too long segment or a code outside the
+    /// codebooks.
+    pub fn embed(&self, frames: &[Frame]) -> Result<Signal, CodecError> {
         if frames.is_empty() || frames.len() > SEGMENT_FRAMES {
             return Err(CodecError::Segment("frame count"));
         }
@@ -102,17 +106,7 @@ impl EncodecDecoder {
     /// codebooks, or a result that is not finite.
     pub fn decode_segment(&self, frames: &[Frame]) -> Result<[Vec<f32>; 2], CodecError> {
         const { assert!(CODEBOOKS == 4) };
-        let mut x = recurrent(&self.lstm, self.input.apply(&self.embed(frames)?)?)?;
-        for stage in &self.stages {
-            x = stage.residual.apply(stage.up.apply(&elu(x))?)?;
-        }
-        let out = self.output.apply(&elu(x))?;
-        if out.data.iter().any(|v| !v.is_finite()) {
-            return Err(CodecError::NotFinite);
-        }
-        let mut left = out.data;
-        let right = left.split_off(out.time);
-        Ok([left, right])
+        channels(self.net.forward(&Cpu, &self.embed(frames)?)?)
     }
 
     /// Decodes a song: consecutive segments of [`SEGMENT_FRAMES`] frames, each
@@ -129,24 +123,53 @@ impl EncodecDecoder {
         scale: f32,
         cancel: &AtomicBool,
     ) -> Result<Planar, CodecError> {
-        if !(scale.is_finite() && scale > 0.0) {
-            return Err(CodecError::Segment("scale"));
-        }
-        check_length(frames.len())?;
-        let mut segments = Vec::new();
-        for (index, frames) in frames.chunks(SEGMENT_FRAMES).enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(CodecError::Cancelled);
-            }
-            let [left, right] = self.decode_segment(frames)?;
-            segments.push(AudioFrame {
-                offset: index * STRIDE,
-                scale,
-                samples: Planar::from_channels(vec![left, right])?,
-            });
-        }
-        Ok(overlap_add(&segments)?)
+        join(frames, scale, cancel, |frames| self.decode_segment(frames))
     }
+}
+
+/// The left and right channel of the decoder's output.
+///
+/// # Errors
+/// [`CodecError`] if it is not finite stereo.
+pub fn channels(out: Signal) -> Result<[Vec<f32>; 2], CodecError> {
+    if out.channels != 2 || out.data.len() != 2 * out.time {
+        return Err(CodecError::Segment("output shape"));
+    }
+    if out.data.iter().any(|v| !v.is_finite()) {
+        return Err(CodecError::NotFinite);
+    }
+    let mut left = out.data;
+    let right = left.split_off(out.time);
+    Ok([left, right])
+}
+
+/// [`EncodecDecoder::decode`] over any decoder of one segment.
+///
+/// # Errors
+/// As [`EncodecDecoder::decode`], and as `segment`.
+pub fn join<E: From<CodecError>>(
+    frames: &[Frame],
+    scale: f32,
+    cancel: &AtomicBool,
+    mut segment: impl FnMut(&[Frame]) -> Result<[Vec<f32>; 2], E>,
+) -> Result<Planar, E> {
+    if !(scale.is_finite() && scale > 0.0) {
+        return Err(CodecError::Segment("scale").into());
+    }
+    check_length(frames.len())?;
+    let mut segments = Vec::new();
+    for (index, frames) in frames.chunks(SEGMENT_FRAMES).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CodecError::Cancelled.into());
+        }
+        let [left, right] = segment(frames)?;
+        segments.push(AudioFrame {
+            offset: index * STRIDE,
+            scale,
+            samples: Planar::from_channels(vec![left, right]).map_err(CodecError::from)?,
+        });
+    }
+    Ok(overlap_add(&segments).map_err(CodecError::from)?)
 }
 
 /// Refuses, before any work, a song that could not be joined afterwards.
