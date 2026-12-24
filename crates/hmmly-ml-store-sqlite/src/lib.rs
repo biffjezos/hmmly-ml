@@ -18,13 +18,14 @@
 //!
 //! An existing database file and artifact directory keep their permissions;
 //! only new ones are created private (Unix). Identical bytes share one
-//! content file, so a future garbage collector must count references per
-//! file. A crash can leave `.tmp-*` files in an artifact shard directory;
-//! they are never read and are safe to delete when no process is writing.
+//! content file, so removing one must count references per file.
+//! - **Uploads** are written to `tmp` under the artifact directory and take
+//!   their name, the hash, at commit. A writer holds a lock on its file;
+//!   opening a store removes the files nobody holds, so a crash leaves
+//!   nothing behind.
 //!
-//! The calls are blocking: each takes a mutex and runs `SQLite` or file I/O
-//! inside the async method. They are short, but a server should run them on
-//! a blocking-capable thread rather than on a latency-sensitive reactor.
+//! The calls block: each takes a mutex or does file I/O. Call them from a
+//! thread that may block, not from an async reactor's.
 //! Errors say only [`SessionError::Storage`]; the cause (paths, `SQLite`
 //! messages) is not part of them.
 
@@ -35,10 +36,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use hmmly_ml_artifact::content_hash;
+use hmmly_ml_artifact::ContentHasher;
 use hmmly_ml_session::{
-    ArtifactId, ArtifactRef, ArtifactStore, Event, EventKind, Job, JobId, JobState, SessionError,
-    SessionId, SessionStore,
+    ArtifactContent, ArtifactId, ArtifactRef, ArtifactStore, ArtifactWriter, Event, EventKind, Job,
+    JobId, JobState, SessionError, SessionId, SessionStore,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -122,6 +123,9 @@ impl SqliteStore {
             return Err(SessionError::ZeroCapacity);
         }
         private_dir(artifact_root)?;
+        let temp_dir = artifact_root.join(TEMP_DIR);
+        private_dir(&temp_dir)?;
+        remove_abandoned(&temp_dir)?;
         let existed = db_path.exists();
         let mut conn = Connection::open(db_path).map_err(storage)?;
         #[cfg(unix)]
@@ -400,32 +404,183 @@ impl SessionStore for SqliteStore {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Writes `bytes` to `path` through a temporary file in the same directory,
-/// so a reader never sees a partial file. Identical content under the same
-/// name (the hash) is replaced harmlessly.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().ok_or(SessionError::Storage)?;
-    private_dir(dir)?;
-    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = dir.join(format!(".tmp-{}-{unique}", std::process::id()));
-    let result = (|| -> std::io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+/// The directory under the artifact root where uploads are written.
+const TEMP_DIR: &str = "tmp";
+
+/// How much a read hashes and holds back at a time.
+const CHUNK_BYTES: usize = 1 << 20;
+
+/// Removes what a crash left in the upload directory. A writer holds a lock
+/// on its file, so an upload in progress, in this process or another, stays.
+fn remove_abandoned(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir).map_err(storage)? {
+        let path = entry.map_err(storage)?.path();
+        // A file that has gone meanwhile was committed or dropped.
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        if file.try_lock().is_ok() {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(storage(error)),
+            }
         }
-        let mut file = options.open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        // Best effort: the temporary file is not a stored artifact.
-        let _ = fs::remove_file(&temp);
     }
-    result.map_err(storage)
+    Ok(())
+}
+
+struct Writer<'a> {
+    store: &'a SqliteStore,
+    id: ArtifactId,
+    version: u32,
+    /// The temporary file, locked while this writer lives.
+    file: fs::File,
+    temp: PathBuf,
+    hash: ContentHasher,
+    size: u64,
+    failed: bool,
+}
+
+impl ArtifactWriter for Writer<'_> {
+    fn write(&mut self, chunk: &[u8]) -> Result<()> {
+        if self.failed {
+            return Err(SessionError::Storage);
+        }
+        self.failed = true;
+        let size = u64::try_from(chunk.len())
+            .ok()
+            .and_then(|length| self.size.checked_add(length))
+            .filter(|&size| size <= self.store.limits.max_artifact_bytes)
+            .ok_or(SessionError::TooLarge)?;
+        self.file.write_all(chunk).map_err(storage)?;
+        self.hash.update(chunk);
+        self.size = size;
+        self.failed = false;
+        Ok(())
+    }
+
+    fn commit(mut self: Box<Self>) -> Result<ArtifactRef> {
+        if self.failed {
+            return Err(SessionError::Storage);
+        }
+        self.file.sync_all().map_err(storage)?;
+        let hash = std::mem::take(&mut self.hash).finish();
+        let path = self.store.artifact_path(&hash);
+        private_dir(path.parent().ok_or(SessionError::Storage)?)?;
+        let size = to_i64(self.size)?;
+        let mut conn = self.store.lock();
+        // The file takes its name and gets its row in one write
+        // transaction: a refused commit adds no file, and nothing that
+        // removes unreferenced files can run in between.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        if artifact_exists(&tx, &self.id, self.version)? {
+            return Err(SessionError::AlreadyExists);
+        }
+        // Identical content under the same name is replaced harmlessly.
+        fs::rename(&self.temp, &path).map_err(storage)?;
+        tx.execute(
+            "INSERT INTO artifacts (id, version, hash, size) VALUES (?1, ?2, ?3, ?4)",
+            params![self.id.as_str(), self.version, hash, size],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(ArtifactRef {
+            id: self.id.clone(),
+            version: self.version,
+            content_hash: hash,
+        })
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        // After a commit there is nothing under this name. Best effort: a
+        // file left behind is not a stored artifact, and the next open
+        // removes it.
+        let _ = fs::remove_file(&self.temp);
+    }
+}
+
+/// Reads an artifact file one chunk ahead, so that the last chunk is handed
+/// out only after the size and hash of the whole have been checked.
+struct Verified {
+    file: std::io::Take<fs::File>,
+    hash: ContentHasher,
+    size: u64,
+    read: u64,
+    expected: String,
+    ready: Vec<u8>,
+    given: usize,
+    next: Vec<u8>,
+    checked: bool,
+}
+
+impl Verified {
+    fn new(file: fs::File, size: u64, expected: String) -> std::io::Result<Self> {
+        let mut verified = Self {
+            // One byte past the recorded size, so a grown file is noticed
+            // without reading all of it.
+            file: file.take(size.saturating_add(1)),
+            hash: ContentHasher::default(),
+            size,
+            read: 0,
+            expected,
+            ready: Vec::new(),
+            given: 0,
+            next: Vec::new(),
+            checked: false,
+        };
+        verified.fill()?;
+        Ok(verified)
+    }
+
+    /// Reads the next chunk into `next`.
+    fn fill(&mut self) -> std::io::Result<()> {
+        self.next.clear();
+        (&mut self.file)
+            .take(CHUNK_BYTES as u64)
+            .read_to_end(&mut self.next)?;
+        self.hash.update(&self.next);
+        self.read += self.next.len() as u64;
+        Ok(())
+    }
+
+    fn advance(&mut self) -> std::io::Result<()> {
+        std::mem::swap(&mut self.ready, &mut self.next);
+        self.given = 0;
+        self.fill()?;
+        if self.next.is_empty() {
+            let hash = std::mem::take(&mut self.hash).finish();
+            if self.read != self.size || hash != self.expected {
+                self.ready.clear();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "damaged artifact",
+                ));
+            }
+            self.checked = true;
+        }
+        Ok(())
+    }
+}
+
+impl Read for Verified {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.given == self.ready.len() {
+            if self.checked {
+                return Ok(0);
+            }
+            self.advance()?;
+        }
+        let rest = &self.ready[self.given..];
+        let count = rest.len().min(out.len());
+        out[..count].copy_from_slice(&rest[..count]);
+        self.given += count;
+        Ok(count)
+    }
 }
 
 fn artifact_exists(conn: &Connection, id: &ArtifactId, version: u32) -> Result<bool> {
@@ -437,49 +592,44 @@ fn artifact_exists(conn: &Connection, id: &ArtifactId, version: u32) -> Result<b
     .map_err(storage)
 }
 
-#[async_trait]
 impl ArtifactStore for SqliteStore {
-    async fn put_artifact(
-        &self,
-        id: &ArtifactId,
-        version: u32,
-        bytes: &[u8],
-    ) -> Result<ArtifactRef> {
-        let size = u64::try_from(bytes.len()).map_err(storage)?;
-        if size > self.limits.max_artifact_bytes {
-            return Err(SessionError::TooLarge);
-        }
-        let hash = content_hash(bytes);
-        // A refused put must change nothing, files included: look first
-        // (short lock), write the content file without the lock, then look
-        // again inside the transaction that inserts the row. Only a crash or
-        // a true race between two puts of one id can leave an unreferenced
-        // file, never a row without content. Identical bytes share one file.
+    fn max_bytes(&self) -> u64 {
+        self.limits.max_artifact_bytes
+    }
+
+    fn begin(&self, id: &ArtifactId, version: u32) -> Result<Box<dyn ArtifactWriter + '_>> {
+        // Refuse early; the commit looks again.
         if artifact_exists(&self.lock(), id, version)? {
             return Err(SessionError::AlreadyExists);
         }
-        write_atomically(&self.artifact_path(&hash), bytes)?;
-        let mut conn = self.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        if artifact_exists(&tx, id, version)? {
-            return Err(SessionError::AlreadyExists);
+        let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = self
+            .artifact_root
+            .join(TEMP_DIR)
+            .join(format!("{}-{unique}", std::process::id()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        tx.execute(
-            "INSERT INTO artifacts (id, version, hash, size) VALUES (?1, ?2, ?3, ?4)",
-            params![id.as_str(), version, hash, to_i64(size)?],
-        )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)?;
-        Ok(ArtifactRef {
+        let file = options.open(&temp).map_err(storage)?;
+        let writer = Writer {
+            store: self,
             id: id.clone(),
             version,
-            content_hash: hash,
-        })
+            file,
+            temp,
+            hash: ContentHasher::default(),
+            size: 0,
+            failed: false,
+        };
+        writer.file.try_lock().map_err(storage)?;
+        Ok(Box::new(writer))
     }
 
-    async fn get_artifact(&self, id: &ArtifactId, version: u32) -> Result<Vec<u8>> {
+    fn open(&self, id: &ArtifactId, version: u32) -> Result<ArtifactContent> {
         let (hash, size): (String, i64) = {
             let conn = self.lock();
             conn.query_row(
@@ -500,16 +650,15 @@ impl ArtifactStore for SqliteStore {
             return Err(SessionError::Storage);
         }
         let file = fs::File::open(self.artifact_path(&hash)).map_err(storage)?;
-        let mut bytes = Vec::new();
-        // One byte past the recorded size, so a grown file is noticed
-        // without reading all of it.
-        file.take(size.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(storage)?;
-        if u64::try_from(bytes.len()).map_err(storage)? != size || content_hash(&bytes) != hash {
+        if file.metadata().map_err(storage)?.len() != size {
             return Err(SessionError::Storage);
         }
-        Ok(bytes)
+        let reader = Verified::new(file, size, hash.clone()).map_err(storage)?;
+        Ok(ArtifactContent {
+            size,
+            content_hash: hash,
+            reader: Box::new(reader),
+        })
     }
 }
 
@@ -811,28 +960,48 @@ mod tests {
         let dir = TempDir::new();
         let store = open(&dir, LIMITS);
         let id = ArtifactId::parse("model-1").unwrap();
-        let reference = block_on(store.put_artifact(&id, 1, b"weights")).unwrap();
+        let reference = put(&store, &id, 1, b"weights").unwrap();
         assert_eq!(reference.id, id);
         assert_eq!(reference.version, 1);
         assert_eq!(
             reference.content_hash,
             "9a129038d9a00aed0cf6a7ea059ca50a813449061ab87848cf1a13eafdf33b2c"
         );
-        assert_eq!(block_on(store.get_artifact(&id, 1)).unwrap(), b"weights");
+        assert_eq!(get(&store, &id, 1).unwrap(), b"weights");
         assert_eq!(
-            block_on(store.put_artifact(&id, 1, b"weights")),
+            put(&store, &id, 1, b"weights"),
             Err(SessionError::AlreadyExists),
             "even the same bytes"
         );
         assert_eq!(
-            block_on(store.put_artifact(&id, 1, b"other")),
+            put(&store, &id, 1, b"other"),
             Err(SessionError::AlreadyExists)
         );
-        assert!(block_on(store.put_artifact(&id, 2, b"weights")).is_ok());
-        assert_eq!(
-            block_on(store.get_artifact(&id, 3)),
-            Err(SessionError::NotFound)
-        );
+        assert!(put(&store, &id, 2, b"weights").is_ok());
+        assert_eq!(get(&store, &id, 3), Err(SessionError::NotFound));
+    }
+
+    fn put(
+        store: &SqliteStore,
+        id: &ArtifactId,
+        version: u32,
+        bytes: &[u8],
+    ) -> Result<ArtifactRef> {
+        let mut writer = store.begin(id, version)?;
+        for chunk in bytes.chunks(5) {
+            writer.write(chunk)?;
+        }
+        writer.commit()
+    }
+
+    fn get(store: &SqliteStore, id: &ArtifactId, version: u32) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        store
+            .open(id, version)?
+            .reader
+            .read_to_end(&mut bytes)
+            .map_err(storage)?;
+        Ok(bytes)
     }
 
     fn artifact_files(root: &Path) -> usize {
@@ -850,19 +1019,13 @@ mod tests {
         let store = open(&dir, LIMITS);
         let root = dir.path().join("art");
         let id = ArtifactId::parse("model-1").unwrap();
-        block_on(store.put_artifact(&id, 1, b"weights")).unwrap();
+        put(&store, &id, 1, b"weights").unwrap();
         assert_eq!(artifact_files(&root), 1);
         for bytes in [&b"other"[..], b"weights", b"more"] {
-            assert_eq!(
-                block_on(store.put_artifact(&id, 1, bytes)),
-                Err(SessionError::AlreadyExists)
-            );
+            assert_eq!(put(&store, &id, 1, bytes), Err(SessionError::AlreadyExists));
         }
         let over = vec![7_u8; 1025];
-        assert_eq!(
-            block_on(store.put_artifact(&id, 2, &over)),
-            Err(SessionError::TooLarge)
-        );
+        assert_eq!(put(&store, &id, 2, &over), Err(SessionError::TooLarge));
         assert_eq!(artifact_files(&root), 1, "nothing but the first file");
     }
 
@@ -872,12 +1035,9 @@ mod tests {
         let store = open(&dir, LIMITS);
         let id = ArtifactId::parse("big").unwrap();
         let at_limit = vec![7_u8; 1024];
-        assert!(block_on(store.put_artifact(&id, 1, &at_limit)).is_ok());
+        assert!(put(&store, &id, 1, &at_limit).is_ok());
         let over = vec![7_u8; 1025];
-        assert_eq!(
-            block_on(store.put_artifact(&id, 2, &over)),
-            Err(SessionError::TooLarge)
-        );
+        assert_eq!(put(&store, &id, 2, &over), Err(SessionError::TooLarge));
     }
 
     #[test]
@@ -885,26 +1045,100 @@ mod tests {
         let dir = TempDir::new();
         let store = open(&dir, LIMITS);
         let id = ArtifactId::parse("m").unwrap();
-        let reference = block_on(store.put_artifact(&id, 1, b"weights")).unwrap();
+        let reference = put(&store, &id, 1, b"weights").unwrap();
         let path = store.artifact_path(&reference.content_hash);
         fs::write(&path, b"weighTs").unwrap();
         assert_eq!(
-            block_on(store.get_artifact(&id, 1)),
+            get(&store, &id, 1),
             Err(SessionError::Storage),
             "same length, different bytes"
         );
         fs::write(&path, b"weights and more").unwrap();
-        assert_eq!(
-            block_on(store.get_artifact(&id, 1)),
-            Err(SessionError::Storage),
-            "longer"
-        );
+        assert_eq!(get(&store, &id, 1), Err(SessionError::Storage), "longer");
         fs::remove_file(&path).unwrap();
         assert_eq!(
-            block_on(store.get_artifact(&id, 1)),
+            get(&store, &id, 1),
             Err(SessionError::Storage),
             "missing file behind a row"
         );
+    }
+
+    fn uploads(root: &Path) -> usize {
+        fs::read_dir(root.join(TEMP_DIR)).unwrap().count()
+    }
+
+    #[test]
+    fn an_upload_that_is_not_committed_stores_nothing() {
+        let dir = TempDir::new();
+        let store = open(&dir, LIMITS);
+        let root = dir.path().join("art");
+        let id = ArtifactId::parse("m").unwrap();
+        let mut writer = store.begin(&id, 1).unwrap();
+        writer.write(b"half").unwrap();
+        assert_eq!(uploads(&root), 1);
+        drop(writer);
+        assert_eq!((uploads(&root), artifact_files(&root)), (0, 0));
+        assert_eq!(get(&store, &id, 1), Err(SessionError::NotFound));
+
+        // The limit counts every chunk, and ends the upload for good.
+        let mut writer = store.begin(&id, 1).unwrap();
+        writer.write(&[0; 1000]).unwrap();
+        assert_eq!(writer.write(&[0; 25]), Err(SessionError::TooLarge));
+        assert_eq!(writer.write(&[0; 1]), Err(SessionError::Storage));
+        assert_eq!(writer.commit(), Err(SessionError::Storage));
+        assert_eq!((uploads(&root), artifact_files(&root)), (0, 0));
+
+        // Two uploads of one version: the first commit wins.
+        let mut first = store.begin(&id, 1).unwrap();
+        let mut second = store.begin(&id, 1).unwrap();
+        first.write(b"first").unwrap();
+        second.write(b"second").unwrap();
+        first.commit().unwrap();
+        assert_eq!(second.commit(), Err(SessionError::AlreadyExists));
+        assert_eq!((uploads(&root), artifact_files(&root)), (0, 1));
+        assert_eq!(get(&store, &id, 1).unwrap(), b"first");
+    }
+
+    #[test]
+    fn opening_removes_what_a_crash_left_but_no_upload_in_progress() {
+        let dir = TempDir::new();
+        let store = open(&dir, LIMITS);
+        let root = dir.path().join("art");
+        let id = ArtifactId::parse("m").unwrap();
+        let mut writer = store.begin(&id, 1).unwrap();
+        writer.write(b"still ").unwrap();
+        fs::write(root.join(TEMP_DIR).join("left-by-a-crash"), b"x").unwrap();
+        let other = open(&dir, LIMITS);
+        assert_eq!(uploads(&root), 1);
+        writer.write(b"here").unwrap();
+        writer.commit().unwrap();
+        assert_eq!(get(&other, &id, 1).unwrap(), b"still here");
+    }
+
+    #[test]
+    fn damage_shows_before_the_last_chunk_is_handed_out() {
+        let dir = TempDir::new();
+        let size = 2 * CHUNK_BYTES + 100;
+        let store = open(
+            &dir,
+            Limits {
+                max_artifact_bytes: size as u64,
+                ..LIMITS
+            },
+        );
+        let id = ArtifactId::parse("m").unwrap();
+        let mut bytes: Vec<u8> = (0..=250).cycle().take(size).collect();
+        let mut writer = store.begin(&id, 1).unwrap();
+        writer.write(&bytes).unwrap();
+        let reference = writer.commit().unwrap();
+        assert_eq!(get(&store, &id, 1).unwrap(), bytes);
+
+        bytes[10] ^= 1;
+        fs::write(store.artifact_path(&reference.content_hash), &bytes).unwrap();
+        let mut reader = store.open(&id, 1).unwrap().reader;
+        let mut got = Vec::new();
+        assert!(reader.read_to_end(&mut got).is_err());
+        assert!(got.len() < size, "{} of {size}", got.len());
     }
 
     #[test]
@@ -914,16 +1148,18 @@ mod tests {
         // Valid identifiers that look like path parts.
         for text in ["..", ".", "a..b"] {
             let id = ArtifactId::parse(text).unwrap();
-            block_on(store.put_artifact(&id, 1, text.as_bytes())).unwrap();
-            assert_eq!(
-                block_on(store.get_artifact(&id, 1)).unwrap(),
-                text.as_bytes()
-            );
+            put(&store, &id, 1, text.as_bytes()).unwrap();
+            assert_eq!(get(&store, &id, 1).unwrap(), text.as_bytes());
         }
-        // Everything written is under the artifact root, as hash-named files.
+        // Everything written is under the artifact root, as hash-named
+        // files, and no upload is left behind.
         let root = dir.path().join("art");
+        assert_eq!(uploads(&root), 0);
         for shard in fs::read_dir(&root).unwrap() {
             let shard = shard.unwrap();
+            if shard.file_name() == TEMP_DIR {
+                continue;
+            }
             assert_eq!(shard.file_name().len(), 2);
             for file in fs::read_dir(shard.path()).unwrap() {
                 assert_eq!(file.unwrap().file_name().len(), 64);
@@ -953,7 +1189,7 @@ mod tests {
             assert_eq!(mode(extra), 0o600, "{suffix}");
         }
         let id = ArtifactId::parse("m").unwrap();
-        let reference = block_on(store.put_artifact(&id, 1, b"weights")).unwrap();
+        let reference = put(&store, &id, 1, b"weights").unwrap();
         let file = store.artifact_path(&reference.content_hash);
         assert_eq!(mode(file.clone()), 0o600);
         assert_eq!(mode(file.parent().unwrap().to_path_buf()), 0o700);

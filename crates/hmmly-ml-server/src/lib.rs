@@ -29,7 +29,8 @@
 //! - **No capability leaks.** Job views never carry the lease or its fencing
 //!   token; only the worker that was granted a lease sees its token.
 //! - **Fail closed.** A bad [`Config`] is an error, not a default. Request
-//!   bodies are capped. There is no CORS: a bearer token must not live in
+//!   bodies are capped, artifact uploads by the store's own limit and
+//!   streamed to it. There is no CORS: a bearer token must not live in
 //!   a web page, so browser apps reach this API through their own backend.
 //!
 //! Not here: rate limits, quotas and concurrent-job limits (put them in
@@ -44,19 +45,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
+use futures_util::{StreamExt, stream};
 use hmmly_ml_artifact::content_hash;
 use hmmly_ml_session::{
     Action, ArtifactId, ArtifactStore, EventKind, Job, JobId, JobKind, JobState, SessionError,
     SessionId, SessionStore, WorkerId,
 };
 use serde::{Deserialize, Serialize};
+use std::io::Read;
+use tokio::sync::mpsc;
 
 /// The header a worker sends its fencing token in on artifact routes.
 pub const LEASE_TOKEN: HeaderName = HeaderName::from_static("x-lease-token");
@@ -114,7 +118,8 @@ impl Clock for SystemClock {
 /// Server settings. There is no `Default`: every limit is a decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// The largest request body in bytes (artifact uploads included).
+    /// The largest request body in bytes. Artifact uploads are not bound by
+    /// this but by the artifact store's limit.
     pub max_body_bytes: usize,
     /// The most events one events request returns.
     pub max_events_per_request: usize,
@@ -696,18 +701,67 @@ struct ArtifactView {
     content_hash: String,
 }
 
+/// How much of a download is read at a time.
+const CHUNK_BYTES: usize = 1 << 20;
+
+/// Runs a storage call on a thread that may block.
+async fn blocking<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T, SessionError> + Send + 'static,
+) -> Result<T, SessionError> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .unwrap_or(Err(SessionError::Storage))
+}
+
+/// Writes the request body into the store as it arrives. A writer lives on
+/// one blocking thread, fed through a channel that holds one chunk.
 async fn store_artifact(
     state: &AppState,
-    key: &ArtifactId,
+    key: ArtifactId,
     id: String,
     version: u32,
-    body: &[u8],
+    headers: &HeaderMap,
+    body: Body,
 ) -> ApiResult<(StatusCode, Json<ArtifactView>)> {
-    let reference = state
-        .services
-        .artifacts
-        .put_artifact(key, version, body)
-        .await?;
+    let artifacts = state.services.artifacts.clone();
+    // A declared size over the limit is refused before reading; the store
+    // counts what really arrives.
+    let declared = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|size| size > artifacts.max_bytes()) {
+        return Err(SessionError::TooLarge.into());
+    }
+    // `None` ends a complete body; a channel that closes without it stores
+    // nothing.
+    let (chunks, mut incoming) = mpsc::channel::<Option<Bytes>>(1);
+    let writing = blocking(move || {
+        let mut writer = artifacts.begin(&key, version)?;
+        while let Some(message) = incoming.blocking_recv() {
+            match message {
+                Some(chunk) => writer.write(&chunk)?,
+                None => return writer.commit().map(Some),
+            }
+        }
+        Ok(None)
+    });
+    let reading = async move {
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            // A broken body closes the channel without the end mark, and a
+            // closed channel means that the writer has already failed.
+            let Ok(chunk) = chunk else { return };
+            if chunks.send(Some(chunk)).await.is_err() {
+                return;
+            }
+        }
+        let _ = chunks.send(None).await;
+    };
+    let (stored, ()) = tokio::join!(writing, reading);
+    let Some(reference) = stored? else {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "incomplete_body"));
+    };
     Ok((
         StatusCode::CREATED,
         Json(ArtifactView {
@@ -718,14 +772,32 @@ async fn store_artifact(
     ))
 }
 
-async fn fetch_artifact(state: &AppState, key: &ArtifactId, version: u32) -> ApiResult<Response> {
-    let bytes = state.services.artifacts.get_artifact(key, version).await?;
+/// Streams a stored artifact. Damaged content ends the response early, short
+/// of its `Content-Length`.
+async fn fetch_artifact(state: &AppState, key: ArtifactId, version: u32) -> ApiResult<Response> {
+    let artifacts = state.services.artifacts.clone();
+    let content = blocking(move || artifacts.open(&key, version)).await?;
+    let chunks = stream::try_unfold(content.reader, |mut reader| async move {
+        let (chunk, reader) = blocking(move || {
+            let mut chunk = Vec::new();
+            (&mut reader)
+                .take(CHUNK_BYTES as u64)
+                .read_to_end(&mut chunk)
+                .map_err(|_| SessionError::Storage)?;
+            Ok((chunk, reader))
+        })
+        .await?;
+        Ok::<_, SessionError>((!chunk.is_empty()).then(|| (Bytes::from(chunk), reader)))
+    });
     Ok((
-        [(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/octet-stream"),
-        )],
-        bytes,
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (CONTENT_LENGTH, HeaderValue::from(content.size)),
+        ],
+        Body::from_stream(chunks),
     )
         .into_response())
 }
@@ -733,11 +805,12 @@ async fn fetch_artifact(state: &AppState, key: &ArtifactId, version: u32) -> Api
 async fn put_artifact(
     State(state): State<AppState>,
     axum::Extension(principal): axum::Extension<Principal>,
+    headers: HeaderMap,
     Path((id, version)): Path<(String, u32)>,
-    body: Bytes,
+    body: Body,
 ) -> ApiResult<(StatusCode, Json<ArtifactView>)> {
     let key = user_artifact_key(&principal, &id)?;
-    store_artifact(&state, &key, id, version, &body).await
+    store_artifact(&state, key, id, version, &headers, body).await
 }
 
 async fn get_artifact(
@@ -746,7 +819,7 @@ async fn get_artifact(
     Path((id, version)): Path<(String, u32)>,
 ) -> ApiResult<Response> {
     let key = user_artifact_key(&principal, &id)?;
-    fetch_artifact(&state, &key, version).await
+    fetch_artifact(&state, key, version).await
 }
 
 async fn worker_put_artifact(
@@ -754,10 +827,10 @@ async fn worker_put_artifact(
     axum::Extension(principal): axum::Extension<Principal>,
     headers: HeaderMap,
     Path((job, id, version)): Path<(String, String, u32)>,
-    body: Bytes,
+    body: Body,
 ) -> ApiResult<(StatusCode, Json<ArtifactView>)> {
     let key = worker_artifact_key(&state, &principal, &headers, &job, &id).await?;
-    store_artifact(&state, &key, id, version, &body).await
+    store_artifact(&state, key, id, version, &headers, body).await
 }
 
 async fn worker_get_artifact(
@@ -767,7 +840,7 @@ async fn worker_get_artifact(
     Path((job, id, version)): Path<(String, String, u32)>,
 ) -> ApiResult<Response> {
     let key = worker_artifact_key(&state, &principal, &headers, &job, &id).await?;
-    fetch_artifact(&state, &key, version).await
+    fetch_artifact(&state, key, version).await
 }
 
 #[cfg(test)]
@@ -778,7 +851,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use hmmly_ml_artifact::content_hash;
-    use hmmly_ml_session::{ArtifactRef, MemoryStore};
+    use hmmly_ml_session::{ArtifactContent, ArtifactRef, ArtifactWriter, MemoryStore};
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -801,47 +874,78 @@ mod tests {
         }
     }
 
+    /// Artifacts by stored id and version.
+    type Items = std::sync::Mutex<HashMap<(String, u32), Vec<u8>>>;
+
     /// An in-memory artifact store with a size limit, for the tests.
     struct TestArtifacts {
         limit: usize,
-        items: std::sync::Mutex<HashMap<(String, u32), Vec<u8>>>,
+        items: Items,
     }
 
-    #[async_trait]
-    impl ArtifactStore for TestArtifacts {
-        async fn put_artifact(
-            &self,
-            id: &ArtifactId,
-            version: u32,
-            bytes: &[u8],
-        ) -> Result<ArtifactRef, SessionError> {
-            if bytes.len() > self.limit {
+    struct TestWriter<'a> {
+        store: &'a TestArtifacts,
+        id: ArtifactId,
+        version: u32,
+        bytes: Vec<u8>,
+    }
+
+    impl ArtifactWriter for TestWriter<'_> {
+        fn write(&mut self, chunk: &[u8]) -> Result<(), SessionError> {
+            if self.bytes.len() + chunk.len() > self.store.limit {
                 return Err(SessionError::TooLarge);
             }
-            let mut items = self.items.lock().unwrap();
-            let key = (id.as_str().to_owned(), version);
+            self.bytes.extend_from_slice(chunk);
+            Ok(())
+        }
+
+        fn commit(self: Box<Self>) -> Result<ArtifactRef, SessionError> {
+            let mut items = self.store.items.lock().unwrap();
+            let key = (self.id.as_str().to_owned(), self.version);
             if items.contains_key(&key) {
                 return Err(SessionError::AlreadyExists);
             }
-            items.insert(key, bytes.to_vec());
+            let content_hash = content_hash(&self.bytes);
+            items.insert(key, self.bytes);
             Ok(ArtifactRef {
-                id: id.clone(),
-                version,
-                content_hash: content_hash(bytes),
+                id: self.id,
+                version: self.version,
+                content_hash,
             })
         }
+    }
 
-        async fn get_artifact(
+    impl ArtifactStore for TestArtifacts {
+        fn max_bytes(&self) -> u64 {
+            u64::try_from(self.limit).unwrap()
+        }
+
+        fn begin(
             &self,
             id: &ArtifactId,
             version: u32,
-        ) -> Result<Vec<u8>, SessionError> {
-            self.items
+        ) -> Result<Box<dyn ArtifactWriter + '_>, SessionError> {
+            Ok(Box::new(TestWriter {
+                store: self,
+                id: id.clone(),
+                version,
+                bytes: Vec::new(),
+            }))
+        }
+
+        fn open(&self, id: &ArtifactId, version: u32) -> Result<ArtifactContent, SessionError> {
+            let bytes = self
+                .items
                 .lock()
                 .unwrap()
                 .get(&(id.as_str().to_owned(), version))
                 .cloned()
-                .ok_or(SessionError::NotFound)
+                .ok_or(SessionError::NotFound)?;
+            Ok(ArtifactContent {
+                size: u64::try_from(bytes.len()).unwrap(),
+                content_hash: content_hash(&bytes),
+                reader: Box::new(std::io::Cursor::new(bytes)),
+            })
         }
     }
 
@@ -941,6 +1045,52 @@ mod tests {
             .body(Body::from(bytes))
             .unwrap();
         send(h, request).await
+    }
+
+    #[tokio::test]
+    async fn artifacts_stream_past_the_body_limit_and_keep_their_own() {
+        // JSON bodies up to 64 bytes, artifacts up to 3 MiB.
+        let h = harness_with(10, 64, 3 << 20);
+        let bytes: Vec<u8> = (0..=250).cycle().take((2 << 20) + 5).collect();
+        let up = upload(&h, "/v1/artifacts/big/1", "alice-token", bytes.clone()).await;
+        assert_eq!(up.status, StatusCode::CREATED);
+        let request = HttpRequest::builder()
+            .uri("/v1/artifacts/big/1")
+            .header(AUTHORIZATION, "Bearer alice-token")
+            .body(Body::empty())
+            .unwrap();
+        let got = h.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            got.headers().get(CONTENT_LENGTH).unwrap(),
+            &bytes.len().to_string()
+        );
+        let got = axum::body::to_bytes(got.into_body(), 3 << 20).await;
+        assert_eq!(got.unwrap(), bytes);
+
+        // Sent in pieces with no declared size, the limit still holds; a
+        // body that breaks off stores nothing.
+        let pieces = |last: Result<Vec<u8>, std::io::Error>| {
+            let request = HttpRequest::builder()
+                .method("PUT")
+                .uri("/v1/artifacts/pieces/1")
+                .header(AUTHORIZATION, "Bearer alice-token");
+            let chunks = [Ok(vec![0; 2 << 20]), last];
+            request
+                .body(Body::from_stream(stream::iter(chunks)))
+                .unwrap()
+        };
+        let over = send(&h, pieces(Ok(vec![0; 2 << 20]))).await;
+        assert_eq!(
+            (over.status, over.code()),
+            (StatusCode::PAYLOAD_TOO_LARGE, "too_large".to_owned())
+        );
+        let broken = send(&h, pieces(Err(std::io::Error::other("gone")))).await;
+        assert_eq!(
+            (broken.status, broken.code()),
+            (StatusCode::BAD_REQUEST, "incomplete_body".to_owned())
+        );
+        let missing = call(&h, "GET", "/v1/artifacts/pieces/1", "alice-token", None).await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
     }
 
     /// A worker's artifact request on `job` (a stored job key). `lease` is

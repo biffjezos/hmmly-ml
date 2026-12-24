@@ -546,6 +546,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "futures-util",
  "hmmly-ml-artifact",
  "hmmly-ml-session",
  "serde",
