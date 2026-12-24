@@ -7,9 +7,11 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use super::encoder::Down;
-use super::ops::{Conv, Lstm, Norm, Residual, Upsample};
-use super::{EMBEDDING, EncodecDecoder, EncodecEncoder, Stage};
+use super::net::{DecoderNet, Down, EncoderNet, Residual, Up};
+use super::ops::{Conv, Lstm, Norm, Upsample};
+use super::{EMBEDDING, EncodecDecoder, EncodecEncoder};
+use hmmly_ml_llm_ops::Rng;
+
 use crate::artifact::{ArtifactError, hex, read_header_bytes};
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS};
 
@@ -45,7 +47,26 @@ struct Tensors {
     data: Vec<u8>,
 }
 
-impl Tensors {
+/// Made-up weights of the right sizes, for comparing devices and timing them
+/// without the model's file.
+struct Random {
+    rng: std::cell::RefCell<Rng>,
+}
+
+impl Source for Random {
+    fn get(&self, _: &str, shape: &[usize]) -> Result<Vec<f32>, WeightsError> {
+        let count: usize = shape.iter().product();
+        // Small enough that the sums of a layer stay near one.
+        let fan = u16::try_from(count / shape.first().copied().unwrap_or(1).max(1));
+        let spread = 2.0 / fan.map_or(256.0, |fan| f32::from(fan.max(1)).sqrt());
+        let mut rng = self.rng.borrow_mut();
+        Ok((0..count)
+            .map(|_| (rng.next_f32() - 0.5) * spread)
+            .collect())
+    }
+}
+
+impl Source for Tensors {
     fn get(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, WeightsError> {
         let wrong = || WeightsError::Tensor(name.to_owned());
         let entry = self.entries.get(name).ok_or_else(wrong)?;
@@ -65,6 +86,13 @@ impl Tensors {
         }
         Ok(values)
     }
+}
+
+/// Where the layers' weights come from. The provided methods build the layers,
+/// so their sizes are written once.
+trait Source {
+    /// The values of the reference's tensor `name`, of `shape`.
+    fn get(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, WeightsError>;
 
     fn norm(&self, prefix: &str, channels: usize) -> Result<Norm, WeightsError> {
         Ok(Norm {
@@ -88,7 +116,7 @@ impl Tensors {
         })
     }
 
-    fn residual(&self, prefix: &str, width: usize) -> Result<Residual, WeightsError> {
+    fn residual(&self, prefix: &str, width: usize) -> Result<Residual<Conv>, WeightsError> {
         Ok(Residual {
             narrow: self.conv(&format!("{prefix}.block.1"), width, width / 2, 3)?,
             widen: self.conv(&format!("{prefix}.block.3"), width / 2, width, 1)?,
@@ -107,8 +135,8 @@ impl Tensors {
             .collect()
     }
 
-    fn lstms(&self, prefix: &str, size: usize) -> Result<Vec<Lstm>, WeightsError> {
-        (0..2).map(|layer| self.lstm(prefix, layer, size)).collect()
+    fn lstms(&self, prefix: &str, size: usize) -> Result<[Lstm; 2], WeightsError> {
+        Ok([self.lstm(prefix, 0, size)?, self.lstm(prefix, 1, size)?])
     }
 
     fn lstm(&self, prefix: &str, layer: usize, size: usize) -> Result<Lstm, WeightsError> {
@@ -137,7 +165,7 @@ impl Tensors {
             let half = width / 2;
             let up = format!("decoder.layers.{at}");
             let residual = format!("decoder.layers.{}", at + 1);
-            stages.push(Stage {
+            stages.push(Up {
                 up: Upsample {
                     weight: self.get(&format!("{up}.conv.weight"), &[width, half, 2 * ratio])?,
                     bias: self.get(&format!("{up}.conv.bias"), &[half])?,
@@ -150,10 +178,12 @@ impl Tensors {
         }
         Ok(EncodecDecoder {
             codebooks,
-            input,
-            lstm,
-            stages,
-            output: self.conv("decoder.layers.15", width, 2, 7)?,
+            net: DecoderNet {
+                input,
+                lstm,
+                stages,
+                output: self.conv("decoder.layers.15", width, 2, 7)?,
+            },
         })
     }
 
@@ -172,12 +202,20 @@ impl Tensors {
             width *= 2;
         }
         Ok(EncodecEncoder {
-            input,
-            stages,
-            lstm: self.lstms("encoder.layers.13", width)?,
-            output: self.conv("encoder.layers.15", width, EMBEDDING, 7)?,
+            net: EncoderNet {
+                input,
+                stages,
+                lstm: self.lstms("encoder.layers.13", width)?,
+                output: self.conv("encoder.layers.15", width, EMBEDDING, 7)?,
+            },
             codebooks: self.codebooks()?,
         })
+    }
+}
+
+fn random(seed: u64) -> Random {
+    Random {
+        rng: std::cell::RefCell::new(Rng::seed_from_u64(seed)),
     }
 }
 
@@ -211,6 +249,15 @@ impl EncodecDecoder {
     pub fn load(source: impl Read) -> Result<Self, WeightsError> {
         tensors(source)?.decoder()
     }
+
+    /// A decoder with the real sizes and made-up weights, to compare devices
+    /// and time them. It decodes noise.
+    ///
+    /// # Errors
+    /// [`WeightsError`] if the weights cannot be built.
+    pub fn random(seed: u64) -> Result<Self, WeightsError> {
+        random(seed).decoder()
+    }
 }
 
 impl EncodecEncoder {
@@ -220,6 +267,15 @@ impl EncodecEncoder {
     /// [`WeightsError`] if reading fails or the file is not the accepted one.
     pub fn load(source: impl Read) -> Result<Self, WeightsError> {
         tensors(source)?.encoder()
+    }
+
+    /// An encoder with the real sizes and made-up weights, as
+    /// [`EncodecDecoder::random`].
+    ///
+    /// # Errors
+    /// [`WeightsError`] if the weights cannot be built.
+    pub fn random(seed: u64) -> Result<Self, WeightsError> {
+        random(seed).encoder()
     }
 }
 

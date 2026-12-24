@@ -502,10 +502,12 @@ name = "hmmly-ml-audio-cuda"
 version = "0.1.0"
 dependencies = [
  "cudarc",
+ "hmmly-audio",
  "hmmly-compute",
  "hmmly-compute-cuda",
  "hmmly-ml-audio",
  "hmmly-ml-llm-ops",
+ "thiserror",
 ]
 
 [[package]]

@@ -27,7 +27,7 @@ const SOURCES: KernelSources = KernelSources {
 pub(crate) type In<'a> = CudaView<'a, f32>;
 pub(crate) type Out<'a> = CudaViewMut<'a, f32>;
 
-fn refused(BadShape(why): BadShape) -> ComputeError {
+pub(crate) fn refused(BadShape(why): BadShape) -> ComputeError {
     ComputeError::Unsupported(format!("kernel launch refused: {why}"))
 }
 
@@ -400,30 +400,36 @@ impl Kernels {
     }
 }
 
-/// Launches one of this module's kernels. Private: only the methods above
-/// call it, each with the arguments of its kernel's signature.
+/// Launches one of this crate's kernels. Only the methods above and those of
+/// `codec_kernels` call it, each with the arguments of its kernel's signature.
 #[expect(
     unsafe_code,
     reason = "cudarc's launch is unsafe; `shape` has checked every index bound first"
 )]
-fn launch(call: &mut LaunchArgs<'_>, Grid { grid, block }: Grid) -> Result<(), ComputeError> {
+pub(crate) fn launch(
+    call: &mut LaunchArgs<'_>,
+    Grid { grid, block }: Grid,
+) -> Result<(), ComputeError> {
     let config = LaunchConfig {
         grid_dim: grid,
         block_dim: block,
         shared_mem_bytes: 0,
     };
-    // SAFETY: the indexing contract of `full_song.cu` is that a kernel reads
-    // and writes only inside the sizes its `shape` function names: matrices of
-    // [rows x inner] and [cols x inner], [rows x width] and [len] buffers,
-    // keys and values of positions up to past + rows, three stats per row and
-    // head, one value per block of `squares`, and `cross_entropy` indexes a
-    // row of logits by its target, which the trainer takes from codes it has
-    // checked to be below the vocabulary. Each caller has passed the matching `shape` function,
-    // which refuses any shorter buffer, any overflow and any size that does
-    // not fit the kernel's `int`s, and it pushes exactly the kernel's
-    // parameters in order with their C types. Shared memory is declared
-    // statically, within the block sizes `shape` returns. Output buffers are
-    // distinct `&mut`s, so they alias no input.
+    // SAFETY: the indexing contract of `full_song.cu` and `encodec.cu` is
+    // that a kernel reads and writes only inside the sizes its `shape`
+    // function names: matrices of [rows x inner] and [cols x inner],
+    // [rows x width] and [len] buffers, keys and values of positions up to
+    // past + rows, three stats per row and head, one value per block of
+    // `squares` and two per block of `moments`, and signals of
+    // [channels x time]. `cross_entropy` indexes a row of logits by its
+    // target, which the trainer takes from codes it has checked to be below
+    // the vocabulary. `gather` indexes the signal only below `time`. Each
+    // caller has passed the matching `shape` function, which refuses any
+    // shorter buffer, any overflow and any size that does not fit the
+    // kernel's `int`s, and it pushes exactly the kernel's parameters in order
+    // with their C types. Shared memory is declared statically, within the
+    // block sizes `shape` returns. Output buffers are distinct `&mut`s, so
+    // they alias no input.
     unsafe { call.launch(config) }
         .map(drop)
         .map_err(|error| ComputeError::Launch(error.to_string()))
