@@ -4,7 +4,7 @@
 use cudarc::driver::CudaSlice;
 use hmmly_compute::ComputeError;
 use hmmly_compute_cuda::CudaRuntime;
-use hmmly_ml_audio::artifact::FullSongModel;
+use hmmly_ml_audio::artifact::MusicTransformer;
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS};
 use hmmly_ml_audio::generate::{Engine, GenerateError, max_history};
 use hmmly_ml_audio::model::Frame;
@@ -16,7 +16,7 @@ use crate::shape::MAX_HEAD_DIM;
 
 /// A model on a CUDA device, ready to generate.
 pub struct CudaEngine<'a> {
-    model: &'a FullSongModel,
+    model: &'a MusicTransformer,
     runtime: &'a CudaRuntime,
     kernels: Kernels,
     sizes: Sizes,
@@ -36,7 +36,7 @@ impl Sizes {
     ///
     /// # Errors
     /// [`ComputeError::Unsupported`] if the attention heads are wider than 256.
-    pub(crate) fn of(model: &FullSongModel) -> Result<Self, ComputeError> {
+    pub(crate) fn of(model: &MusicTransformer) -> Result<Self, ComputeError> {
         let config = model.config();
         if config.hidden_size / config.attention_heads > MAX_HEAD_DIM {
             return Err(ComputeError::Unsupported(
@@ -66,7 +66,10 @@ impl<'a> CudaEngine<'a> {
     /// [`ComputeError`] if the attention heads are wider than 256, the device
     /// is older than Pascal, or it lacks the memory. Nothing falls back to
     /// the CPU.
-    pub fn new(runtime: &'a CudaRuntime, model: &'a FullSongModel) -> Result<Self, ComputeError> {
+    pub fn new(
+        runtime: &'a CudaRuntime,
+        model: &'a MusicTransformer,
+    ) -> Result<Self, ComputeError> {
         let sizes = Sizes::of(model)?;
         let caches = (0..model.config().layers)
             .map(|_| BlockCache::new(runtime, sizes.positions * sizes.hidden))
@@ -135,7 +138,7 @@ impl<'a> CudaEngine<'a> {
 }
 
 impl Engine for CudaEngine<'_> {
-    fn model(&self) -> &FullSongModel {
+    fn model(&self) -> &MusicTransformer {
         self.model
     }
 

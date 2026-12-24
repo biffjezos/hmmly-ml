@@ -1,5 +1,5 @@
 // EnCodec layers, fp32. Signals are [channels, time], row-major. Matrix
-// products are full_song.cu's matmul. The one code path runs on every class
+// products are music_transformer.cu's matmul. The one code path runs on every class
 // from Pascal (sm_60) on. No includes.
 
 #define GROUP 256

@@ -1,4 +1,4 @@
-// Full-Song kernels for inference and training, fp32. Matrices are row-major.
+// Music Transformer kernels for inference and training, fp32. Matrices are row-major.
 // The one code path runs on every class from Pascal (sm_60) on; block sizes are tuned for Pascal.
 // No includes: NVRTC provides exp and sqrt.
 

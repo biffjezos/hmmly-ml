@@ -1,10 +1,10 @@
-//! The shape of a Full-Song model, with the bounds that make a shape read
+//! The shape of a music Transformer, with the bounds that make a shape read
 //! from a file safe to size buffers from.
 
 use serde::{Deserialize, Serialize};
 
 /// The one architecture this crate knows.
-pub const ARCHITECTURE_ID: &str = "full-song-frame-transformer-v1";
+pub const ARCHITECTURE_ID: &str = "music-transformer-v1";
 /// The audio codec whose tokens the model predicts.
 pub const CODEC_ID: &str = "facebook/encodec_48khz";
 /// Version of the codec's token format.

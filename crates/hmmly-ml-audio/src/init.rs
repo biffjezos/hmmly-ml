@@ -2,12 +2,12 @@
 
 use hmmly_ml_llm_ops::Rng;
 
-use crate::artifact::{ArtifactError, FullSongModel};
+use crate::artifact::{ArtifactError, MusicTransformer};
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
 
 const SCHEME: &str = "seeded-splitmix64-uniform-v1";
 
-impl FullSongModel {
+impl MusicTransformer {
     /// A new model: every matrix uniform in `±sqrt(2 / hidden_size)` from
     /// `seed`, every normalisation gain one.
     ///
@@ -60,8 +60,8 @@ mod tests {
     #[test]
     fn a_seed_gives_one_model_with_unit_gains_that_survives_saving() {
         let config = tiny().config().clone();
-        let model = FullSongModel::initialize("new", config.clone(), 3).unwrap();
-        let again = FullSongModel::initialize("new", config, 3).unwrap();
+        let model = MusicTransformer::initialize("new", config.clone(), 3).unwrap();
+        let again = MusicTransformer::initialize("new", config, 3).unwrap();
         assert_eq!(model.weights(), again.weights());
         let layout = model.layout();
         for block in layout.blocks.iter().chain([&layout.memory_block]) {

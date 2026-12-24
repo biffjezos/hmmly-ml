@@ -6,7 +6,7 @@
 use cudarc::driver::CudaSlice;
 use hmmly_compute::ComputeError;
 use hmmly_compute_cuda::CudaRuntime;
-use hmmly_ml_audio::artifact::{ArtifactError, FullSongModel};
+use hmmly_ml_audio::artifact::{ArtifactError, MusicTransformer};
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
 use hmmly_ml_audio::model::next_state;
 use hmmly_ml_audio::train::{Chunk, MAX_GRADIENT_NORM, TrainEngine, TrainError, check_example};
@@ -313,7 +313,7 @@ struct Heads {
 pub struct CudaTrainer<'a> {
     runtime: &'a CudaRuntime,
     /// The embeddings are current after every step, the rest after a snapshot.
-    model: FullSongModel,
+    model: MusicTransformer,
     /// The step count is current, the moments after a snapshot.
     optimizer: AdamW,
     ranges: Ranges,
@@ -360,7 +360,7 @@ impl<'a> CudaTrainer<'a> {
     /// memory. Nothing falls back to the CPU.
     pub fn new(
         runtime: &'a CudaRuntime,
-        model: FullSongModel,
+        model: MusicTransformer,
         optimizer: Option<AdamW>,
     ) -> Result<Self, TrainError> {
         let count = model.weights().len();
@@ -423,7 +423,7 @@ impl<'a> CudaTrainer<'a> {
     ///
     /// # Errors
     /// [`TrainError`] if it cannot be read from the device.
-    pub fn into_model(mut self) -> Result<FullSongModel, TrainError> {
+    pub fn into_model(mut self) -> Result<MusicTransformer, TrainError> {
         self.snapshot()?;
         Ok(self.model)
     }
@@ -688,7 +688,7 @@ impl TrainEngine for CudaTrainer<'_> {
         Ok((loss, self.state(chunk, rows)?))
     }
 
-    fn snapshot(&mut self) -> Result<(&FullSongModel, &AdamW), TrainError> {
+    fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
         let read = |buffer: &CudaSlice<f32>| self.runtime.read(&buffer.as_view()).map_err(device);
         self.model
             .weights_mut()
