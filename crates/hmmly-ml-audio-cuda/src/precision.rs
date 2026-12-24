@@ -106,14 +106,60 @@ pub(crate) fn storage(model: DType, matmul: Matmul) -> DType {
     }
 }
 
+/// The fp16 loss scale a trainer starts with, and the most it grows to.
+const LOSS_SCALE: (f32, f32) = (1024.0, 32768.0);
+
+/// Steps without an overflow after which the loss scale doubles.
+const GROW_AFTER: u32 = 1000;
+
 /// What the trainer multiplies the loss by, so that small gradients keep
 /// their digits. Only fp16 has too narrow an exponent without it, whether
-/// the numbers are stored in it or only multiplied in it.
-pub(crate) fn loss_scale(storage: DType, matmul: Matmul) -> f32 {
-    if storage == DType::F16 || matmul == Matmul::CublasF16 {
-        1024.0
-    } else {
-        1.0
+/// the numbers are stored in it or only multiplied in it; it then falls
+/// when a gradient overflows and rises again after a run of steps without.
+/// Every other format keeps 1.
+#[derive(Debug)]
+pub(crate) struct LossScale {
+    scale: f32,
+    most: f32,
+    clean: u32,
+}
+
+impl LossScale {
+    pub(crate) fn new(storage: DType, matmul: Matmul) -> Self {
+        let (scale, most) = if storage == DType::F16 || matmul == Matmul::CublasF16 {
+            LOSS_SCALE
+        } else {
+            (1.0, 1.0)
+        };
+        Self {
+            scale,
+            most,
+            clean: 0,
+        }
+    }
+
+    pub(crate) fn get(&self) -> f32 {
+        self.scale
+    }
+
+    /// After a gradient that is not finite: whether the scale could be
+    /// halved, so that the step is worth running again.
+    pub(crate) fn lower(&mut self) -> bool {
+        self.clean = 0;
+        let lowered = self.scale > 1.0;
+        if lowered {
+            self.scale /= 2.0;
+        }
+        lowered
+    }
+
+    /// After a step with a finite gradient.
+    pub(crate) fn stepped(&mut self) {
+        self.clean += 1;
+        if self.clean >= GROW_AFTER && self.scale < self.most {
+            self.scale *= 2.0;
+            self.clean = 0;
+        }
     }
 }
 
@@ -241,4 +287,38 @@ fn empty<T: DeviceRepr + ValidAsZeroBits>(
     stream: &Arc<CudaStream>,
 ) -> Result<CudaSlice<T>, ComputeError> {
     zeros(stream, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fp16_loss_scale_falls_on_overflow_and_grows_back() {
+        for (storage, matmul) in [
+            (DType::F16, Matmul::Kernel),
+            (DType::F32, Matmul::CublasF16),
+        ] {
+            let mut scale = LossScale::new(storage, matmul);
+            assert!((scale.get() - 1024.0).abs() < f32::EPSILON);
+            assert!(scale.lower());
+            assert!((scale.get() - 512.0).abs() < f32::EPSILON);
+            for _ in 0..GROW_AFTER {
+                scale.stepped();
+            }
+            assert!((scale.get() - 1024.0).abs() < f32::EPSILON);
+            while scale.lower() {}
+            assert!((scale.get() - 1.0).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn other_formats_are_not_scaled() {
+        let mut scale = LossScale::new(DType::Bf16, Matmul::CublasBf16);
+        for _ in 0..GROW_AFTER {
+            scale.stepped();
+        }
+        assert!((scale.get() - 1.0).abs() < f32::EPSILON);
+        assert!(!scale.lower());
+    }
 }
