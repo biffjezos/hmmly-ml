@@ -59,14 +59,33 @@ pub struct ModelArtifact {
 /// Lowercase hex SHA-256.
 #[must_use]
 pub fn content_hash(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        out.push(char::from(HEX[usize::from(b >> 4)]));
-        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    let mut hasher = ContentHasher::default();
+    hasher.update(bytes);
+    hasher.finish()
+}
+
+/// [`content_hash`] of bytes that arrive in chunks.
+#[derive(Debug, Clone, Default)]
+pub struct ContentHasher(Sha256);
+
+impl ContentHasher {
+    /// Appends `chunk` to what is hashed.
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.0.update(chunk);
     }
-    out
+
+    /// The hash of everything appended, in lowercase hex.
+    #[must_use]
+    pub fn finish(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = self.0.finalize();
+        let mut out = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+        out
+    }
 }
 
 fn read_u32(bytes: &[u8]) -> Result<u32, ArtifactError> {

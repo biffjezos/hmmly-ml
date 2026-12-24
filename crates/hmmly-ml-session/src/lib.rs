@@ -640,24 +640,65 @@ pub trait SessionStore: Send + Sync {
 }
 
 /// Where immutable artifact bytes are kept. An artifact is identified by id
-/// and version; its content hash is computed by the store.
-#[async_trait]
+/// and version; its content hash is computed by the store. Bytes go in and
+/// out in chunks, so that an artifact need not fit in memory.
+///
+/// Every call blocks on storage: call it from a thread that may block.
 pub trait ArtifactStore: Send + Sync {
-    /// Stores `bytes` as version `version` of artifact `id`. Versions are
-    /// immutable: storing an existing id and version is
-    /// [`SessionError::AlreadyExists`], even with the same bytes. Larger than
-    /// the store's limit is [`SessionError::TooLarge`]. Returns the
-    /// reference with the SHA-256 the store computed.
-    async fn put_artifact(
-        &self,
-        id: &ArtifactId,
-        version: u32,
-        bytes: &[u8],
-    ) -> Result<ArtifactRef>;
+    /// The largest artifact this store accepts, in bytes.
+    fn max_bytes(&self) -> u64;
 
-    /// Reads an artifact and verifies its hash; damaged content is
-    /// [`SessionError::Storage`], a missing one [`SessionError::NotFound`].
-    async fn get_artifact(&self, id: &ArtifactId, version: u32) -> Result<Vec<u8>>;
+    /// Starts version `version` of artifact `id`. Versions are immutable:
+    /// an existing id and version is [`SessionError::AlreadyExists`], here
+    /// or at [`ArtifactWriter::commit`]. Nothing is stored before the
+    /// commit.
+    fn begin(&self, id: &ArtifactId, version: u32) -> Result<Box<dyn ArtifactWriter>>;
+
+    /// Opens a stored artifact; a missing one is [`SessionError::NotFound`].
+    fn open(&self, id: &ArtifactId, version: u32) -> Result<ArtifactContent>;
+
+    /// Every stored version of the artifacts whose id starts with `prefix`,
+    /// ordered by id and version.
+    fn list(&self, prefix: &str) -> Result<Vec<ArtifactEntry>>;
+
+    /// Removes every version of artifact `id`, and the bytes no other
+    /// artifact shares; an unknown id is [`SessionError::NotFound`]. A
+    /// reader opened before keeps its content.
+    fn delete(&self, id: &ArtifactId) -> Result<()>;
+}
+
+/// One stored version of an artifact, as [`ArtifactStore::list`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactEntry {
+    /// The artifact's id and version, and the hash of its bytes.
+    pub reference: ArtifactRef,
+    /// The size in bytes.
+    pub size: u64,
+}
+
+/// An artifact being written. Dropping it without [`ArtifactWriter::commit`]
+/// stores nothing. It borrows nothing from the store, so that a caller can
+/// hand it to a blocking thread for one chunk at a time.
+pub trait ArtifactWriter: Send {
+    /// Appends `chunk`. Passing the store's limit is
+    /// [`SessionError::TooLarge`]. After any error the artifact cannot be
+    /// committed.
+    fn write(&mut self, chunk: &[u8]) -> Result<()>;
+
+    /// Stores what was written and returns the reference with the SHA-256
+    /// the store computed.
+    fn commit(self: Box<Self>) -> Result<ArtifactRef>;
+}
+
+/// A stored artifact, opened for reading.
+pub struct ArtifactContent {
+    /// The size in bytes.
+    pub size: u64,
+    /// The SHA-256 recorded when it was stored, in lowercase hex.
+    pub content_hash: String,
+    /// The bytes. Damaged content is an [`std::io::Error`], raised before
+    /// the last of the bytes is handed out.
+    pub reader: Box<dyn std::io::Read + Send>,
 }
 
 /// A reference [`SessionStore`] in memory. Its job and log maps are
