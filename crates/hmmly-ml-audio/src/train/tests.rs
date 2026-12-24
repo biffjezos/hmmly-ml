@@ -31,6 +31,7 @@ fn check_gradient(state: Option<&[f32]>) {
         labels: &labels,
         mask: &mask,
         state,
+        weight: 1.0,
     };
     let count = model.weights().len();
     let mut gradient = vec![0.0; count];
@@ -230,4 +231,76 @@ fn settings_out_of_range_are_ignored_and_the_scale_is_the_median() {
     assert_eq!(kept, Settings::default());
     assert!((decode_scale(&[0.3, 0.1, 0.2]) - 0.2).abs() < 1e-6);
     assert!((decode_scale(&[]) - 0.1).abs() < 1e-6);
+}
+
+#[test]
+fn a_batch_keeps_each_recording_in_order_and_one_wide_is_one_after_another() {
+    let example = |item: &str, chunk_index| Example {
+        item_id: item.to_owned(),
+        chunk_index,
+        input: Vec::new(),
+        labels: Vec::new(),
+        mask: Vec::new(),
+    };
+    let examples = [
+        example("a", 0),
+        example("a", 1),
+        example("a", 2),
+        example("b", 0),
+        example("c", 0),
+        example("c", 1),
+    ];
+    let ordered: Vec<&Example> = examples.iter().collect();
+    let order = |width| -> Vec<Vec<(String, u32)>> {
+        super::Batches::new(&ordered, width)
+            .map(|batch| {
+                batch
+                    .iter()
+                    .map(|e| (e.item_id.clone(), e.chunk_index))
+                    .collect()
+            })
+            .collect()
+    };
+    let at = |item: &str, chunk| (item.to_owned(), chunk);
+    assert_eq!(
+        order(1),
+        examples
+            .iter()
+            .map(|e| vec![at(&e.item_id, e.chunk_index)])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        order(2),
+        vec![
+            vec![at("a", 0), at("b", 0)],
+            vec![at("a", 1), at("c", 0)],
+            vec![at("a", 2), at("c", 1)],
+        ]
+    );
+}
+
+#[test]
+fn a_batch_of_the_same_chunk_twice_steps_as_one() {
+    let data = data();
+    let chunk = || Chunk {
+        frames: data[0].input.clone(),
+        history: 0,
+        example: &data[0],
+        state: None,
+    };
+    let mut one = CpuTrainer::new(tiny(), None).unwrap();
+    let mut two = CpuTrainer::new(tiny(), None).unwrap();
+    for _ in 0..3 {
+        let single = one.step_batch(&[chunk()], 1e-3).unwrap();
+        let double = two.step_batch(&[chunk(), chunk()], 1e-3).unwrap();
+        assert_eq!(double.len(), 2);
+        assert!((single[0].0 - double[1].0).abs() < 1e-4);
+    }
+    let (a, b) = (one.into_model(), two.into_model());
+    assert!(
+        a.weights()
+            .iter()
+            .zip(b.weights())
+            .all(|(a, b)| (a - b).abs() < 1e-4)
+    );
 }

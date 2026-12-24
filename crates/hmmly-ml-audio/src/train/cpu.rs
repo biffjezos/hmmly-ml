@@ -1,12 +1,12 @@
 //! Training on the CPU: the reference later kernels are checked against.
 
-use hmmly_ml_llm_ops::{AdamW, clip_grad_norm};
+use hmmly_ml_llm_ops::{AdamW, grad_norm};
 
 use crate::artifact::{ArtifactError, MusicTransformer};
 use crate::config::GeneratorConfig;
 
 use super::backward::{Outcome, Sequence, run};
-use super::{Chunk, MAX_GRADIENT_NORM, TrainEngine, TrainError};
+use super::{Chunk, LossScale, TrainEngine, TrainError, batch_weights, update_factor};
 
 /// A model being trained on the CPU.
 #[derive(Debug)]
@@ -44,37 +44,55 @@ impl CpuTrainer {
     }
 }
 
-fn sequence<'a>(chunk: &'a Chunk<'_>) -> Sequence<'a> {
+fn sequence<'a>(chunk: &'a Chunk<'_>, weight: f32) -> Sequence<'a> {
     Sequence {
         frames: &chunk.frames,
         history: chunk.history,
         labels: &chunk.example.labels,
         mask: &chunk.example.mask,
         state: chunk.state.as_deref(),
+        weight,
     }
 }
 
 impl TrainEngine for CpuTrainer {
-    fn step(
+    fn batch(&self) -> usize {
+        1
+    }
+
+    fn step_batch(
         &mut self,
-        chunk: &Chunk<'_>,
+        chunks: &[Chunk<'_>],
         learning_rate: f32,
-    ) -> Result<(f32, Vec<f32>), TrainError> {
-        self.gradient.fill(0.0);
-        let Outcome { loss, state } = run(&self.model, &sequence(chunk), Some(&mut self.gradient))?;
-        let norm = clip_grad_norm(&mut self.gradient, MAX_GRADIENT_NORM);
-        if !loss.is_finite() || !norm.is_finite() {
-            return Err(TrainError::Diverged);
-        }
-        self.optimizer
-            .update(self.model.weights_mut(), &self.gradient, learning_rate)?;
-        let dtype = self.model.config().precision.dtype();
-        self.optimizer.round_to(dtype, self.model.weights_mut());
-        Ok((loss, state))
+    ) -> Result<Vec<(f32, Vec<f32>)>, TrainError> {
+        let weights = batch_weights(chunks)?;
+        // Computed in fp32, so there is nothing to scale or run again.
+        LossScale::new(false).step(|scale| {
+            self.gradient.fill(0.0);
+            let mut outcomes = Vec::with_capacity(chunks.len());
+            for (chunk, &weight) in chunks.iter().zip(&weights) {
+                let sequence = sequence(chunk, weight);
+                let Outcome { loss, state } =
+                    run(&self.model, &sequence, Some(&mut self.gradient))?;
+                outcomes.push((loss, state));
+            }
+            let losses = outcomes.iter().map(|&(loss, _)| loss);
+            let Some(factor) = update_factor(losses, grad_norm(&self.gradient), scale)? else {
+                return Ok(None);
+            };
+            for g in &mut self.gradient {
+                *g *= factor;
+            }
+            self.optimizer
+                .update(self.model.weights_mut(), &self.gradient, learning_rate)?;
+            let dtype = self.model.config().precision.dtype();
+            self.optimizer.round_to(dtype, self.model.weights_mut());
+            Ok(Some(outcomes))
+        })
     }
 
     fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
-        let Outcome { loss, state } = run(&self.model, &sequence(chunk), None)?;
+        let Outcome { loss, state } = run(&self.model, &sequence(chunk, 1.0), None)?;
         if !loss.is_finite() {
             return Err(TrainError::Diverged);
         }

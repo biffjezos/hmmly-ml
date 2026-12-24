@@ -58,14 +58,22 @@ impl Matmul {
         Ok(choices)
     }
 
-    /// The choice expected to be fastest: cuBLAS in the narrowest format the
-    /// card offers (bf16 over fp16), [`Self::Kernel`] without cuBLAS. The
-    /// check of the cards measures whether it is.
+    /// The choice expected to be fastest on all of `cards`: cuBLAS in the
+    /// narrowest format they all offer (bf16 over fp16), [`Self::Kernel`]
+    /// without cuBLAS. The check of the cards measures whether it is.
     ///
     /// # Errors
     /// As [`Self::available`].
-    pub fn best(runtime: &CudaRuntime) -> Result<Self, ComputeError> {
-        Ok(Self::available(runtime)?.pop().unwrap_or_default())
+    pub fn best(cards: &[CudaRuntime]) -> Result<Self, ComputeError> {
+        let mut choices: Option<Vec<Self>> = None;
+        for card in cards {
+            let offered = Self::available(card)?;
+            match &mut choices {
+                Some(choices) => choices.retain(|choice| offered.contains(choice)),
+                None => choices = Some(offered),
+            }
+        }
+        Ok(choices.and_then(|mut c| c.pop()).unwrap_or_default())
     }
 
     /// For example `"cuBLAS fp16"`.
@@ -103,17 +111,6 @@ pub(crate) fn storage(model: DType, matmul: Matmul) -> DType {
         model
     } else {
         DType::F32
-    }
-}
-
-/// What the trainer multiplies the loss by, so that small gradients keep
-/// their digits. Only fp16 has too narrow an exponent without it, whether
-/// the numbers are stored in it or only multiplied in it.
-pub(crate) fn loss_scale(storage: DType, matmul: Matmul) -> f32 {
-    if storage == DType::F16 || matmul == Matmul::CublasF16 {
-        1024.0
-    } else {
-        1.0
     }
 }
 

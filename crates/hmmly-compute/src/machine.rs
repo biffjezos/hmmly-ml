@@ -157,6 +157,24 @@ pub struct DeviceReport {
     /// Features that decide kernel choice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<DeviceFeature>,
+    /// The data types this device computes with; empty if the host does not
+    /// say, or the device cannot be used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dtypes: Vec<DType>,
+    /// This device's class, as [`BackendCaps::compute_class`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_class: Option<String>,
+}
+
+/// The data types every one of `devices` has; none for no device.
+#[must_use]
+pub fn common_dtypes<'a>(devices: impl IntoIterator<Item = &'a DeviceReport>) -> Vec<DType> {
+    let mut devices = devices.into_iter();
+    let mut common = devices.next().map_or_else(Vec::new, |d| d.dtypes.clone());
+    for device in devices {
+        common.retain(|dtype| device.dtypes.contains(dtype));
+    }
+    common
 }
 
 /// What one backend offers on this host.
@@ -235,6 +253,8 @@ mod tests {
                 adapter: Some(AdapterKind::Discrete),
                 limits: None,
                 features: vec![],
+                dtypes: vec![],
+                compute_class: None,
             }],
             compute_class: Some("pascal".to_owned()),
         }

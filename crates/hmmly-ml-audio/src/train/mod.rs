@@ -7,8 +7,9 @@
 mod backward;
 mod checkpoint;
 mod cpu;
+mod step;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hmmly_ml_llm_ops::{ActivationError, AdamW, LossError, OpError};
@@ -21,6 +22,7 @@ use crate::model::{BOS, EOS, ForwardError, Frame};
 
 pub use checkpoint::{load_optimizer, save_optimizer};
 pub use cpu::CpuTrainer;
+pub use step::{LossScale, batch_weights, counted, update_factor};
 
 /// The largest norm of a step's gradient.
 pub const MAX_GRADIENT_NORM: f32 = 1.0;
@@ -123,16 +125,21 @@ impl Settings {
 
 /// A device that trains one model.
 pub trait TrainEngine {
-    /// Takes one step on a chunk and returns its loss and the recording's next
-    /// state.
+    /// How many chunks a step is meant to take: one for each device that
+    /// computes gradients.
+    fn batch(&self) -> usize;
+
+    /// Takes one step on a batch of chunks of different recordings and
+    /// returns each chunk's loss and its recording's next state. The step
+    /// follows the mean loss over every counted frame of the batch.
     ///
     /// # Errors
     /// [`TrainError`] if the step failed; the weights are then unchanged.
-    fn step(
+    fn step_batch(
         &mut self,
-        chunk: &Chunk<'_>,
+        chunks: &[Chunk<'_>],
         learning_rate: f32,
-    ) -> Result<(f32, Vec<f32>), TrainError>;
+    ) -> Result<Vec<(f32, Vec<f32>)>, TrainError>;
 
     /// The loss and next state of a chunk, without a step.
     ///
@@ -273,6 +280,46 @@ fn ordered<'a>(
     Ok(ordered)
 }
 
+/// The order of a pass in batches: up to `width` recordings run side by side,
+/// each giving its next chunk, and a finished one makes room for the next. One
+/// wide, it is the recordings one after another.
+struct Batches<'a> {
+    waiting: std::vec::IntoIter<VecDeque<&'a Example>>,
+    open: Vec<VecDeque<&'a Example>>,
+    width: usize,
+}
+
+impl<'a> Batches<'a> {
+    /// `ordered` must be sorted by recording.
+    fn new(ordered: &[&'a Example], width: usize) -> Self {
+        let waiting: Vec<VecDeque<&Example>> = ordered
+            .chunk_by(|a, b| a.item_id == b.item_id)
+            .map(|recording| recording.iter().copied().collect())
+            .collect();
+        Self {
+            waiting: waiting.into_iter(),
+            open: Vec::new(),
+            width: width.max(1),
+        }
+    }
+}
+
+impl<'a> Iterator for Batches<'a> {
+    type Item = Vec<&'a Example>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.open.retain(|recording| !recording.is_empty());
+        let free = self.width - self.open.len();
+        self.open.extend(self.waiting.by_ref().take(free));
+        let batch: Vec<&Example> = self
+            .open
+            .iter_mut()
+            .filter_map(VecDeque::pop_front)
+            .collect();
+        (!batch.is_empty()).then_some(batch)
+    }
+}
+
 /// What each recording carries from chunk to chunk within one pass.
 #[derive(Default)]
 struct Recordings<'a> {
@@ -338,7 +385,8 @@ pub fn train(
         }
         let mut recordings = Recordings::default();
         let mut total = 0.0;
-        for (index, &example) in train.iter().enumerate() {
+        let mut done = 0;
+        for batch in Batches::new(&train, engine.batch()) {
             if cancel.load(Ordering::Relaxed) {
                 if engine.steps() > 0 {
                     save(engine, on_event)?;
@@ -346,15 +394,17 @@ pub fn train(
                 return Ok(RunEnd::Cancelled);
             }
             current = current.updated(settings());
-            let chunk = recordings.chunk(example);
-            let (loss, state) = engine.step(&chunk, current.learning_rate)?;
-            recordings.keep(chunk, state, &config);
-            total += loss;
+            let chunks: Vec<Chunk<'_>> = batch.iter().map(|&e| recordings.chunk(e)).collect();
+            let outcomes = engine.step_batch(&chunks, current.learning_rate)?;
+            done += chunks.len();
+            for (chunk, (loss, state)) in chunks.into_iter().zip(outcomes) {
+                recordings.keep(chunk, state, &config);
+                total += loss;
+            }
             let step = engine.steps();
             if step.is_multiple_of(u64::from(current.checkpoint_every)) {
                 save(engine, on_event)?;
             }
-            let done = index + 1;
             #[expect(clippy::cast_precision_loss, reason = "a mean for reporting")]
             let loss = total / done as f32;
             on_event(Event::Step {

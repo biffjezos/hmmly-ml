@@ -28,6 +28,8 @@ pub(super) struct Sequence<'a> {
     pub(super) mask: &'a [bool],
     /// The state of the recording's previous chunk.
     pub(super) state: Option<&'a [f32]>,
+    /// The chunk's share of its batch's loss.
+    pub(super) weight: f32,
 }
 
 /// What one chunk gave.
@@ -96,7 +98,7 @@ pub(super) fn run(
         loss += value * share;
         if let Some(gradient) = gradient.as_deref_mut() {
             for v in &mut d_logits {
-                *v *= share;
+                *v *= share * sequence.weight;
             }
             let (d_hidden, d_head) =
                 linear_bwd(&d_logits, &selected, head, counted.len(), d, CODEBOOK_SIZE)?;

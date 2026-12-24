@@ -26,6 +26,7 @@
 
 mod buffer;
 mod class;
+mod detect;
 mod source;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -36,6 +37,7 @@ use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts};
 use hmmly_compute::{ComputeBackend, ComputeDevice, ComputeError, DType, DeviceInfo};
 
 pub use class::{GpuClass, arch_option};
+pub use detect::detect;
 pub use source::{KernelOption, KernelSources, Selection, SourceFile, TIE_MARGIN};
 
 /// A plugin's kernels compiled for one device.
