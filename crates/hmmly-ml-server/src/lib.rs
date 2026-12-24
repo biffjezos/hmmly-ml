@@ -9,7 +9,8 @@
 //!   that turns a bearer token into a [`Principal`] or refuses it. There is
 //!   no anonymous mode and no default authenticator; [`router`] cannot be
 //!   built without one. Only `GET /healthz` is public, and it says nothing
-//!   but `ok`.
+//!   but `ok`. [`require_bearer`] puts the same check on an application's
+//!   own routes.
 //! - **Ids are scoped per owner.** A user's session, job and artifact ids
 //!   are stored under a prefix derived from their authenticated subject
 //!   (see [`scope`]), so two users can use the same ids without meeting, no
@@ -314,8 +315,8 @@ pub fn router(services: Services, config: Config) -> Result<Router, ConfigError>
             "/v1/worker/jobs/{job}/artifacts/{id}/{version}",
             put(worker_put_artifact).get(worker_get_artifact),
         )
-        .layer(DefaultBodyLimit::max(state.config.max_body_bytes))
-        .layer(middleware::from_fn_with_state(state.clone(), authenticate));
+        .layer(DefaultBodyLimit::max(state.config.max_body_bytes));
+    let protected = require_bearer(protected, state.services.auth.clone());
     Ok(Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .merge(protected)
@@ -323,7 +324,11 @@ pub fn router(services: Services, config: Config) -> Result<Router, ConfigError>
         .with_state(state))
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+/// The token of the request's one `Authorization: Bearer ...` header: printable
+/// ASCII without spaces, at most [`MAX_TOKEN_BYTES`]. Anything else, two such
+/// headers included, is `None`.
+#[must_use]
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let value = values.next()?;
     if values.next().is_some() {
@@ -336,12 +341,28 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     ok.then_some(token)
 }
 
-async fn authenticate(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+/// Puts this crate's authentication in front of every route of `routes`, the
+/// application's own as well as [`router`]'s: without a [`bearer`] token that
+/// `auth` accepts the answer is 401, and with one the handler finds the
+/// [`Principal`] in the request's extensions. It decides who is calling, not
+/// what they may do: each handler checks [`Principal::kind`] and ownership.
+pub fn require_bearer<S>(routes: Router<S>, auth: Arc<dyn Authenticator>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    routes.layer(middleware::from_fn_with_state(auth, authenticate))
+}
+
+async fn authenticate(
+    State(auth): State<Arc<dyn Authenticator>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let unauthorized = || ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     let Some(token) = bearer(request.headers()) else {
         return unauthorized();
     };
-    let Some(principal) = state.services.auth.authenticate(token).await else {
+    let Some(principal) = auth.authenticate(token).await else {
         return unauthorized();
     };
     if !valid_subject(&principal.subject) {
@@ -1019,6 +1040,42 @@ mod tests {
         // A valid token gets past authentication (the job does not exist).
         let reply = call(&h, "GET", uri, "alice-token", None).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn an_applications_own_route_takes_the_same_authentication() {
+        let auth = Arc::new(FakeAuth(HashMap::from([(
+            "alice-token",
+            Principal {
+                subject: "alice".to_owned(),
+                kind: PrincipalKind::User,
+            },
+        )])));
+        let own = Router::new().route(
+            "/own",
+            get(|axum::Extension(p): axum::Extension<Principal>| async move { p.subject }),
+        );
+        let app = require_bearer(own, auth);
+        for (token, status, body) in [
+            (None, StatusCode::UNAUTHORIZED, None),
+            (Some("Bearer other"), StatusCode::UNAUTHORIZED, None),
+            (Some("Bearer alice-token"), StatusCode::OK, Some("alice")),
+        ] {
+            let mut request = HttpRequest::get("/own");
+            if let Some(token) = token {
+                request = request.header(AUTHORIZATION, token);
+            }
+            let reply = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), status, "{token:?}");
+            if let Some(body) = body {
+                let bytes = axum::body::to_bytes(reply.into_body(), 64).await.unwrap();
+                assert_eq!(bytes, body.as_bytes());
+            }
+        }
     }
 
     #[test]
