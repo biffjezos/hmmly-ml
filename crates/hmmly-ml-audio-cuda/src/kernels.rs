@@ -14,6 +14,19 @@ use hmmly_ml_llm_ops::{ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY};
 use crate::precision::{Cublas, Matmul};
 use crate::shape::{self, BadShape, Grid};
 
+/// The header both kernel files include.
+pub(crate) const REDUCE: SourceFile = SourceFile {
+    name: "reduce.cuh",
+    text: include_str!("../kernels/reduce.cuh"),
+};
+
+/// The stored number type of the kernels that include it; `f32` as compiled
+/// here.
+const REAL: SourceFile = SourceFile {
+    name: "real.cuh",
+    text: include_str!("../kernels/real.cuh"),
+};
+
 const SOURCES: KernelSources = KernelSources {
     entries: &[(
         GpuClass::Pascal,
@@ -23,7 +36,7 @@ const SOURCES: KernelSources = KernelSources {
         },
     )],
     options: &[],
-    headers: &[],
+    headers: &[REAL, REDUCE],
 };
 
 pub(crate) type In<'a> = CudaView<'a, f32>;
@@ -55,6 +68,9 @@ impl Stored {
     }
 }
 
+/// The fewest rows attention gives to cuBLAS.
+const CUBLAS_ATTENTION_ROWS: usize = 16;
+
 /// The settings of one optimizer step.
 #[derive(Clone, Copy)]
 pub(crate) struct Step {
@@ -66,7 +82,7 @@ pub(crate) struct Step {
 
 /// The loaded kernels and the stream they run on.
 pub(crate) struct Kernels {
-    stream: Arc<CudaStream>,
+    pub(crate) stream: Arc<CudaStream>,
     matmul: CudaFunction,
     rms_norm: CudaFunction,
     rope: CudaFunction,
@@ -83,7 +99,10 @@ pub(crate) struct Kernels {
     adamw: CudaFunction,
     to_half: CudaFunction,
     scale: CudaFunction,
-    cublas: Option<Cublas>,
+    pub(crate) score_gradient: CudaFunction,
+    pub(crate) softmax_causal: CudaFunction,
+    pub(crate) head_columns: CudaFunction,
+    pub(crate) cublas: Option<Cublas>,
 }
 
 impl Kernels {
@@ -112,6 +131,9 @@ impl Kernels {
             adamw: load("adamw")?,
             to_half: load("to_half")?,
             scale: load("scale")?,
+            score_gradient: load("score_gradient")?,
+            softmax_causal: load("softmax_causal")?,
+            head_columns: load("head_columns")?,
             cublas: None,
         })
     }
@@ -258,6 +280,15 @@ impl Kernels {
         stats: &mut Out<'_>,
         [past, rows, heads, head_dim]: [usize; 4],
     ) -> Result<(), ComputeError> {
+        // Chunks run as matrix products; the single frames of generation
+        // are too small for a cuBLAS call to pay off.
+        if self.cublas.is_some() && rows >= CUBLAS_ATTENTION_ROWS {
+            return self.matrix_attention(
+                [queries, keys, values],
+                out,
+                [past, rows, heads, head_dim],
+            );
+        }
         let lens = [
             queries.len(),
             keys.len(),

@@ -229,16 +229,14 @@ impl Pass {
         let values = self.cache.values.slice(0..wide);
         let out = work.attended.slice(0..wide);
         let d_out = back.d_attended.slice(0..wide);
-        kernels.attention_dq(
+        kernels.attention_backward(
             [&queries, &keys, &values, &out, &d_out],
-            &mut work.stats.as_view_mut(),
-            &mut back.dq.slice_mut(0..wide),
-            shape,
-        )?;
-        kernels.attention_dkv(
-            [&queries, &keys, &values, &d_out, &work.stats.as_view()],
-            &mut back.dk.slice_mut(0..wide),
-            &mut back.dv.slice_mut(0..wide),
+            &mut work.stats,
+            [
+                &mut back.dq.slice_mut(0..wide),
+                &mut back.dk.slice_mut(0..wide),
+                &mut back.dv.slice_mut(0..wide),
+            ],
             shape,
         )?;
         kernels.rope(&mut back.dq.slice_mut(0..wide), shape, 0, true)?;

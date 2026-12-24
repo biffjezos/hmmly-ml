@@ -15,6 +15,7 @@ use hmmly_ml_audio::codec::{
 use hmmly_ml_audio::model::Frame;
 use thiserror::Error;
 
+use crate::Matmul;
 use crate::codec_kernels::CodecKernels;
 use crate::kernels::{Kernels, Stored};
 
@@ -86,10 +87,10 @@ fn times(a: usize, b: usize) -> Result<usize, ComputeError> {
 }
 
 impl<'a> Device<'a> {
-    fn new(runtime: &'a CudaRuntime) -> Result<Self, ComputeError> {
+    fn new(runtime: &'a CudaRuntime, matmul: Matmul) -> Result<Self, ComputeError> {
         Ok(Self {
             runtime,
-            kernels: Kernels::load(runtime)?,
+            kernels: Kernels::with_matmul(runtime, matmul)?,
             codec: CodecKernels::load(runtime)?,
         })
     }
@@ -357,7 +358,19 @@ impl<'a> CudaEncodecEncoder<'a> {
         runtime: &'a CudaRuntime,
         encoder: &'a EncodecEncoder,
     ) -> Result<Self, CudaCodecError> {
-        let device = Device::new(runtime)?;
+        Self::with_matmul(runtime, encoder, Matmul::Kernel)
+    }
+
+    /// [`Self::new`] with the matrix products computed as `matmul` says.
+    ///
+    /// # Errors
+    /// As [`Self::new`], and if the card or the machine lacks that choice.
+    pub fn with_matmul(
+        runtime: &'a CudaRuntime,
+        encoder: &'a EncodecEncoder,
+        matmul: Matmul,
+    ) -> Result<Self, CudaCodecError> {
+        let device = Device::new(runtime, matmul)?;
         let net = encoder.net().try_map(
             |layer| device.convolution(layer),
             |layer| device.lstm_layer(layer),
@@ -401,7 +414,19 @@ impl<'a> CudaEncodecDecoder<'a> {
         runtime: &'a CudaRuntime,
         decoder: &'a EncodecDecoder,
     ) -> Result<Self, CudaCodecError> {
-        let device = Device::new(runtime)?;
+        Self::with_matmul(runtime, decoder, Matmul::Kernel)
+    }
+
+    /// [`Self::new`] with the matrix products computed as `matmul` says.
+    ///
+    /// # Errors
+    /// As [`Self::new`], and if the card or the machine lacks that choice.
+    pub fn with_matmul(
+        runtime: &'a CudaRuntime,
+        decoder: &'a EncodecDecoder,
+        matmul: Matmul,
+    ) -> Result<Self, CudaCodecError> {
+        let device = Device::new(runtime, matmul)?;
         // An upsampling stage's inputs are twice its outputs.
         let net = decoder.net().try_map(
             |layer| device.convolution(layer),

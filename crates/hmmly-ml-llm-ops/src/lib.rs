@@ -3,11 +3,10 @@
 //! against finite differences in its own tests.
 //!
 //! This is the CPU reference path. GPU kernels (WGSL, CUDA) are checked
-//! against it, never the other way round. The crate has no direct registry
-//! dependencies. Its one direct dependency is the workspace crate
-//! `hmmly-compute-cpu`, which owns the matrix product and [`OpError`], the one
-//! error type for shape and allocation failures; `serde` is reached only
-//! through `hmmly-compute-cpu` and `hmmly-compute`.
+//! against it, never the other way round. Its one direct registry dependency is
+//! `half`, for the 16-bit formats ([`number`]). `hmmly-compute` names those
+//! formats, and `hmmly-compute-cpu` owns the matrix product and [`OpError`],
+//! the one error type for shape and allocation failures.
 //!
 //! Conventions: sequences are row-major `[rows, dim]`; no batch dimension.
 
@@ -16,6 +15,7 @@ mod attention;
 mod linear;
 mod loss;
 mod num;
+pub mod number;
 mod optim;
 mod rng;
 mod rope;

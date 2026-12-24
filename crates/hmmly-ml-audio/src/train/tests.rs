@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::Precision;
 use crate::test_support::tiny;
 
 use super::backward::{Sequence, run};
@@ -154,6 +155,35 @@ fn a_run_learns_checkpoints_and_resumes_where_it_was() {
             .zip(b.weights())
             .all(|(a, b)| (a - b).abs() < 1e-4)
     );
+}
+
+#[test]
+fn training_in_half_precision_learns_and_resumes_exactly() {
+    let loss = |precision| {
+        let base = tiny();
+        let mut config = base.config().clone();
+        config.precision = precision;
+        let model = MusicTransformer::from_weights("h", config, base.weights().to_vec()).unwrap();
+        let mut trainer = CpuTrainer::new(model, None).unwrap();
+        let (_, losses, _) = run_once(&mut trainer, 4, &AtomicBool::new(false));
+        let (mut model, mut optimizer) = (Vec::new(), Vec::new());
+        let (saved, state) = trainer.snapshot().unwrap();
+        saved.save(&mut model).unwrap();
+        save_optimizer(state, saved, &mut optimizer).unwrap();
+        let loaded = crate::artifact::load(&model[..]).unwrap();
+        assert_eq!(loaded.weights(), saved.weights());
+        assert_eq!(&load_optimizer(&loaded, &optimizer[..]).unwrap(), state);
+        assert!(losses[3] < losses[0], "{precision:?} {losses:?}");
+        losses[3]
+    };
+    let full = loss(Precision::Float32);
+    for half in [Precision::Float16, Precision::Bfloat16] {
+        let got = loss(half);
+        assert!(
+            (got - full).abs() < 0.05 * full,
+            "{half:?}: {got} against {full}"
+        );
+    }
 }
 
 #[test]

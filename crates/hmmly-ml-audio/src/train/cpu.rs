@@ -68,6 +68,8 @@ impl TrainEngine for CpuTrainer {
         }
         self.optimizer
             .update(self.model.weights_mut(), &self.gradient, learning_rate)?;
+        let dtype = self.model.config().precision.dtype();
+        self.optimizer.round_to(dtype, self.model.weights_mut());
         Ok((loss, state))
     }
 

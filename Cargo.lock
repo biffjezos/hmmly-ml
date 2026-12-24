@@ -523,6 +523,8 @@ dependencies = [
 name = "hmmly-ml-llm-ops"
 version = "0.1.0"
 dependencies = [
+ "half",
+ "hmmly-compute",
  "hmmly-compute-cpu",
  "hmmly-random",
 ]

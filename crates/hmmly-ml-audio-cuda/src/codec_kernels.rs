@@ -6,7 +6,7 @@ use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, PushKernelArg};
 use hmmly_compute::ComputeError;
 use hmmly_compute_cuda::{CudaRuntime, GpuClass, KernelSources, SourceFile};
 
-use crate::kernels::{In, Out, launch, refused};
+use crate::kernels::{In, Out, REDUCE, launch, refused};
 use crate::shape;
 
 const SOURCES: KernelSources = KernelSources {
@@ -18,7 +18,7 @@ const SOURCES: KernelSources = KernelSources {
         },
     )],
     options: &[],
-    headers: &[],
+    headers: &[REDUCE],
 };
 
 /// Values of the input one block of `moments` sums.

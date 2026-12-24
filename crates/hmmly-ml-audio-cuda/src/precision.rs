@@ -5,12 +5,12 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream, CudaViewMut};
+use cudarc::driver::{CudaSlice, CudaStream, CudaViewMut, DeviceRepr, ValidAsZeroBits};
 use hmmly_compute::{ComputeDevice, ComputeError, DType};
 use hmmly_compute_cublas::{CublasGemm, Factors, MatmulShape, Transpose};
 use hmmly_compute_cuda::CudaRuntime;
 
-/// Who computes the matrix products of the music Transformer. The sums are
+/// Who computes the matrix products of the music Transformer and `EnCodec`. The sums are
 /// f32 in every case.
 ///
 /// The cuBLAS choices are NVIDIA's own routines, which use tensor cores where
@@ -99,6 +99,16 @@ pub(crate) struct Cublas {
     pub(crate) gemm: CublasGemm,
     stream: Arc<CudaStream>,
     halves: RefCell<[CudaSlice<u16>; 2]>,
+    /// The per-head matrices of attention.
+    pub(crate) heads: RefCell<Heads>,
+}
+
+/// One head's matrices during attention, grown to the largest seen: `q`, `k`,
+/// `v`, an output-shaped pair and two `[rows, seen]` score matrices.
+pub(crate) struct Heads {
+    pub(crate) split: [CudaSlice<f32>; 3],
+    pub(crate) narrow: [CudaSlice<f32>; 2],
+    pub(crate) scores: [CudaSlice<f32>; 2],
 }
 
 impl Cublas {
@@ -114,18 +124,31 @@ impl Cublas {
         }
         let gemm = CublasGemm::new(runtime)?.ok_or_else(refused)?;
         let stream = runtime.default_stream();
-        let empty = || {
-            stream
-                .alloc_zeros::<u16>(1)
-                .map_err(|error| ComputeError::Launch(error.to_string()))
-        };
-        let halves = RefCell::new([empty()?, empty()?]);
+        let halves = RefCell::new([empty(&stream)?, empty(&stream)?]);
+        let heads = RefCell::new(Heads {
+            split: [empty(&stream)?, empty(&stream)?, empty(&stream)?],
+            narrow: [empty(&stream)?, empty(&stream)?],
+            scores: [empty(&stream)?, empty(&stream)?],
+        });
         Ok(Some(Self {
             matmul,
             gemm,
             stream,
             halves,
+            heads,
         }))
+    }
+
+    /// Grows `buffer` to at least `len` elements.
+    pub(crate) fn grow<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        buffer: &mut CudaSlice<T>,
+        len: usize,
+    ) -> Result<(), ComputeError> {
+        if buffer.len() < len {
+            *buffer = zeros(&self.stream, len)?;
+        }
+        Ok(())
     }
 
     /// The two half buffers, each at least as long as `lens`.
@@ -135,12 +158,7 @@ impl Cublas {
     ) -> Result<std::cell::RefMut<'_, [CudaSlice<u16>; 2]>, ComputeError> {
         let mut halves = self.halves.borrow_mut();
         for (half, len) in halves.iter_mut().zip(lens) {
-            if half.len() < len {
-                *half = self
-                    .stream
-                    .alloc_zeros(len)
-                    .map_err(|error| ComputeError::Launch(error.to_string()))?;
-            }
+            self.grow(half, len)?;
         }
         Ok(halves)
     }
@@ -162,4 +180,20 @@ impl Cublas {
         };
         self.gemm.multiply(factors, ops, shape, out)
     }
+}
+
+fn zeros<T: DeviceRepr + ValidAsZeroBits>(
+    stream: &Arc<CudaStream>,
+    len: usize,
+) -> Result<CudaSlice<T>, ComputeError> {
+    stream
+        .alloc_zeros(len)
+        .map_err(|error| ComputeError::Launch(error.to_string()))
+}
+
+/// A buffer of one element, to be grown.
+fn empty<T: DeviceRepr + ValidAsZeroBits>(
+    stream: &Arc<CudaStream>,
+) -> Result<CudaSlice<T>, ComputeError> {
+    zeros(stream, 1)
 }

@@ -69,7 +69,7 @@ impl CardReport {
     #[must_use]
     pub fn passed(&self) -> bool {
         self.error.is_none()
-            && self.cases.len() == 2 * CASES.len() * self.matmuls.len() + CODEC_COMPARISONS
+            && self.cases.len() == COMPARISONS * self.matmuls.len()
             && self.cublas_speeds.len() + 1 == self.matmuls.len()
             && self.cases.iter().all(|case| case.passed)
             && self.frames_per_second.is_some()
@@ -88,6 +88,10 @@ pub struct CublasSpeed {
     pub frames_per_second: f64,
     /// Seconds for one training step on a full chunk.
     pub seconds_per_step: f64,
+    /// Seconds to encode one second of audio with `EnCodec`.
+    pub encode_seconds: f64,
+    /// Seconds to decode one second of audio with `EnCodec`.
+    pub decode_seconds: f64,
 }
 
 /// The check of all installed cards.
@@ -150,8 +154,9 @@ const CASES: [Case; 3] = [
     },
 ];
 
-/// `EnCodec`'s encoder and decoder, compared once, in fp32.
-const CODEC_COMPARISONS: usize = 2;
+/// For each choice of matrix products: every case's inference and training,
+/// and `EnCodec`'s encoder and decoder.
+const COMPARISONS: usize = 2 * CASES.len() + 2;
 
 /// Largest allowed difference, relative to the largest reference value.
 const TOLERANCE: f32 = 1e-3;
@@ -428,39 +433,39 @@ fn record(
 fn check_codec(
     card: &mut CardReport,
     runtime: &CudaRuntime,
+    matmul: Matmul,
     log: &mut dyn FnMut(&str),
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<[f64; 2], Box<dyn std::error::Error>> {
     #[expect(clippy::cast_precision_loss, reason = "a test tone")]
     let wave: Vec<f32> = (0..SEGMENT_FRAMES * SAMPLES_PER_FRAME)
         .map(|i| (i as f32 * 0.0576).sin() * 0.3)
         .collect();
     let audio = Planar::from_channels(vec![wave.clone(), wave])?;
     let encoder = EncodecEncoder::random(1)?;
-    let device = CudaEncodecEncoder::new(runtime, &encoder)?;
+    let device = CudaEncodecEncoder::with_matmul(runtime, &encoder, matmul)?;
     let reference = encoder.embedding(&audio)?;
     let started = Instant::now();
     let other = device.embedding(&audio)?;
     let encode = started.elapsed().as_secs_f64();
     let floor = f32::MIN_POSITIVE;
     let worst = difference(&reference.data, &other.data, floor);
-    record(card, log, "EnCodec encoder", Matmul::Kernel, worst);
+    record(card, log, "EnCodec encoder", matmul, worst);
 
     let frames: Vec<Frame> = (0..SEGMENT_FRAMES).map(frame).collect();
     let decoder = EncodecDecoder::random(2)?;
-    let device = CudaEncodecDecoder::new(runtime, &decoder)?;
+    let device = CudaEncodecDecoder::with_matmul(runtime, &decoder, matmul)?;
     let [left, right] = decoder.decode_segment(&frames)?;
     let started = Instant::now();
     let [other_left, other_right] = device.decode_segment(&frames)?;
     let decode = started.elapsed().as_secs_f64();
     let worst = difference(&left, &other_left, floor).max(difference(&right, &other_right, floor));
-    record(card, log, "EnCodec decoder", Matmul::Kernel, worst);
+    record(card, log, "EnCodec decoder", matmul, worst);
 
     log(&format!(
-        "EnCodec speed: 1 s of audio encodes in {encode:.2} s and decodes in {decode:.2} s"
+        "EnCodec speed, {}: 1 s of audio encodes in {encode:.2} s and decodes in {decode:.2} s",
+        matmul.name()
     ));
-    card.encode_seconds = Some(encode);
-    card.decode_seconds = Some(decode);
-    Ok(())
+    Ok([encode, decode])
 }
 
 /// Fills `card` as the checks of one card run.
@@ -487,6 +492,7 @@ fn check_card(
     if card.matmuls == [Matmul::Kernel] {
         log("cuBLAS is not installed: only the own kernel is checked");
     }
+    let mut codec_seconds = Vec::new();
     for matmul in card.matmuls.clone() {
         for case in &CASES {
             for (name, training) in [(case.name, false), (case.training, true)] {
@@ -501,18 +507,18 @@ fn check_card(
                 record(card, log, name, matmul, difference);
             }
         }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        codec_seconds.push(check_codec(card, &runtime, matmul, log)?);
     }
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    check_codec(card, &runtime, log)?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
     log(&format!(
         "speed: 12 layers, width 768, context 4500 (real time needs {FRAME_RATE} frames/s)"
     ));
-    for matmul in card.matmuls.clone() {
+    for (matmul, [encode, decode]) in card.matmuls.clone().into_iter().zip(codec_seconds) {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -529,11 +535,15 @@ fn check_card(
         if matmul == Matmul::Kernel {
             card.frames_per_second = Some(frames);
             card.seconds_per_step = Some(seconds);
+            card.encode_seconds = Some(encode);
+            card.decode_seconds = Some(decode);
         } else {
             card.cublas_speeds.push(CublasSpeed {
                 matmul,
                 frames_per_second: frames,
                 seconds_per_step: seconds,
+                encode_seconds: encode,
+                decode_seconds: decode,
             });
         }
     }
@@ -594,7 +604,7 @@ mod tests {
         };
         let card = CardReport {
             matmuls: vec![Matmul::Kernel],
-            cases: vec![case(true); 2 * CASES.len() + CODEC_COMPARISONS],
+            cases: vec![case(true); COMPARISONS],
             frames_per_second: Some(1.0),
             seconds_per_step: Some(1.0),
             encode_seconds: Some(1.0),
@@ -617,12 +627,14 @@ mod tests {
         let mut half = card.clone();
         half.matmuls.push(Matmul::CublasF16);
         assert!(!report(half.clone()).passed());
-        half.cases.extend(vec![case(true); 2 * CASES.len()]);
+        half.cases.extend(vec![case(true); COMPARISONS]);
         assert!(!report(half.clone()).passed());
         half.cublas_speeds.push(CublasSpeed {
             matmul: Matmul::CublasF16,
             frames_per_second: 1.0,
             seconds_per_step: 1.0,
+            encode_seconds: 1.0,
+            decode_seconds: 1.0,
         });
         assert!(report(half).passed());
         let mut cancelled = report(card);

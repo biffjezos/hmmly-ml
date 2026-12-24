@@ -3,6 +3,8 @@
 
 use hmmly_compute_cpu::{OpError, zeroed_f32};
 
+use crate::number::{DType, round_stochastic, unit};
+
 /// The decay of the first moment.
 pub const ADAM_BETA1: f32 = 0.9;
 /// The decay of the second moment.
@@ -84,6 +86,25 @@ impl AdamW {
             *w = *w * decay - learning_rate * (*m / correct1) / denominator;
         }
         Ok(())
+    }
+
+    /// Rounds `weights` and the moments to the format they are stored in, after
+    /// [`AdamW::update`]. The second moment is stored as its square root, whose
+    /// range half formats hold.
+    pub fn round_to(&mut self, dtype: DType, weights: &mut [f32]) {
+        if dtype == DType::F32 {
+            return;
+        }
+        let step = self.step;
+        for (array, values) in [(0, weights), (1, &mut self.first[..])] {
+            for (i, value) in values.iter_mut().enumerate() {
+                *value = round_stochastic(dtype, *value, unit(step, array, i));
+            }
+        }
+        for (i, value) in self.second.iter_mut().enumerate() {
+            let root = round_stochastic(dtype, value.sqrt(), unit(step, 2, i));
+            *value = root * root;
+        }
     }
 }
 

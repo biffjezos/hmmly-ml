@@ -65,6 +65,62 @@ pub(crate) fn matmul(
     Ok((grid, args))
 }
 
+/// `y[rows, head_dim]` is head `head` of `x[rows, heads * head_dim]`, or the
+/// other way round: `narrow` and `whole` are those two buffers.
+pub(crate) fn head_columns(
+    [narrow, whole]: [usize; 2],
+    [rows, heads, head_dim]: [usize; 3],
+    head: usize,
+) -> Result<(Grid, [i32; 4]), BadShape> {
+    let count = holds(narrow, &[rows, head_dim])?;
+    holds(whole, &[rows, heads, head_dim])?;
+    if head >= heads {
+        return Err(BadShape("no such head"));
+    }
+    let head = i32::try_from(head).map_err(|_| BadShape("a size is too large"))?;
+    let args = [int(rows)?, int(heads)?, int(head_dim)?, head];
+    Ok((per_element(count)?, args))
+}
+
+/// One block per row of `[rows, seen]`; row `r` reads `past + r + 1` columns.
+pub(crate) fn softmax_causal(
+    scores: usize,
+    rows: usize,
+    seen: usize,
+    past: usize,
+) -> Result<(Grid, [i32; 2]), BadShape> {
+    holds(scores, &[rows, seen])?;
+    if past.checked_add(rows).is_none_or(|end| end > seen) {
+        return Err(BadShape("a row sees past the keys"));
+    }
+    let past = i32::try_from(past).map_err(|_| BadShape("a size is too large"))?;
+    let grid = Grid {
+        grid: (blocks(rows, 1)?, 1, 1),
+        block: (BLOCK, 1, 1),
+    };
+    Ok((grid, [int(seen)?, past]))
+}
+
+/// One block per row; `weights` and `ds` are `[rows, seen]`, `out` and
+/// `d_out` are `[rows, head_dim]`.
+pub(crate) fn score_gradient(
+    [weights, out, d_out, ds]: [usize; 4],
+    rows: usize,
+    seen: usize,
+    head_dim: usize,
+) -> Result<(Grid, [i32; 2]), BadShape> {
+    for scores in [weights, ds] {
+        holds(scores, &[rows, seen])?;
+    }
+    holds(out, &[rows, head_dim])?;
+    holds(d_out, &[rows, head_dim])?;
+    let grid = Grid {
+        grid: (blocks(rows, 1)?, 1, 1),
+        block: (BLOCK, 1, 1),
+    };
+    Ok((grid, [int(seen)?, int(head_dim)?]))
+}
+
 /// One block per row.
 pub(crate) fn rms_norm(
     [x, gain, y]: [usize; 3],
