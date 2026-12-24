@@ -661,13 +661,18 @@ pub trait ArtifactStore: Send + Sync {
     /// ordered by id and version.
     fn list(&self, prefix: &str) -> Result<Vec<ArtifactEntry>>;
 
+    /// The highest stored version of exactly artifact `id`; an unknown id is
+    /// [`SessionError::NotFound`].
+    fn latest(&self, id: &ArtifactId) -> Result<ArtifactEntry>;
+
     /// Removes every version of artifact `id`, and the bytes no other
     /// artifact shares; an unknown id is [`SessionError::NotFound`]. A
     /// reader opened before keeps its content.
     fn delete(&self, id: &ArtifactId) -> Result<()>;
 }
 
-/// One stored version of an artifact, as [`ArtifactStore::list`] reports it.
+/// One stored version of an artifact, as [`ArtifactStore::list`] and
+/// [`ArtifactStore::latest`] report it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactEntry {
     /// The artifact's id and version, and the hash of its bytes.

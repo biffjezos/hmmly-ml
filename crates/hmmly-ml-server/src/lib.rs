@@ -51,12 +51,12 @@ use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_T
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use futures_util::{StreamExt, stream};
 use hmmly_ml_artifact::content_hash;
 use hmmly_ml_session::{
-    Action, ArtifactId, ArtifactStore, EventKind, Job, JobId, JobKind, JobState, SessionError,
-    SessionId, SessionStore, WorkerId,
+    Action, ArtifactEntry, ArtifactId, ArtifactStore, EventKind, Job, JobId, JobKind, JobState,
+    SessionError, SessionId, SessionStore, WorkerId,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -332,7 +332,10 @@ pub fn router(services: Services, config: Config) -> Result<Router, ConfigError>
         .route("/v1/worker/jobs/{job}/actions", post(worker_action))
         .route("/v1/worker/jobs/{job}/progress", post(worker_progress))
         .route("/v1/artifacts", get(list_artifacts))
-        .route("/v1/artifacts/{id}", delete(delete_artifact))
+        .route(
+            "/v1/artifacts/{id}",
+            get(latest_artifact).delete(delete_artifact),
+        )
         .route(
             "/v1/artifacts/{id}/{version}",
             put(put_artifact).get(get_artifact),
@@ -791,6 +794,18 @@ struct ListedArtifact {
     content_hash: String,
 }
 
+impl From<ArtifactEntry> for ListedArtifact {
+    /// A stored entry under the id its owner wrote.
+    fn from(entry: ArtifactEntry) -> Self {
+        Self {
+            id: unscope(entry.reference.id.as_str()).to_owned(),
+            version: entry.reference.version,
+            size: entry.size,
+            content_hash: entry.reference.content_hash,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Artifacts {
     artifacts: Vec<ListedArtifact>,
@@ -806,14 +821,21 @@ async fn list_artifacts(
     let artifacts = blocking(move || store.list(&prefix))
         .await?
         .into_iter()
-        .map(|entry| ListedArtifact {
-            id: unscope(entry.reference.id.as_str()).to_owned(),
-            version: entry.reference.version,
-            size: entry.size,
-            content_hash: entry.reference.content_hash,
-        })
+        .map(ListedArtifact::from)
         .collect();
     Ok(Json(Artifacts { artifacts }))
+}
+
+/// The highest version of one of the user's artifacts.
+async fn latest_artifact(
+    State(state): State<AppState>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ListedArtifact>> {
+    let key = user_artifact_key(&principal, &id)?;
+    let store = state.services.artifacts.clone();
+    let entry = blocking(move || store.latest(&key)).await?;
+    Ok(Json(entry.into()))
 }
 
 async fn delete_artifact(
@@ -876,9 +898,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use hmmly_ml_artifact::content_hash;
-    use hmmly_ml_session::{
-        ArtifactContent, ArtifactEntry, ArtifactRef, ArtifactWriter, MemoryStore,
-    };
+    use hmmly_ml_session::{ArtifactContent, ArtifactRef, ArtifactWriter, MemoryStore};
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -982,6 +1002,13 @@ mod tests {
                 key(a).cmp(&key(b))
             });
             Ok(entries)
+        }
+
+        fn latest(&self, id: &ArtifactId) -> Result<ArtifactEntry, SessionError> {
+            self.list(id.as_str())?
+                .into_iter()
+                .rfind(|entry| entry.reference.id == *id)
+                .ok_or(SessionError::NotFound)
         }
 
         fn delete(&self, id: &ArtifactId) -> Result<(), SessionError> {
@@ -1209,12 +1236,26 @@ mod tests {
             ]})
         );
 
+        let newer = upload(&h, "/v1/artifacts/model/2", "alice-token", b"w2".to_vec()).await;
+        assert_eq!(newer.status, StatusCode::CREATED);
+        let latest = call(&h, "GET", "/v1/artifacts/model", "alice-token", None).await;
+        assert_eq!(
+            latest.json(),
+            json!({"id": "model", "version": 2, "size": 2,
+                   "content_hash": content_hash(b"w2")})
+        );
+        // Not by a prefix of the id.
+        let prefix = call(&h, "GET", "/v1/artifacts/mod", "alice-token", None).await;
+        assert_eq!(prefix.status, StatusCode::NOT_FOUND);
+
         // Bob has no "other", and cannot name Alice's by its stored id.
         let stored = scope("alice", "other");
         for id in ["other", &stored] {
             let uri = format!("/v1/artifacts/{id}");
-            let gone = call(&h, "DELETE", &uri, "bob-token", None).await;
-            assert_eq!(gone.status, StatusCode::NOT_FOUND);
+            for method in ["GET", "DELETE"] {
+                let gone = call(&h, method, &uri, "bob-token", None).await;
+                assert_eq!(gone.status, StatusCode::NOT_FOUND);
+            }
         }
         let gone = call(&h, "DELETE", "/v1/artifacts/model", "bob-token", None).await;
         assert_eq!(gone.status, StatusCode::NO_CONTENT);
@@ -1222,7 +1263,11 @@ mod tests {
         assert_eq!(mine.body, b"weights");
 
         // Neither a service nor an anonymous caller lists or deletes.
-        for (method, uri) in [("GET", "/v1/artifacts"), ("DELETE", "/v1/artifacts/model")] {
+        for (method, uri) in [
+            ("GET", "/v1/artifacts"),
+            ("GET", "/v1/artifacts/model"),
+            ("DELETE", "/v1/artifacts/model"),
+        ] {
             let service = call(&h, method, uri, "w1-token", None).await;
             assert_eq!(service.status, StatusCode::FORBIDDEN);
             let nobody = call(&h, method, uri, "", None).await;

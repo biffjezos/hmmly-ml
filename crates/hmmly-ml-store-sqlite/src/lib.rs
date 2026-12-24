@@ -603,6 +603,42 @@ fn well_formed(hash: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// The stored versions that `condition`, a fixed text of this file with one
+/// parameter, selects.
+fn entries(
+    conn: &Connection,
+    condition: &'static str,
+    parameter: &str,
+) -> Result<Vec<ArtifactEntry>> {
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT id, version, hash, size FROM artifacts WHERE {condition}"
+        ))
+        .map_err(storage)?;
+    let rows = statement
+        .query_map([parameter], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(storage)?;
+    rows.map(|row| {
+        let (id, version, content_hash, size) = row.map_err(storage)?;
+        Ok(ArtifactEntry {
+            reference: ArtifactRef {
+                id: ArtifactId::parse(&id).map_err(storage)?,
+                version,
+                content_hash,
+            },
+            size: to_u64(size)?,
+        })
+    })
+    .collect()
+}
+
 fn artifact_exists(conn: &Connection, id: &ArtifactId, version: u32) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = ?1 AND version = ?2)",
@@ -652,35 +688,21 @@ impl ArtifactStore for SqliteStore {
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<ArtifactEntry>> {
-        let conn = self.lock();
-        let mut statement = conn
-            .prepare(
-                "SELECT id, version, hash, size FROM artifacts \
-                 WHERE substr(id, 1, length(?1)) = ?1 ORDER BY id, version",
-            )
-            .map_err(storage)?;
-        let rows = statement
-            .query_map([prefix], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
-            .map_err(storage)?;
-        rows.map(|row| {
-            let (id, version, content_hash, size) = row.map_err(storage)?;
-            Ok(ArtifactEntry {
-                reference: ArtifactRef {
-                    id: ArtifactId::parse(&id).map_err(storage)?,
-                    version,
-                    content_hash,
-                },
-                size: to_u64(size)?,
-            })
-        })
-        .collect()
+        entries(
+            &self.lock(),
+            "substr(id, 1, length(?1)) = ?1 ORDER BY id, version",
+            prefix,
+        )
+    }
+
+    fn latest(&self, id: &ArtifactId) -> Result<ArtifactEntry> {
+        entries(
+            &self.lock(),
+            "id = ?1 ORDER BY version DESC LIMIT 1",
+            id.as_str(),
+        )?
+        .pop()
+        .ok_or(SessionError::NotFound)
     }
 
     fn delete(&self, id: &ArtifactId) -> Result<()> {
@@ -1259,6 +1281,11 @@ mod tests {
             [(mine.clone(), 1, 3), (mine.clone(), 2, 6), (other, 1, 5)]
         );
         assert_eq!(store.list("c:").unwrap(), []);
+        let latest = store.latest(&mine).unwrap();
+        assert_eq!((latest.reference.version, latest.size), (2, 6));
+        // The whole id, not a prefix of one.
+        let prefix = ArtifactId::parse("a:mod").unwrap();
+        assert_eq!(store.latest(&prefix), Err(SessionError::NotFound));
         // Not a pattern: `%` and `_` match only themselves.
         assert_eq!(store.list("%").unwrap(), []);
 
