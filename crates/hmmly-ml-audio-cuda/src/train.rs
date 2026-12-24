@@ -11,14 +11,16 @@ use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_audio::artifact::{ArtifactError, MusicTransformer};
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
 use hmmly_ml_audio::model::next_state;
-use hmmly_ml_audio::train::{Chunk, MAX_GRADIENT_NORM, TrainEngine, TrainError, check_example};
+use hmmly_ml_audio::train::{
+    Chunk, LossScale, TrainEngine, TrainError, batch_weights, check_example, counted, update_factor,
+};
 use hmmly_ml_llm_ops::{AdamW, bias_corrections};
 
 use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
 use crate::kernels::{In, Kernels, Real, Step, Stored};
 use crate::layout::{BlockRanges, Ranges};
-use crate::precision::{Held, LossScale, held, storage};
+use crate::precision::{Held, held, storage};
 use crate::shape::partial_sums;
 
 /// The buffers only the backward pass needs, sized like [`Work`]'s.
@@ -318,6 +320,8 @@ struct Heads<R> {
 /// products reads its format (the second moment as its square root).
 pub struct CudaTrainer<'a> {
     held: Held<Core<'a, f32>, Core<'a, u16>>,
+    /// Not saved: a resumed run finds its scale again.
+    scale: LossScale,
 }
 
 /// The trainer itself, by what the card holds the numbers as.
@@ -336,8 +340,6 @@ struct Core<'a, R> {
     sums: CudaSlice<f32>,
     heads: Heads<R>,
     pass: Pass<R>,
-    /// Not saved: a resumed run finds its scale again.
-    scale: LossScale,
 }
 
 fn device(error: impl std::fmt::Display) -> TrainError {
@@ -404,7 +406,11 @@ impl<'a> CudaTrainer<'a> {
                 runtime, model, optimizer, kernels, dtype,
             )?))
         };
-        Ok(Self { held })
+        let fp16 = dtype == DType::F16 || matmul == Matmul::CublasF16;
+        Ok(Self {
+            held,
+            scale: LossScale::new(fp16),
+        })
     }
 
     /// The trained model.
@@ -435,7 +441,6 @@ impl<'a, R: Real> Core<'a, R> {
         };
         let sizes = Sizes::of(&model).map_err(device)?;
         let rows = sizes.positions.max(sizes.memory);
-        let scale = LossScale::new(dtype, kernels.choice());
         let build = || -> Result<_, ComputeError> {
             let wide = sizes.positions * sizes.hidden;
             let audio = sizes.positions - sizes.memory;
@@ -469,7 +474,6 @@ impl<'a, R: Real> Core<'a, R> {
         };
         let (pass, heads, weights, gradient, first, second, sums) = build().map_err(device)?;
         Ok(Self {
-            scale,
             runtime,
             ranges: Ranges::new(model.config()),
             model,
@@ -522,7 +526,14 @@ impl<'a, R: Real> Core<'a, R> {
 
     /// The loss of the chunk's outputs. With `learn`, also leaves the gradient
     /// at all `rows` outputs in `back.dy` and writes the heads' gradients.
-    fn loss(&mut self, chunk: &Chunk<'_>, rows: usize, learn: bool) -> Result<f32, ComputeError> {
+    fn loss(
+        &mut self,
+        chunk: &Chunk<'_>,
+        rows: usize,
+        weight: f32,
+        scale: f32,
+        learn: bool,
+    ) -> Result<f32, ComputeError> {
         let Sizes { hidden, .. } = self.pass.sizes;
         let example = chunk.example;
         let audio = example.labels.len();
@@ -538,12 +549,13 @@ impl<'a, R: Real> Core<'a, R> {
         // Each codebook's mean over the counted rows, and their mean.
         #[expect(clippy::cast_precision_loss, reason = "a chunk's few thousand frames")]
         let share = 1.0 / (counted * CODEBOOKS) as f32;
-        // The gradients are scaled with the loss, and back in `update`.
-        let scale = self.scale.get();
+        // The gradients are of the chunk's share of the batch's loss, scaled;
+        // `update_factor` takes the scale out again.
+        let factor = weight * scale;
         let weights: Vec<f32> = example
             .mask
             .iter()
-            .map(|&m| if m { share * scale } else { 0.0 })
+            .map(|&m| if m { share * factor } else { 0.0 })
             .collect();
         let heads = &mut self.heads;
         self.runtime
@@ -602,7 +614,7 @@ impl<'a, R: Real> Core<'a, R> {
                 audio * hidden,
             )?;
         }
-        Ok(loss / scale)
+        Ok(if factor > 0.0 { loss / factor } else { 0.0 })
     }
 
     /// The next state: from the memory outputs and the chunk's but the first,
@@ -683,12 +695,28 @@ impl<'a, R: Real> Core<'a, R> {
             .backward(&w, &input.as_view(), &mut self.gradient, range, memory)
     }
 
-    /// Clips the gradient and updates the weights, unless the loss is not
-    /// finite. `false`, with nothing changed, if the gradient is not.
-    fn update(&mut self, loss: f32, learning_rate: f32) -> Result<bool, TrainError> {
-        let kernels = &self.pass.kernels;
-        let scale = self.scale.get();
-        kernels
+    /// Fills the gradient buffer with the chunk's and returns its loss and
+    /// next state.
+    fn gradient(
+        &mut self,
+        chunk: &Chunk<'_>,
+        weight: f32,
+        scale: f32,
+    ) -> Result<(f32, Vec<f32>), TrainError> {
+        self.runtime.clear(&mut self.gradient).map_err(device)?;
+        let rows = self.forward(chunk).map_err(device)?;
+        let loss = self
+            .loss(chunk, rows, weight, scale, true)
+            .map_err(device)?;
+        let state = self.state(chunk, rows)?;
+        self.backward(chunk, rows).map_err(device)?;
+        Ok((loss, state))
+    }
+
+    /// The norm of the gradient buffer.
+    fn norm(&mut self) -> Result<f32, TrainError> {
+        self.pass
+            .kernels
             .squares(&self.gradient.as_view(), &mut self.sums.as_view_mut())
             .map_err(device)?;
         let sums = self.runtime.read(&self.sums.as_view()).map_err(device)?;
@@ -697,18 +725,17 @@ impl<'a, R: Real> Core<'a, R> {
             clippy::cast_possible_truncation,
             reason = "a norm in the gradient's type"
         )]
-        let norm = squares.sqrt() as f32 / scale;
-        if !loss.is_finite() {
-            return Err(TrainError::Diverged);
-        }
-        if !norm.is_finite() {
-            return Ok(false);
-        }
+        let norm = squares.sqrt() as f32;
+        Ok(norm)
+    }
+
+    /// Updates the weights with the gradient buffer times `factor`.
+    fn update(&mut self, factor: f32, learning_rate: f32) -> Result<(), TrainError> {
+        let kernels = &self.pass.kernels;
         let step = self.optimizer.step.saturating_add(1);
         let settings = Step {
             rate: learning_rate,
-            // The update also undoes the loss scale.
-            clip: (MAX_GRADIENT_NORM / (norm + 1e-6)).min(1.0) / scale,
+            clip: factor,
             correct: bias_corrections(step),
             number: step,
         };
@@ -731,38 +758,36 @@ impl<'a, R: Real> Core<'a, R> {
             .map_err(device)?;
         let current = R::load(self.pass.dtype, current);
         self.model.weights_mut()[embeddings].copy_from_slice(&current);
-        Ok(true)
+        Ok(())
     }
 }
 
-impl<R: Real> TrainEngine for Core<'_, R> {
-    fn step(
-        &mut self,
-        chunk: &Chunk<'_>,
-        learning_rate: f32,
-    ) -> Result<(f32, Vec<f32>), TrainError> {
-        check(chunk, self.model.config(), self.pass.sizes)?;
-        // Run again with a lower loss scale while the gradient overflows.
-        loop {
-            self.runtime.clear(&mut self.gradient).map_err(device)?;
-            let rows = self.forward(chunk).map_err(device)?;
-            let loss = self.loss(chunk, rows, true).map_err(device)?;
-            let state = self.state(chunk, rows)?;
-            self.backward(chunk, rows).map_err(device)?;
-            if self.update(loss, learning_rate)? {
-                self.scale.stepped();
-                return Ok((loss, state));
-            }
-            if !self.scale.lower() {
-                return Err(TrainError::Diverged);
-            }
-        }
-    }
+/// One step on one card.
+fn step_on<R: Real>(
+    core: &mut Core<'_, R>,
+    chunk: &Chunk<'_>,
+    weight: f32,
+    scale: &mut LossScale,
+    learning_rate: f32,
+) -> Result<(f32, Vec<f32>), TrainError> {
+    check(chunk, core.model.config(), core.pass.sizes)?;
+    scale.step(|scale| {
+        let (loss, state) = core.gradient(chunk, weight, scale)?;
+        let norm = core.norm()?;
+        let Some(factor) = update_factor([loss].into_iter(), norm, scale)? else {
+            return Ok(None);
+        };
+        core.update(factor, learning_rate)?;
+        Ok(Some((loss, state)))
+    })
+}
 
+impl<R: Real> Core<'_, R> {
     fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
         check(chunk, self.model.config(), self.pass.sizes)?;
         let rows = self.forward(chunk).map_err(device)?;
-        let loss = self.loss(chunk, rows, false).map_err(device)?;
+        let weight = if counted(chunk) > 0 { 1.0 } else { 0.0 };
+        let loss = self.loss(chunk, rows, weight, 1.0, false).map_err(device)?;
         if !loss.is_finite() {
             return Err(TrainError::Diverged);
         }
@@ -800,12 +825,23 @@ impl<R: Real> TrainEngine for Core<'_, R> {
 }
 
 impl TrainEngine for CudaTrainer<'_> {
-    fn step(
+    fn batch(&self) -> usize {
+        1
+    }
+
+    fn step_batch(
         &mut self,
-        chunk: &Chunk<'_>,
+        chunks: &[Chunk<'_>],
         learning_rate: f32,
-    ) -> Result<(f32, Vec<f32>), TrainError> {
-        held!(&mut self.held, core => core.step(chunk, learning_rate))
+    ) -> Result<Vec<(f32, Vec<f32>)>, TrainError> {
+        let weights = batch_weights(chunks)?;
+        let (&[weight], [chunk]) = (weights.as_slice(), chunks) else {
+            return Err(TrainError::Data("more chunks than cards"));
+        };
+        let scale = &mut self.scale;
+        let outcome =
+            held!(&mut self.held, core => step_on(core, chunk, weight, scale, learning_rate))?;
+        Ok(vec![outcome])
     }
 
     fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {

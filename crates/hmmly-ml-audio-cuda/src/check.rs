@@ -17,7 +17,7 @@ use hmmly_ml_audio::config::{
 };
 use hmmly_ml_audio::generate::{CpuEngine, Engine, GenerateOptions, generate, max_history};
 use hmmly_ml_audio::model::{BOS, Frame};
-use hmmly_ml_audio::train::{Chunk, CpuTrainer, Example, TrainEngine};
+use hmmly_ml_audio::train::{Chunk, CpuTrainer, Example, TrainEngine, TrainError};
 use hmmly_ml_llm_ops::Rng;
 
 use crate::{CudaEncodecDecoder, CudaEncodecEncoder, CudaEngine, CudaTrainer, Matmul};
@@ -330,6 +330,18 @@ fn chunk_of(example: &Example, history: usize, state: Option<Vec<f32>>) -> Chunk
     }
 }
 
+/// A step on a batch of one chunk: its loss and next state.
+fn one_step(
+    engine: &mut dyn TrainEngine,
+    chunk: &Chunk<'_>,
+) -> Result<(f32, Vec<f32>), TrainError> {
+    let outcomes = engine.step_batch(std::slice::from_ref(chunk), 1e-4)?;
+    outcomes
+        .into_iter()
+        .next()
+        .ok_or(TrainError::Data("an empty batch"))
+}
+
 /// Two training steps, the second with history and a state, and a loss
 /// without a step: losses, states, gradients (as the first moment) and
 /// weights.
@@ -348,8 +360,8 @@ fn compare_training(
     for history in [0, history] {
         let example = example(case.chunk, history);
         let chunk = chunk_of(&example, history, state);
-        let (loss, next) = cpu.step(&chunk, 1e-4)?;
-        let (other, other_next) = gpu.step(&chunk, 1e-4)?;
+        let (loss, next) = one_step(&mut cpu, &chunk)?;
+        let (other, other_next) = one_step(&mut gpu, &chunk)?;
         worst = worst.max(difference(&[loss], &[other], 1.0));
         worst = worst.max(difference(&next, &other_next, 1.0));
         let (model, optimizer) = cpu.snapshot()?;
@@ -379,7 +391,7 @@ fn training_speed(
     let chunk = chunk_of(&example, history, Some(state));
     let mut trainer = CudaTrainer::with_matmul(runtime, model, None, matmul)?;
     let started = Instant::now();
-    trainer.step(&chunk, 1e-4)?;
+    one_step(&mut trainer, &chunk)?;
     Ok(started.elapsed().as_secs_f64())
 }
 

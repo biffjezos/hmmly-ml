@@ -525,13 +525,6 @@ impl<R: Real> Kernels<R> {
         R::attention_backward(self, inputs, stats, gradients, shape)
     }
 
-    /// Who computes the matrix products.
-    pub(crate) fn choice(&self) -> Matmul {
-        self.cublas
-            .as_ref()
-            .map_or(Matmul::Kernel, |cublas| cublas.matmul)
-    }
-
     pub(crate) fn own_attention_backward(
         &self,
         inputs: [&In<'_, R>; 5],

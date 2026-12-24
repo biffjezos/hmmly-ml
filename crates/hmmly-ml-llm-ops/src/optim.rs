@@ -14,19 +14,33 @@ pub const ADAM_EPS: f32 = 1e-8;
 /// The decay of the weights per unit of learning rate.
 pub const ADAM_WEIGHT_DECAY: f32 = 0.01;
 
-/// Scales `gradient` so that its norm is at most `max_norm`, and returns the
-/// norm it had.
-pub fn clip_grad_norm(gradient: &mut [f32], max_norm: f32) -> f32 {
+/// What a gradient of norm `norm` is multiplied by so that its norm is at most
+/// `max_norm`: 1 for one short enough.
+#[must_use]
+pub fn clip_factor(norm: f32, max_norm: f32) -> f32 {
+    (max_norm / (norm + 1e-6)).min(1.0)
+}
+
+/// The norm of a gradient, summed in f64.
+#[must_use]
+pub fn grad_norm(gradient: &[f32]) -> f32 {
     let squares: f64 = gradient.iter().map(|&g| f64::from(g) * f64::from(g)).sum();
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a norm in the gradient's type"
     )]
     let norm = squares.sqrt() as f32;
-    let scale = max_norm / (norm + 1e-6);
-    if scale < 1.0 {
+    norm
+}
+
+/// Scales `gradient` so that its norm is at most `max_norm`, and returns the
+/// norm it had.
+pub fn clip_grad_norm(gradient: &mut [f32], max_norm: f32) -> f32 {
+    let norm = grad_norm(gradient);
+    let factor = clip_factor(norm, max_norm);
+    if factor < 1.0 {
         for g in gradient {
-            *g *= scale;
+            *g *= factor;
         }
     }
     norm
