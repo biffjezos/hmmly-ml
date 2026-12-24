@@ -8,8 +8,8 @@ use hmmly_compute::ComputeError;
 use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_audio::artifact::{ArtifactError, FullSongModel};
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
-use hmmly_ml_audio::model::{EOS, next_state};
-use hmmly_ml_audio::train::{Chunk, MAX_GRADIENT_NORM, TrainEngine, TrainError};
+use hmmly_ml_audio::model::next_state;
+use hmmly_ml_audio::train::{Chunk, MAX_GRADIENT_NORM, TrainEngine, TrainError, check_example};
 use hmmly_ml_llm_ops::{AdamW, bias_corrections};
 
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
@@ -331,24 +331,14 @@ fn device(error: impl std::fmt::Display) -> TrainError {
     TrainError::Other(error.to_string())
 }
 
-/// Refuses a chunk whose sizes or tokens the model cannot take; the kernels
-/// index rows of scores by the labels.
-fn check(chunk: &Chunk<'_>, sizes: Sizes) -> Result<(), TrainError> {
-    let example = chunk.example;
-    let rows = example.labels.len();
-    if rows < 2
-        || example.mask.len() != rows
-        || chunk.history.checked_add(rows) != Some(chunk.frames.len())
+/// Refuses a chunk the model or the buffers cannot take; the kernels index
+/// rows of scores by the labels.
+fn check(chunk: &Chunk<'_>, config: &GeneratorConfig, sizes: Sizes) -> Result<(), TrainError> {
+    check_example(chunk.example, config)?;
+    if chunk.history.checked_add(chunk.example.input.len()) != Some(chunk.frames.len())
         || chunk.frames.len() > sizes.positions - sizes.memory
     {
         return Err(TrainError::Data("chunk length"));
-    }
-    if chunk.frames.iter().flatten().any(|&id| id > EOS) {
-        return Err(TrainError::Data("input token"));
-    }
-    let mut counted = example.labels.iter().zip(&example.mask);
-    if counted.any(|(label, &m)| m && label.iter().any(|&id| usize::from(id) >= CODEBOOK_SIZE)) {
-        return Err(TrainError::Data("label"));
     }
     if chunk
         .state
@@ -678,7 +668,7 @@ impl TrainEngine for CudaTrainer<'_> {
         chunk: &Chunk<'_>,
         learning_rate: f32,
     ) -> Result<(f32, Vec<f32>), TrainError> {
-        check(chunk, self.pass.sizes)?;
+        check(chunk, self.model.config(), self.pass.sizes)?;
         self.runtime.clear(&mut self.gradient).map_err(device)?;
         let rows = self.forward(chunk).map_err(device)?;
         let loss = self.loss(chunk, rows, true).map_err(device)?;
@@ -689,7 +679,7 @@ impl TrainEngine for CudaTrainer<'_> {
     }
 
     fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
-        check(chunk, self.pass.sizes)?;
+        check(chunk, self.model.config(), self.pass.sizes)?;
         let rows = self.forward(chunk).map_err(device)?;
         let loss = self.loss(chunk, rows, false).map_err(device)?;
         if !loss.is_finite() {
