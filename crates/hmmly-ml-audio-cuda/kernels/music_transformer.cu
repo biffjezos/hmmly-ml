@@ -378,7 +378,8 @@ extern "C" __global__ void adamw(float* __restrict__ w, const float* __restrict_
 }
 
 // The bits of v rounded to the nearest 16-bit float (ties to even), or with
-// brain to the nearest bfloat16.
+// brain to the nearest bfloat16. CUDA's own __float2half and __float2bfloat16
+// are in headers that NVRTC finds only with the toolkit's include path.
 __device__ __forceinline__ unsigned short narrow(float v, int brain) {
     union { float f; unsigned u; } bits;
     bits.f = v;

@@ -7,8 +7,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream, CudaViewMut};
 use hmmly_compute::{ComputeDevice, ComputeError, DType};
-use hmmly_compute_cpu::{MatmulShape, Transpose};
-use hmmly_compute_cublas::{CublasGemm, Factors};
+use hmmly_compute_cublas::{CublasGemm, Factors, MatmulShape, Transpose};
 use hmmly_compute_cuda::CudaRuntime;
 
 /// Who computes the matrix products of the music Transformer. The sums are

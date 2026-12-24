@@ -29,8 +29,10 @@ use cudarc::driver::{
     CudaContext, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, DeviceSlice,
 };
 use hmmly_compute::ComputeError;
-use hmmly_compute_cpu::{MatmulShape, Transpose};
 use hmmly_compute_cuda::{CudaRuntime, guarded};
+
+/// The types of a product's arguments, the CPU reference's own.
+pub use hmmly_compute_cpu::{MatmulShape, Transpose};
 
 /// The option id of this provider in benchmark results.
 pub const OPTION_ID: &str = "cublas";

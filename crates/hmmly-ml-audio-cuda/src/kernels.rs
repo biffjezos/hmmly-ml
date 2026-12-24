@@ -6,8 +6,7 @@ use cudarc::driver::{
     CudaFunction, CudaStream, CudaView, CudaViewMut, LaunchArgs, LaunchConfig, PushKernelArg,
 };
 use hmmly_compute::ComputeError;
-use hmmly_compute_cpu::{MatmulShape, Transpose};
-use hmmly_compute_cublas::Factors;
+use hmmly_compute_cublas::{Factors, MatmulShape, Transpose};
 use hmmly_compute_cuda::{CudaRuntime, GpuClass, KernelSources, SourceFile};
 use hmmly_ml_audio::model::{EPS, ROPE_THETA};
 use hmmly_ml_llm_ops::{ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY};
@@ -43,6 +42,17 @@ pub(crate) enum Stored {
     Plain,
     /// `x[inner, rows]^T * w[inner, cols]`: the gradient of a layer's matrix.
     Gradient,
+}
+
+impl Stored {
+    /// Whether `x` and `w` are stored as the transpose of the factor they are.
+    fn transposes(self) -> [Transpose; 2] {
+        match self {
+            Self::Layer => [Transpose::No, Transpose::Yes],
+            Self::Plain => [Transpose::No, Transpose::No],
+            Self::Gradient => [Transpose::Yes, Transpose::No],
+        }
+    }
 }
 
 /// The settings of one optimizer step.
@@ -137,11 +147,9 @@ impl Kernels {
             return self.cublas_matmul(cublas, x, w, y, shape, stored);
         }
         let mut call = self.stream.launch_builder(&self.matmul);
-        let (ta, tb): (i32, i32) = match stored {
-            Stored::Layer => (0, 1),
-            Stored::Plain => (0, 0),
-            Stored::Gradient => (1, 0),
-        };
+        let [ta, tb] = stored
+            .transposes()
+            .map(|op| i32::from(op == Transpose::Yes));
         call.arg(x);
         call.arg(w);
         call.arg(y);
@@ -165,11 +173,7 @@ impl Kernels {
         stored: Stored,
     ) -> Result<(), ComputeError> {
         let lens = [rows * inner, inner * cols];
-        let ops = match stored {
-            Stored::Layer => [Transpose::No, Transpose::Yes],
-            Stored::Plain => [Transpose::No, Transpose::No],
-            Stored::Gradient => [Transpose::Yes, Transpose::No],
-        };
+        let ops = stored.transposes();
         let shape = MatmulShape { rows, inner, cols };
         let mut y = y.slice_mut(0..rows * cols);
         if !cublas.matmul.is_half() {
