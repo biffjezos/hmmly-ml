@@ -20,6 +20,13 @@ pub(crate) const REDUCE: SourceFile = SourceFile {
     text: include_str!("../kernels/reduce.cuh"),
 };
 
+/// The stored number type of the kernels that include it; `f32` as compiled
+/// here.
+const REAL: SourceFile = SourceFile {
+    name: "real.cuh",
+    text: include_str!("../kernels/real.cuh"),
+};
+
 const SOURCES: KernelSources = KernelSources {
     entries: &[(
         GpuClass::Pascal,
@@ -29,7 +36,7 @@ const SOURCES: KernelSources = KernelSources {
         },
     )],
     options: &[],
-    headers: &[REDUCE],
+    headers: &[REAL, REDUCE],
 };
 
 pub(crate) type In<'a> = CudaView<'a, f32>;
