@@ -20,13 +20,15 @@ use hmmly_ml_audio::model::{BOS, Frame};
 use hmmly_ml_audio::train::{Chunk, CpuTrainer, Example, TrainEngine};
 use hmmly_ml_llm_ops::Rng;
 
-use crate::{CudaEncodecDecoder, CudaEncodecEncoder, CudaEngine, CudaTrainer};
+use crate::{CudaEncodecDecoder, CudaEncodecEncoder, CudaEngine, CudaTrainer, Matmul};
 
 /// What one comparison with the CPU reference found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaseReport {
     /// Which model.
     pub name: &'static str,
+    /// Who computed the matrix products.
+    pub matmul: Matmul,
     /// The largest difference, relative to the largest reference value.
     pub difference: f32,
     /// Whether the difference is within the tolerance.
@@ -44,12 +46,16 @@ pub struct CardReport {
     pub class: Option<&'static str>,
     /// Total memory in bytes.
     pub memory_bytes: Option<u64>,
+    /// The choices of matrix products the card offers.
+    pub matmuls: Vec<Matmul>,
     /// The comparisons that ran.
     pub cases: Vec<CaseReport>,
     /// Frames generated per second with the default preset.
     pub frames_per_second: Option<f64>,
     /// Seconds for one training step on a full chunk with the default preset.
     pub seconds_per_step: Option<f64>,
+    /// The speeds with each cuBLAS choice the card offers.
+    pub cublas_speeds: Vec<CublasSpeed>,
     /// Seconds to encode one second of audio with `EnCodec`.
     pub encode_seconds: Option<f64>,
     /// Seconds to decode one second of audio with `EnCodec`.
@@ -63,13 +69,25 @@ impl CardReport {
     #[must_use]
     pub fn passed(&self) -> bool {
         self.error.is_none()
-            && self.cases.len() == COMPARISONS
+            && self.cases.len() == 2 * CASES.len() * self.matmuls.len() + CODEC_COMPARISONS
+            && self.cublas_speeds.len() + 1 == self.matmuls.len()
             && self.cases.iter().all(|case| case.passed)
             && self.frames_per_second.is_some()
             && self.seconds_per_step.is_some()
             && self.encode_seconds.is_some()
             && self.decode_seconds.is_some()
     }
+}
+
+/// The speeds of the default preset with one cuBLAS choice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CublasSpeed {
+    /// Who computed the matrix products.
+    pub matmul: Matmul,
+    /// Frames generated per second.
+    pub frames_per_second: f64,
+    /// Seconds for one training step on a full chunk.
+    pub seconds_per_step: f64,
 }
 
 /// The check of all installed cards.
@@ -132,11 +150,15 @@ const CASES: [Case; 3] = [
     },
 ];
 
-/// Every case's inference and training, and `EnCodec`'s encoder and decoder.
-const COMPARISONS: usize = 2 * CASES.len() + 2;
+/// `EnCodec`'s encoder and decoder, compared once, in fp32.
+const CODEC_COMPARISONS: usize = 2;
 
 /// Largest allowed difference, relative to the largest reference value.
 const TOLERANCE: f32 = 1e-3;
+
+/// The same with TF32 and half matrix products, whose factors keep three or
+/// four digits.
+const COARSE_TOLERANCE: f32 = 3e-2;
 
 struct Case {
     name: &'static str,
@@ -212,10 +234,14 @@ fn difference(reference: &[f32], other: &[f32], floor: f32) -> f32 {
 }
 
 /// Two chunks, the second with a state, then a few single frames with scores.
-fn compare(runtime: &CudaRuntime, case: &Case) -> Result<f32, Box<dyn std::error::Error>> {
+fn compare(
+    runtime: &CudaRuntime,
+    case: &Case,
+    matmul: Matmul,
+) -> Result<f32, Box<dyn std::error::Error>> {
     let model = model(case)?;
     let mut cpu = CpuEngine::new(&model);
-    let mut gpu = CudaEngine::new(runtime, &model)?;
+    let mut gpu = CudaEngine::with_matmul(runtime, &model, matmul)?;
     let mut frames: Vec<Frame> = (0..max_history(model.config())).map(frame).collect();
     frames.push([BOS; CODEBOOKS]);
 
@@ -274,11 +300,15 @@ fn chunk_of(example: &Example, history: usize, state: Option<Vec<f32>>) -> Chunk
 /// Two training steps, the second with history and a state, and a loss
 /// without a step: losses, states, gradients (as the first moment) and
 /// weights.
-fn compare_training(runtime: &CudaRuntime, case: &Case) -> Result<f32, Box<dyn std::error::Error>> {
+fn compare_training(
+    runtime: &CudaRuntime,
+    case: &Case,
+    matmul: Matmul,
+) -> Result<f32, Box<dyn std::error::Error>> {
     let model = model(case)?;
     let history = max_history(model.config());
     let mut cpu = CpuTrainer::new(model.clone(), None)?;
-    let mut gpu = CudaTrainer::new(runtime, model, None)?;
+    let mut gpu = CudaTrainer::with_matmul(runtime, model, None, matmul)?;
     let mut worst = 0.0f32;
     let mut state = None;
     for history in [0, history] {
@@ -303,13 +333,17 @@ fn compare_training(runtime: &CudaRuntime, case: &Case) -> Result<f32, Box<dyn s
 
 /// Seconds for one training step of `case`'s model on a full chunk after a
 /// full history, the longest there is.
-fn training_speed(runtime: &CudaRuntime, case: &Case) -> Result<f64, Box<dyn std::error::Error>> {
+fn training_speed(
+    runtime: &CudaRuntime,
+    case: &Case,
+    matmul: Matmul,
+) -> Result<f64, Box<dyn std::error::Error>> {
     let model = model(case)?;
     let history = max_history(model.config());
     let state = vec![1.0; case.memory * case.hidden];
     let example = example(case.chunk, history);
     let chunk = chunk_of(&example, history, Some(state));
-    let mut trainer = CudaTrainer::new(runtime, model, None)?;
+    let mut trainer = CudaTrainer::with_matmul(runtime, model, None, matmul)?;
     let started = Instant::now();
     trainer.step(&chunk, 1e-4)?;
     Ok(started.elapsed().as_secs_f64())
@@ -332,11 +366,12 @@ const SPEED: Case = Case {
 /// `None` if cancelled.
 fn speed(
     runtime: &CudaRuntime,
+    matmul: Matmul,
     cancel: &AtomicBool,
     log: &mut dyn FnMut(&str),
 ) -> Result<Option<f64>, Box<dyn std::error::Error>> {
     let model = model(&SPEED)?;
-    let mut engine = CudaEngine::new(runtime, &model)?;
+    let mut engine = CudaEngine::with_matmul(runtime, &model, matmul)?;
     let options = GenerateOptions {
         seconds: 8,
         temperature: 1.0,
@@ -362,14 +397,26 @@ fn speed(
 }
 
 /// Logs one comparison and adds it to `card`.
-fn record(card: &mut CardReport, log: &mut dyn FnMut(&str), name: &'static str, difference: f32) {
-    let passed = difference <= TOLERANCE;
+fn record(
+    card: &mut CardReport,
+    log: &mut dyn FnMut(&str),
+    name: &'static str,
+    matmul: Matmul,
+    difference: f32,
+) {
+    let tolerance = match matmul {
+        Matmul::Kernel | Matmul::CublasF32 => TOLERANCE,
+        Matmul::CublasTf32 | Matmul::CublasF16 | Matmul::CublasBf16 => COARSE_TOLERANCE,
+    };
+    let passed = difference <= tolerance;
     log(&format!(
-        "{name}: {} (largest difference {difference:e})",
+        "{name}, {}: {} (largest difference {difference:e})",
+        matmul.name(),
         if passed { "PASS" } else { "FAIL" }
     ));
     card.cases.push(CaseReport {
         name,
+        matmul,
         difference,
         passed,
     });
@@ -396,7 +443,7 @@ fn check_codec(
     let encode = started.elapsed().as_secs_f64();
     let floor = f32::MIN_POSITIVE;
     let worst = difference(&reference.data, &other.data, floor);
-    record(card, log, "EnCodec encoder", worst);
+    record(card, log, "EnCodec encoder", Matmul::Kernel, worst);
 
     let frames: Vec<Frame> = (0..SEGMENT_FRAMES).map(frame).collect();
     let decoder = EncodecDecoder::random(2)?;
@@ -406,7 +453,7 @@ fn check_codec(
     let [other_left, other_right] = device.decode_segment(&frames)?;
     let decode = started.elapsed().as_secs_f64();
     let worst = difference(&left, &other_left, floor).max(difference(&right, &other_right, floor));
-    record(card, log, "EnCodec decoder", worst);
+    record(card, log, "EnCodec decoder", Matmul::Kernel, worst);
 
     log(&format!(
         "EnCodec speed: 1 s of audio encodes in {encode:.2} s and decodes in {decode:.2} s"
@@ -430,22 +477,29 @@ fn check_card(
     let memory = card
         .memory_bytes
         .map_or_else(|| "unknown".to_owned(), |b| format!("{} MiB", b >> 20));
+    let class = runtime.class()?.name();
+    card.class = Some(class);
     log(&format!(
-        "device {}: {} (sm_{major}{minor}, memory {memory})",
+        "device {}: {} (sm_{major}{minor}, class {class}, memory {memory})",
         card.ordinal, card.name
     ));
-    card.class = Some(runtime.class()?.name());
-    for case in &CASES {
-        for (name, training) in [(case.name, false), (case.training, true)] {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(());
+    card.matmuls = Matmul::available(&runtime)?;
+    if card.matmuls == [Matmul::Kernel] {
+        log("cuBLAS is not installed: only the own kernel is checked");
+    }
+    for matmul in card.matmuls.clone() {
+        for case in &CASES {
+            for (name, training) in [(case.name, false), (case.training, true)] {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let difference = if training {
+                    compare_training(&runtime, case, matmul)?
+                } else {
+                    compare(&runtime, case, matmul)?
+                };
+                record(card, log, name, matmul, difference);
             }
-            let difference = if training {
-                compare_training(&runtime, case)?
-            } else {
-                compare(&runtime, case)?
-            };
-            record(card, log, name, difference);
         }
     }
     if cancel.load(Ordering::Relaxed) {
@@ -458,16 +512,31 @@ fn check_card(
     log(&format!(
         "speed: 12 layers, width 768, context 4500 (real time needs {FRAME_RATE} frames/s)"
     ));
-    card.frames_per_second = speed(&runtime, cancel, log)?;
-    if let Some(speed) = card.frames_per_second {
-        log(&format!("speed: {speed:.0} frames/s"));
+    for matmul in card.matmuls.clone() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let name = matmul.name();
+        let Some(frames) = speed(&runtime, matmul, cancel, log)? else {
+            return Ok(());
+        };
+        log(&format!("speed, {name}: {frames:.0} frames/s"));
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let seconds = training_speed(&runtime, &SPEED, matmul)?;
+        log(&format!("training speed, {name}: {seconds:.1} s per step"));
+        if matmul == Matmul::Kernel {
+            card.frames_per_second = Some(frames);
+            card.seconds_per_step = Some(seconds);
+        } else {
+            card.cublas_speeds.push(CublasSpeed {
+                matmul,
+                frames_per_second: frames,
+                seconds_per_step: seconds,
+            });
+        }
     }
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    let seconds = training_speed(&runtime, &SPEED)?;
-    log(&format!("training speed: {seconds:.1} s per step"));
-    card.seconds_per_step = Some(seconds);
     Ok(())
 }
 
@@ -519,11 +588,13 @@ mod tests {
     fn only_a_complete_check_of_some_card_passes() {
         let case = |passed| CaseReport {
             name: "c",
+            matmul: Matmul::Kernel,
             difference: 0.0,
             passed,
         };
         let card = CardReport {
-            cases: vec![case(true); COMPARISONS],
+            matmuls: vec![Matmul::Kernel],
+            cases: vec![case(true); 2 * CASES.len() + CODEC_COMPARISONS],
             frames_per_second: Some(1.0),
             seconds_per_step: Some(1.0),
             encode_seconds: Some(1.0),
@@ -542,6 +613,18 @@ mod tests {
         let mut unfinished = card.clone();
         unfinished.cases.pop();
         assert!(!report(unfinished).passed());
+        // A card with cuBLAS needs its comparisons and speeds too.
+        let mut half = card.clone();
+        half.matmuls.push(Matmul::CublasF16);
+        assert!(!report(half.clone()).passed());
+        half.cases.extend(vec![case(true); 2 * CASES.len()]);
+        assert!(!report(half.clone()).passed());
+        half.cublas_speeds.push(CublasSpeed {
+            matmul: Matmul::CublasF16,
+            frames_per_second: 1.0,
+            seconds_per_step: 1.0,
+        });
+        assert!(report(half).passed());
         let mut cancelled = report(card);
         cancelled.cancelled = true;
         assert!(!cancelled.passed());

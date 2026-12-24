@@ -6,10 +6,12 @@ use cudarc::driver::{
     CudaFunction, CudaStream, CudaView, CudaViewMut, LaunchArgs, LaunchConfig, PushKernelArg,
 };
 use hmmly_compute::ComputeError;
+use hmmly_compute_cublas::{Factors, MatmulShape, Transpose};
 use hmmly_compute_cuda::{CudaRuntime, GpuClass, KernelSources, SourceFile};
 use hmmly_ml_audio::model::{EPS, ROPE_THETA};
 use hmmly_ml_llm_ops::{ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY};
 
+use crate::precision::{Cublas, Matmul};
 use crate::shape::{self, BadShape, Grid};
 
 const SOURCES: KernelSources = KernelSources {
@@ -42,6 +44,17 @@ pub(crate) enum Stored {
     Gradient,
 }
 
+impl Stored {
+    /// Whether `x` and `w` are stored as the transpose of the factor they are.
+    fn transposes(self) -> [Transpose; 2] {
+        match self {
+            Self::Layer => [Transpose::No, Transpose::Yes],
+            Self::Plain => [Transpose::No, Transpose::No],
+            Self::Gradient => [Transpose::Yes, Transpose::No],
+        }
+    }
+}
+
 /// The settings of one optimizer step.
 #[derive(Clone, Copy)]
 pub(crate) struct Step {
@@ -68,6 +81,9 @@ pub(crate) struct Kernels {
     cross_entropy: CudaFunction,
     squares: CudaFunction,
     adamw: CudaFunction,
+    to_half: CudaFunction,
+    scale: CudaFunction,
+    cublas: Option<Cublas>,
 }
 
 impl Kernels {
@@ -94,7 +110,25 @@ impl Kernels {
             cross_entropy: load("cross_entropy")?,
             squares: load("squares")?,
             adamw: load("adamw")?,
+            to_half: load("to_half")?,
+            scale: load("scale")?,
+            cublas: None,
         })
+    }
+
+    /// The kernels with their matrix products computed as `matmul` says.
+    pub(crate) fn with_matmul(runtime: &CudaRuntime, matmul: Matmul) -> Result<Self, ComputeError> {
+        Ok(Self {
+            cublas: Cublas::new(runtime, matmul)?,
+            ..Self::load(runtime)?
+        })
+    }
+
+    /// Who computes the matrix products.
+    pub(crate) fn choice(&self) -> Matmul {
+        self.cublas
+            .as_ref()
+            .map_or(Matmul::Kernel, |cublas| cublas.matmul)
     }
 
     pub(crate) fn matmul(
@@ -108,12 +142,14 @@ impl Kernels {
         let lens = [x.len(), w.len(), y.len()];
         let (grid, [rows, inner, cols]) =
             shape::matmul(lens, rows, inner, cols).map_err(refused)?;
+        if let Some(cublas) = &self.cublas {
+            let shape = [rows, inner, cols].map(|n| usize::try_from(n).unwrap_or(0));
+            return self.cublas_matmul(cublas, x, w, y, shape, stored);
+        }
         let mut call = self.stream.launch_builder(&self.matmul);
-        let (ta, tb): (i32, i32) = match stored {
-            Stored::Layer => (0, 1),
-            Stored::Plain => (0, 0),
-            Stored::Gradient => (1, 0),
-        };
+        let [ta, tb] = stored
+            .transposes()
+            .map(|op| i32::from(op == Transpose::Yes));
         call.arg(x);
         call.arg(w);
         call.arg(y);
@@ -122,6 +158,57 @@ impl Kernels {
         call.arg(&cols);
         call.arg(&ta);
         call.arg(&tb);
+        launch(&mut call, grid)
+    }
+
+    /// The same product through cuBLAS, which wants buffers of exactly the
+    /// product's sizes and, in the half formats, copies of the factors.
+    fn cublas_matmul(
+        &self,
+        cublas: &Cublas,
+        x: &In<'_>,
+        w: &In<'_>,
+        y: &mut Out<'_>,
+        [rows, inner, cols]: [usize; 3],
+        stored: Stored,
+    ) -> Result<(), ComputeError> {
+        let lens = [rows * inner, inner * cols];
+        let ops = stored.transposes();
+        let shape = MatmulShape { rows, inner, cols };
+        let mut y = y.slice_mut(0..rows * cols);
+        if !cublas.matmul.is_half() {
+            let (x, w) = (x.slice(0..lens[0]), w.slice(0..lens[1]));
+            let factors = if cublas.matmul == Matmul::CublasTf32 {
+                Factors::Tf32(x, w)
+            } else {
+                Factors::F32(x, w)
+            };
+            return cublas.gemm.multiply(factors, ops, shape, &mut y);
+        }
+        let mut halves = cublas.halves(lens)?;
+        let brain = i32::from(cublas.matmul == Matmul::CublasBf16);
+        for ((from, to), len) in [x, w].into_iter().zip(halves.iter_mut()).zip(lens) {
+            let (grid, len) = shape::elementwise(&[from.len(), to.len()], len).map_err(refused)?;
+            let mut call = self.stream.launch_builder(&self.to_half);
+            call.arg(from);
+            call.arg(to);
+            call.arg(&len).arg(&brain);
+            launch(&mut call, grid)?;
+        }
+        cublas.multiply_halves(&halves, lens, ops, shape, &mut y)
+    }
+
+    /// `y[..len] *= factor`
+    pub(crate) fn scale(
+        &self,
+        y: &mut Out<'_>,
+        len: usize,
+        factor: f32,
+    ) -> Result<(), ComputeError> {
+        let (grid, len) = shape::elementwise(&[y.len()], len).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.scale);
+        call.arg(y);
+        call.arg(&len).arg(&factor);
         launch(&mut call, grid)
     }
 

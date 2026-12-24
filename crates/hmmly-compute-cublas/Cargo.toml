@@ -1,6 +1,6 @@
 [package]
 name = "hmmly-compute-cublas"
-description = "cuBLAS single-precision matrix product for a hmmly CUDA device; an optional provider chosen from benchmark results."
+description = "cuBLAS matrix product (fp32, fp16, bf16) for a hmmly CUDA device; an optional provider chosen from benchmark results."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

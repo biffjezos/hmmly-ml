@@ -12,6 +12,7 @@ use hmmly_ml_audio::model::next_state;
 use hmmly_ml_audio::train::{Chunk, MAX_GRADIENT_NORM, TrainEngine, TrainError, check_example};
 use hmmly_ml_llm_ops::{AdamW, bias_corrections};
 
+use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
 use crate::kernels::{In, Kernels, Step, Stored};
 use crate::layout::{BlockRanges, Ranges};
@@ -363,6 +364,21 @@ impl<'a> CudaTrainer<'a> {
         model: MusicTransformer,
         optimizer: Option<AdamW>,
     ) -> Result<Self, TrainError> {
+        Self::with_matmul(runtime, model, optimizer, Matmul::Kernel)
+    }
+
+    /// [`Self::new`] with the matrix products computed as `matmul` says. The weights,
+    /// gradients and optimizer state stay f32, so a run may resume in another.
+    ///
+    /// # Errors
+    /// As [`Self::new`], and if the card or the machine lacks that
+    /// choice.
+    pub fn with_matmul(
+        runtime: &'a CudaRuntime,
+        model: MusicTransformer,
+        optimizer: Option<AdamW>,
+        matmul: Matmul,
+    ) -> Result<Self, TrainError> {
         let count = model.weights().len();
         let optimizer = match optimizer {
             Some(state) if state.first.len() != count || state.second.len() != count => {
@@ -377,7 +393,7 @@ impl<'a> CudaTrainer<'a> {
             let wide = sizes.positions * sizes.hidden;
             let audio = sizes.positions - sizes.memory;
             let pass = Pass {
-                kernels: Kernels::load(runtime)?,
+                kernels: Kernels::with_matmul(runtime, matmul)?,
                 sizes,
                 cache: BlockCache::new(runtime, rows * sizes.hidden)?,
                 work: Work::new(runtime, sizes)?,
@@ -480,10 +496,12 @@ impl<'a> CudaTrainer<'a> {
         // Each codebook's mean over the counted rows, and their mean.
         #[expect(clippy::cast_precision_loss, reason = "a chunk's few thousand frames")]
         let share = 1.0 / (counted * CODEBOOKS) as f32;
+        // The gradients are scaled with the loss, and back in `backward`.
+        let scale = self.pass.kernels.choice().loss_scale();
         let weights: Vec<f32> = example
             .mask
             .iter()
-            .map(|&m| if m { share } else { 0.0 })
+            .map(|&m| if m { share * scale } else { 0.0 })
             .collect();
         let heads = &mut self.heads;
         self.runtime
@@ -542,7 +560,7 @@ impl<'a> CudaTrainer<'a> {
                 audio * hidden,
             )?;
         }
-        Ok(loss)
+        Ok(loss / scale)
     }
 
     /// The next state: from the memory outputs and the chunk's but the first,
@@ -674,6 +692,15 @@ impl TrainEngine for CudaTrainer<'_> {
         let loss = self.loss(chunk, rows, true).map_err(device)?;
         let state = self.state(chunk, rows)?;
         self.backward(chunk, rows).map_err(device)?;
+        let scale = self.pass.kernels.choice().loss_scale();
+        if scale > 1.0 {
+            let mut gradient = self.gradient.as_view_mut();
+            let len = gradient.len();
+            self.pass
+                .kernels
+                .scale(&mut gradient, len, scale.recip())
+                .map_err(device)?;
+        }
         self.update(loss, learning_rate)?;
         Ok((loss, state))
     }

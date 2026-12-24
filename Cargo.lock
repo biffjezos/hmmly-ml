@@ -504,6 +504,7 @@ dependencies = [
  "cudarc",
  "hmmly-audio",
  "hmmly-compute",
+ "hmmly-compute-cublas",
  "hmmly-compute-cuda",
  "hmmly-ml-audio",
  "hmmly-ml-llm-ops",

@@ -9,6 +9,7 @@ use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS};
 use hmmly_ml_audio::generate::{Engine, GenerateError, max_history};
 use hmmly_ml_audio::model::Frame;
 
+use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
 use crate::kernels::{Kernels, Stored};
 use crate::layout::Ranges;
@@ -70,6 +71,19 @@ impl<'a> CudaEngine<'a> {
         runtime: &'a CudaRuntime,
         model: &'a MusicTransformer,
     ) -> Result<Self, ComputeError> {
+        Self::with_matmul(runtime, model, Matmul::Kernel)
+    }
+
+    /// [`Self::new`] with the matrix products computed as `matmul` says.
+    ///
+    /// # Errors
+    /// As [`Self::new`], and [`ComputeError::Unsupported`] if the card or the
+    /// machine lacks that choice.
+    pub fn with_matmul(
+        runtime: &'a CudaRuntime,
+        model: &'a MusicTransformer,
+        matmul: Matmul,
+    ) -> Result<Self, ComputeError> {
         let sizes = Sizes::of(model)?;
         let caches = (0..model.config().layers)
             .map(|_| BlockCache::new(runtime, sizes.positions * sizes.hidden))
@@ -77,7 +91,7 @@ impl<'a> CudaEngine<'a> {
         Ok(Self {
             model,
             runtime,
-            kernels: Kernels::load(runtime)?,
+            kernels: Kernels::with_matmul(runtime, matmul)?,
             sizes,
             ranges: Ranges::new(model.config()),
             weights: runtime.upload(model.weights())?,

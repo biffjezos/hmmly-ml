@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 hmmly-compute.workspace = true
+hmmly-compute-cublas.workspace = true
 hmmly-compute-cuda.workspace = true
 hmmly-ml-audio = { path = "../hmmly-ml-audio" }
 hmmly-ml-llm-ops = { path = "../hmmly-ml-llm-ops" }
