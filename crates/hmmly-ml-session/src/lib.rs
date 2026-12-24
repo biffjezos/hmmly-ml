@@ -656,6 +656,24 @@ pub trait ArtifactStore: Send + Sync {
 
     /// Opens a stored artifact; a missing one is [`SessionError::NotFound`].
     fn open(&self, id: &ArtifactId, version: u32) -> Result<ArtifactContent>;
+
+    /// Every stored version of the artifacts whose id starts with `prefix`,
+    /// ordered by id and version.
+    fn list(&self, prefix: &str) -> Result<Vec<ArtifactEntry>>;
+
+    /// Removes every version of artifact `id`, and the bytes no other
+    /// artifact shares; an unknown id is [`SessionError::NotFound`]. A
+    /// reader opened before keeps its content.
+    fn delete(&self, id: &ArtifactId) -> Result<()>;
+}
+
+/// One stored version of an artifact, as [`ArtifactStore::list`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactEntry {
+    /// The artifact's id and version, and the hash of its bytes.
+    pub reference: ArtifactRef,
+    /// The size in bytes.
+    pub size: u64,
 }
 
 /// An artifact being written. Dropping it without [`ArtifactWriter::commit`]

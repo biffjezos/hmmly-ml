@@ -51,7 +51,7 @@ use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_T
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use futures_util::{StreamExt, stream};
 use hmmly_ml_artifact::content_hash;
 use hmmly_ml_session::{
@@ -332,6 +332,8 @@ pub fn router(services: Services, config: Config) -> Result<Router, ConfigError>
         .route("/v1/worker/jobs/{job}/lease", post(worker_lease))
         .route("/v1/worker/jobs/{job}/actions", post(worker_action))
         .route("/v1/worker/jobs/{job}/progress", post(worker_progress))
+        .route("/v1/artifacts", get(list_artifacts))
+        .route("/v1/artifacts/{id}", delete(delete_artifact))
         .route(
             "/v1/artifacts/{id}/{version}",
             put(put_artifact).get(get_artifact),
@@ -802,6 +804,50 @@ async fn fetch_artifact(state: &AppState, key: ArtifactId, version: u32) -> ApiR
         .into_response())
 }
 
+#[derive(Serialize)]
+struct ListedArtifact {
+    id: String,
+    version: u32,
+    size: u64,
+    content_hash: String,
+}
+
+#[derive(Serialize)]
+struct Artifacts {
+    artifacts: Vec<ListedArtifact>,
+}
+
+/// The user's own artifacts, those their workers wrote included.
+async fn list_artifacts(
+    State(state): State<AppState>,
+    axum::Extension(principal): axum::Extension<Principal>,
+) -> ApiResult<Json<Artifacts>> {
+    let prefix = scope(user(&principal)?, "");
+    let store = state.services.artifacts.clone();
+    let artifacts = blocking(move || store.list(&prefix))
+        .await?
+        .into_iter()
+        .map(|entry| ListedArtifact {
+            id: unscope(entry.reference.id.as_str()).to_owned(),
+            version: entry.reference.version,
+            size: entry.size,
+            content_hash: entry.reference.content_hash,
+        })
+        .collect();
+    Ok(Json(Artifacts { artifacts }))
+}
+
+async fn delete_artifact(
+    State(state): State<AppState>,
+    axum::Extension(principal): axum::Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let key = user_artifact_key(&principal, &id)?;
+    let store = state.services.artifacts.clone();
+    blocking(move || store.delete(&key)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn put_artifact(
     State(state): State<AppState>,
     axum::Extension(principal): axum::Extension<Principal>,
@@ -851,7 +897,9 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use hmmly_ml_artifact::content_hash;
-    use hmmly_ml_session::{ArtifactContent, ArtifactRef, ArtifactWriter, MemoryStore};
+    use hmmly_ml_session::{
+        ArtifactContent, ArtifactEntry, ArtifactRef, ArtifactWriter, MemoryStore,
+    };
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -931,6 +979,38 @@ mod tests {
                 version,
                 bytes: Vec::new(),
             }))
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<ArtifactEntry>, SessionError> {
+            let items = self.items.lock().unwrap();
+            let mut entries: Vec<_> = items
+                .iter()
+                .filter(|((id, _), _)| id.starts_with(prefix))
+                .map(|((id, version), bytes)| ArtifactEntry {
+                    reference: ArtifactRef {
+                        id: ArtifactId::parse(id).unwrap(),
+                        version: *version,
+                        content_hash: content_hash(bytes),
+                    },
+                    size: u64::try_from(bytes.len()).unwrap(),
+                })
+                .collect();
+            entries.sort_by(|a, b| {
+                let key =
+                    |e: &ArtifactEntry| (e.reference.id.as_str().to_owned(), e.reference.version);
+                key(a).cmp(&key(b))
+            });
+            Ok(entries)
+        }
+
+        fn delete(&self, id: &ArtifactId) -> Result<(), SessionError> {
+            let mut items = self.items.lock().unwrap();
+            let before = items.len();
+            items.retain(|(stored, _), _| stored != id.as_str());
+            if items.len() == before {
+                return Err(SessionError::NotFound);
+            }
+            Ok(())
         }
 
         fn open(&self, id: &ArtifactId, version: u32) -> Result<ArtifactContent, SessionError> {
@@ -1091,6 +1171,49 @@ mod tests {
         );
         let missing = call(&h, "GET", "/v1/artifacts/pieces/1", "alice-token", None).await;
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn listing_and_deleting_never_reach_another_owner() {
+        let h = harness();
+        for (who, id, bytes) in [
+            ("alice-token", "model", &b"weights"[..]),
+            ("alice-token", "other", b"o"),
+            ("bob-token", "model", b"bobs"),
+        ] {
+            let up = upload(&h, &format!("/v1/artifacts/{id}/1"), who, bytes.to_vec()).await;
+            assert_eq!(up.status, StatusCode::CREATED);
+        }
+        let list = call(&h, "GET", "/v1/artifacts", "alice-token", None).await;
+        assert_eq!(
+            list.json(),
+            json!({"artifacts": [
+                {"id": "model", "version": 1, "size": 7,
+                 "content_hash": content_hash(b"weights")},
+                {"id": "other", "version": 1, "size": 1,
+                 "content_hash": content_hash(b"o")},
+            ]})
+        );
+
+        // Bob has no "other", and cannot name Alice's by its stored id.
+        let stored = scope("alice", "other");
+        for id in ["other", &stored] {
+            let uri = format!("/v1/artifacts/{id}");
+            let gone = call(&h, "DELETE", &uri, "bob-token", None).await;
+            assert_eq!(gone.status, StatusCode::NOT_FOUND);
+        }
+        let gone = call(&h, "DELETE", "/v1/artifacts/model", "bob-token", None).await;
+        assert_eq!(gone.status, StatusCode::NO_CONTENT);
+        let mine = call(&h, "GET", "/v1/artifacts/model/1", "alice-token", None).await;
+        assert_eq!(mine.body, b"weights");
+
+        // Neither a service nor an anonymous caller lists or deletes.
+        for (method, uri) in [("GET", "/v1/artifacts"), ("DELETE", "/v1/artifacts/model")] {
+            let service = call(&h, method, uri, "w1-token", None).await;
+            assert_eq!(service.status, StatusCode::FORBIDDEN);
+            let nobody = call(&h, method, uri, "", None).await;
+            assert_eq!(nobody.status, StatusCode::UNAUTHORIZED);
+        }
     }
 
     /// A worker's artifact request on `job` (a stored job key). `lease` is

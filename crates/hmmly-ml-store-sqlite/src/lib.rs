@@ -38,8 +38,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use hmmly_ml_artifact::ContentHasher;
 use hmmly_ml_session::{
-    ArtifactContent, ArtifactId, ArtifactRef, ArtifactStore, ArtifactWriter, Event, EventKind, Job,
-    JobId, JobState, SessionError, SessionId, SessionStore,
+    ArtifactContent, ArtifactEntry, ArtifactId, ArtifactRef, ArtifactStore, ArtifactWriter, Event,
+    EventKind, Job, JobId, JobState, SessionError, SessionId, SessionStore,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -583,6 +583,14 @@ impl Read for Verified {
     }
 }
 
+/// Whether `hash` is what this store computes: a safe file name.
+fn well_formed(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn artifact_exists(conn: &Connection, id: &ArtifactId, version: u32) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = ?1 AND version = ?2)",
@@ -629,6 +637,84 @@ impl ArtifactStore for SqliteStore {
         Ok(Box::new(writer))
     }
 
+    fn list(&self, prefix: &str) -> Result<Vec<ArtifactEntry>> {
+        let conn = self.lock();
+        let mut statement = conn
+            .prepare(
+                "SELECT id, version, hash, size FROM artifacts \
+                 WHERE substr(id, 1, length(?1)) = ?1 ORDER BY id, version",
+            )
+            .map_err(storage)?;
+        let rows = statement
+            .query_map([prefix], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(storage)?;
+        rows.map(|row| {
+            let (id, version, content_hash, size) = row.map_err(storage)?;
+            Ok(ArtifactEntry {
+                reference: ArtifactRef {
+                    id: ArtifactId::parse(&id).map_err(storage)?,
+                    version,
+                    content_hash,
+                },
+                size: to_u64(size)?,
+            })
+        })
+        .collect()
+    }
+
+    fn delete(&self, id: &ArtifactId) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let hashes = {
+            let mut statement = tx
+                .prepare("SELECT DISTINCT hash FROM artifacts WHERE id = ?1")
+                .map_err(storage)?;
+            statement
+                .query_map([id.as_str()], |row| row.get::<_, String>(0))
+                .map_err(storage)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(storage)?
+        };
+        if hashes.is_empty() {
+            return Err(SessionError::NotFound);
+        }
+        tx.execute("DELETE FROM artifacts WHERE id = ?1", [id.as_str()])
+            .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        // The rows are gone for good before any file is. A second
+        // transaction keeps commits out while the references are counted; a
+        // crash in between leaves a file without a row, never the reverse.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        for hash in hashes {
+            let shared: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM artifacts WHERE hash = ?1)",
+                    [&hash],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            if !shared && well_formed(&hash) {
+                match fs::remove_file(self.artifact_path(&hash)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(storage(error)),
+                }
+            }
+        }
+        tx.commit().map_err(storage)
+    }
+
     fn open(&self, id: &ArtifactId, version: u32) -> Result<ArtifactContent> {
         let (hash, size): (String, i64) = {
             let conn = self.lock();
@@ -642,11 +728,7 @@ impl ArtifactStore for SqliteStore {
             .ok_or(SessionError::NotFound)?
         };
         let size = to_u64(size)?;
-        let well_formed = hash.len() == 64
-            && hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if !well_formed || size > self.limits.max_artifact_bytes {
+        if !well_formed(&hash) || size > self.limits.max_artifact_bytes {
             return Err(SessionError::Storage);
         }
         let file = fs::File::open(self.artifact_path(&hash)).map_err(storage)?;
@@ -1139,6 +1221,47 @@ mod tests {
         let mut got = Vec::new();
         assert!(reader.read_to_end(&mut got).is_err());
         assert!(got.len() < size, "{} of {size}", got.len());
+    }
+
+    #[test]
+    fn listing_and_deleting_reach_only_what_is_named() {
+        let dir = TempDir::new();
+        let store = open(&dir, LIMITS);
+        let root = dir.path().join("art");
+        let [mine, other, theirs] =
+            ["a:model", "a:other", "b:model"].map(|id| ArtifactId::parse(id).unwrap());
+        put(&store, &mine, 2, b"shared").unwrap();
+        put(&store, &mine, 1, b"old").unwrap();
+        put(&store, &other, 1, b"other").unwrap();
+        put(&store, &theirs, 1, b"shared").unwrap();
+        let listed: Vec<_> = store
+            .list("a:")
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.reference.id, e.reference.version, e.size))
+            .collect();
+        assert_eq!(
+            listed,
+            [(mine.clone(), 1, 3), (mine.clone(), 2, 6), (other, 1, 5)]
+        );
+        assert_eq!(store.list("c:").unwrap(), []);
+        // Not a pattern: `%` and `_` match only themselves.
+        assert_eq!(store.list("%").unwrap(), []);
+
+        let mut before = store.open(&mine, 1).unwrap().reader;
+        store.delete(&mine).unwrap();
+        assert_eq!(store.delete(&mine), Err(SessionError::NotFound));
+        assert_eq!(get(&store, &mine, 2), Err(SessionError::NotFound));
+        // "old" is gone; the bytes the other owner shares are not.
+        assert_eq!(artifact_files(&root), 2);
+        assert_eq!(get(&store, &theirs, 1).unwrap(), b"shared");
+        let mut bytes = Vec::new();
+        before.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"old");
+        store.delete(&theirs).unwrap();
+        assert_eq!(artifact_files(&root), 1);
+        // A deleted id and version can be written again.
+        put(&store, &mine, 1, b"new").unwrap();
     }
 
     #[test]
