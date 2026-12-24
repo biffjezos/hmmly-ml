@@ -292,17 +292,37 @@ impl JobView {
     }
 }
 
-/// Builds the router. Fails if the configuration is not valid.
-pub fn router(services: Services, config: Config) -> Result<Router, ConfigError> {
+fn state(services: Services, config: Config) -> Result<AppState, ConfigError> {
     config.validate()?;
-    let state = AppState {
+    Ok(AppState {
         services,
         config: Arc::new(config),
-    };
-    let protected = Router::new()
-        .route("/v1/sessions/{session}/jobs", post(create_job))
+    })
+}
+
+fn read_routes() -> Router<AppState> {
+    Router::new()
         .route("/v1/sessions/{session}/events", get(list_events))
         .route("/v1/jobs/{job}", get(get_job))
+}
+
+/// The part of [`router`] that changes nothing, for an application that
+/// creates and drives jobs itself: a user's `GET /v1/jobs/{job}` and
+/// `GET /v1/sessions/{session}/events`, authenticated and scoped as there.
+/// Fails if the configuration is not valid.
+pub fn read_router(services: Services, config: Config) -> Result<Router, ConfigError> {
+    let state = state(services, config)?;
+    let protected = require_bearer(read_routes(), state.services.auth.clone());
+    Ok(protected
+        .layer(middleware::from_fn(safety_headers))
+        .with_state(state))
+}
+
+/// Builds the router. Fails if the configuration is not valid.
+pub fn router(services: Services, config: Config) -> Result<Router, ConfigError> {
+    let state = state(services, config)?;
+    let protected = read_routes()
+        .route("/v1/sessions/{session}/jobs", post(create_job))
         .route("/v1/jobs/{job}/actions", post(job_action))
         .route("/v1/worker/jobs/{job}/lease", post(worker_lease))
         .route("/v1/worker/jobs/{job}/actions", post(worker_action))
@@ -1075,6 +1095,71 @@ mod tests {
                 let bytes = axum::body::to_bytes(reply.into_body(), 64).await.unwrap();
                 assert_eq!(bytes, body.as_bytes());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_read_router_reads_and_changes_nothing() {
+        let store = Arc::new(MemoryStore::new(8).unwrap());
+        let job = Job::new(
+            JobId::parse(&scope("alice", "j1")).unwrap(),
+            SessionId::parse(&scope("alice", "s1")).unwrap(),
+            JobKind::Training,
+        );
+        store.create_job(&job).await.unwrap();
+        let services = Services {
+            sessions: store,
+            artifacts: Arc::new(TestArtifacts {
+                limit: 0,
+                items: std::sync::Mutex::default(),
+            }),
+            auth: Arc::new(FakeAuth(HashMap::from([(
+                "alice-token",
+                principal("alice", PrincipalKind::User),
+            )]))),
+            clock: Arc::new(FakeClock(AtomicU64::new(0))),
+        };
+        let config = Config {
+            max_body_bytes: 1024,
+            max_events_per_request: 10,
+        };
+        let app = read_router(services, config).unwrap();
+        for (method, uri, token, status) in [
+            ("GET", "/v1/jobs/j1", "alice-token", StatusCode::OK),
+            (
+                "GET",
+                "/v1/sessions/s1/events",
+                "alice-token",
+                StatusCode::OK,
+            ),
+            ("GET", "/v1/jobs/j1", "other", StatusCode::UNAUTHORIZED),
+            (
+                "POST",
+                "/v1/sessions/s1/jobs",
+                "alice-token",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/v1/jobs/j1/actions",
+                "alice-token",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                "/v1/jobs/j1",
+                "alice-token",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            let request = HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let reply = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), status, "{method} {uri}");
         }
     }
 
