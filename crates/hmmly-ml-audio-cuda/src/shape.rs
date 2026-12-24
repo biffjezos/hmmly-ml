@@ -256,11 +256,7 @@ pub(crate) fn elementwise(lens: &[usize], len: usize) -> Result<(Grid, i32), Bad
     for &buffer in lens {
         holds(buffer, &[len])?;
     }
-    let grid = Grid {
-        grid: (blocks(len, BLOCK)?, 1, 1),
-        block: (BLOCK, 1, 1),
-    };
-    Ok((grid, int(len)?))
+    Ok((per_element(len)?, int(len)?))
 }
 
 /// One thread per sample of each output step's inputs. `length` is the signal
@@ -444,6 +440,8 @@ mod tests {
         assert_eq!(overlap([11, 2, 10], [2, 2, 3, 2, 5]), Err(SHORT));
         assert_eq!(overlap([12, 1, 10], [2, 2, 3, 2, 5]), Err(SHORT));
         assert_eq!(overlap([12, 2, 9], [2, 2, 3, 2, 5]), Err(SHORT));
+        // The kernel divides by the stride.
+        assert!(overlap([12, 2, 10], [2, 2, 3, 0, 5]).is_err());
         assert_eq!(moments([4097, 4], 4096).unwrap().0.grid, (2, 1, 1));
         assert_eq!(moments([4097, 3], 4096), Err(SHORT));
         assert!(per_channel(6, &[2, 2], 2, 3).is_ok());
