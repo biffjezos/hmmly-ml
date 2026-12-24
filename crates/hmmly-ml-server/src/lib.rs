@@ -60,7 +60,6 @@ use hmmly_ml_session::{
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
-use tokio::sync::mpsc;
 
 /// The header a worker sends its fencing token in on artifact routes.
 pub const LEASE_TOKEN: HeaderName = HeaderName::from_static("x-lease-token");
@@ -715,8 +714,9 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or(Err(SessionError::Storage))
 }
 
-/// Writes the request body into the store as it arrives. A writer lives on
-/// one blocking thread, fed through a channel that holds one chunk.
+/// Writes the request body into the store as it arrives. A blocking thread
+/// is held only while the store works, never while the client is awaited, so
+/// that slow uploads cannot stall other storage calls.
 async fn store_artifact(
     state: &AppState,
     key: ArtifactId,
@@ -735,35 +735,14 @@ async fn store_artifact(
     if declared.is_some_and(|size| size > artifacts.max_bytes()) {
         return Err(SessionError::TooLarge.into());
     }
-    // `None` ends a complete body; a channel that closes without it stores
-    // nothing.
-    let (chunks, mut incoming) = mpsc::channel::<Option<Bytes>>(1);
-    let writing = blocking(move || {
-        let mut writer = artifacts.begin(&key, version)?;
-        while let Some(message) = incoming.blocking_recv() {
-            match message {
-                Some(chunk) => writer.write(&chunk)?,
-                None => return writer.commit().map(Some),
-            }
-        }
-        Ok(None)
-    });
-    let reading = async move {
-        let mut stream = body.into_data_stream();
-        while let Some(chunk) = stream.next().await {
-            // A broken body closes the channel without the end mark, and a
-            // closed channel means that the writer has already failed.
-            let Ok(chunk) = chunk else { return };
-            if chunks.send(Some(chunk)).await.is_err() {
-                return;
-            }
-        }
-        let _ = chunks.send(None).await;
-    };
-    let (stored, ()) = tokio::join!(writing, reading);
-    let Some(reference) = stored? else {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "incomplete_body"));
-    };
+    let mut writer = blocking(move || artifacts.begin(&key, version)).await?;
+    // Leaving early drops the writer, which stores nothing.
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "incomplete_body"))?;
+        writer = blocking(move || writer.write(&chunk).map(|()| writer)).await?;
+    }
+    let reference = blocking(move || writer.commit()).await?;
     Ok((
         StatusCode::CREATED,
         Json(ArtifactView {
@@ -923,7 +902,7 @@ mod tests {
     }
 
     /// Artifacts by stored id and version.
-    type Items = std::sync::Mutex<HashMap<(String, u32), Vec<u8>>>;
+    type Items = Arc<std::sync::Mutex<HashMap<(String, u32), Vec<u8>>>>;
 
     /// An in-memory artifact store with a size limit, for the tests.
     struct TestArtifacts {
@@ -931,16 +910,17 @@ mod tests {
         items: Items,
     }
 
-    struct TestWriter<'a> {
-        store: &'a TestArtifacts,
+    struct TestWriter {
+        limit: usize,
+        items: Items,
         id: ArtifactId,
         version: u32,
         bytes: Vec<u8>,
     }
 
-    impl ArtifactWriter for TestWriter<'_> {
+    impl ArtifactWriter for TestWriter {
         fn write(&mut self, chunk: &[u8]) -> Result<(), SessionError> {
-            if self.bytes.len() + chunk.len() > self.store.limit {
+            if self.bytes.len() + chunk.len() > self.limit {
                 return Err(SessionError::TooLarge);
             }
             self.bytes.extend_from_slice(chunk);
@@ -948,7 +928,7 @@ mod tests {
         }
 
         fn commit(self: Box<Self>) -> Result<ArtifactRef, SessionError> {
-            let mut items = self.store.items.lock().unwrap();
+            let mut items = self.items.lock().unwrap();
             let key = (self.id.as_str().to_owned(), self.version);
             if items.contains_key(&key) {
                 return Err(SessionError::AlreadyExists);
@@ -972,9 +952,10 @@ mod tests {
             &self,
             id: &ArtifactId,
             version: u32,
-        ) -> Result<Box<dyn ArtifactWriter + '_>, SessionError> {
+        ) -> Result<Box<dyn ArtifactWriter>, SessionError> {
             Ok(Box::new(TestWriter {
-                store: self,
+                limit: self.limit,
+                items: Arc::clone(&self.items),
                 id: id.clone(),
                 version,
                 bytes: Vec::new(),
@@ -1045,7 +1026,7 @@ mod tests {
         let store = Arc::new(MemoryStore::new(event_capacity).unwrap());
         let artifacts = Arc::new(TestArtifacts {
             limit: usize::try_from(max_artifact).unwrap(),
-            items: std::sync::Mutex::default(),
+            items: Items::default(),
         });
         let clock = Arc::new(FakeClock(AtomicU64::new(1_000)));
         let tokens = HashMap::from([
@@ -1171,6 +1152,39 @@ mod tests {
         );
         let missing = call(&h, "GET", "/v1/artifacts/pieces/1", "alice-token", None).await;
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn a_stalled_upload_holds_no_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let h = harness();
+            // A body that sends one chunk and then nothing, and says when
+            // the server has come to wait for more.
+            let (waiting, stalled) = tokio::sync::oneshot::channel();
+            let body = stream::iter([Ok::<_, std::io::Error>(vec![0; 8])]).chain(stream::once(
+                async move {
+                    waiting.send(()).unwrap();
+                    std::future::pending().await
+                },
+            ));
+            let request = HttpRequest::builder()
+                .method("PUT")
+                .uri("/v1/artifacts/slow/1")
+                .header(AUTHORIZATION, "Bearer alice-token")
+                .body(Body::from_stream(body))
+                .unwrap();
+            let upload = tokio::spawn(h.router.clone().oneshot(request));
+            stalled.await.unwrap();
+            let list = call(&h, "GET", "/v1/artifacts", "bob-token", None);
+            let list = tokio::time::timeout(std::time::Duration::from_secs(5), list).await;
+            assert_eq!(list.expect("storage is stalled").status, StatusCode::OK);
+            upload.abort();
+        });
     }
 
     #[tokio::test]
@@ -1380,7 +1394,7 @@ mod tests {
             sessions: store,
             artifacts: Arc::new(TestArtifacts {
                 limit: 0,
-                items: std::sync::Mutex::default(),
+                items: Items::default(),
             }),
             auth: Arc::new(FakeAuth(HashMap::from([(
                 "alice-token",
@@ -1985,7 +1999,7 @@ mod tests {
                 sessions: Arc::new(MemoryStore::new(1).unwrap()),
                 artifacts: Arc::new(TestArtifacts {
                     limit: 1,
-                    items: std::sync::Mutex::default(),
+                    items: Items::default(),
                 }),
                 auth: Arc::new(FakeAuth(HashMap::new())),
                 clock: Arc::new(SystemClock),

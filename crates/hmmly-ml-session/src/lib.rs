@@ -652,7 +652,7 @@ pub trait ArtifactStore: Send + Sync {
     /// an existing id and version is [`SessionError::AlreadyExists`], here
     /// or at [`ArtifactWriter::commit`]. Nothing is stored before the
     /// commit.
-    fn begin(&self, id: &ArtifactId, version: u32) -> Result<Box<dyn ArtifactWriter + '_>>;
+    fn begin(&self, id: &ArtifactId, version: u32) -> Result<Box<dyn ArtifactWriter>>;
 
     /// Opens a stored artifact; a missing one is [`SessionError::NotFound`].
     fn open(&self, id: &ArtifactId, version: u32) -> Result<ArtifactContent>;
@@ -677,7 +677,8 @@ pub struct ArtifactEntry {
 }
 
 /// An artifact being written. Dropping it without [`ArtifactWriter::commit`]
-/// stores nothing.
+/// stores nothing. It borrows nothing from the store, so that a caller can
+/// hand it to a blocking thread for one chunk at a time.
 pub trait ArtifactWriter: Send {
     /// Appends `chunk`. Passing the store's limit is
     /// [`SessionError::TooLarge`]. After any error the artifact cannot be

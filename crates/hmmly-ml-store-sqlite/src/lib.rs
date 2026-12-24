@@ -32,8 +32,8 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use hmmly_ml_artifact::ContentHasher;
@@ -86,7 +86,7 @@ pub struct Limits {
 
 /// A SQLite-backed [`SessionStore`] and filesystem [`ArtifactStore`].
 pub struct SqliteStore {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
     artifact_root: PathBuf,
     limits: Limits,
 }
@@ -160,24 +160,32 @@ impl SqliteStore {
         }
         tx.commit().map_err(storage)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
             artifact_root: artifact_root.to_owned(),
             limits,
         })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
-        // A panic mid-call leaves at worst an open transaction, which rolls
-        // back when its handle drops; the connection stays usable.
-        self.conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.conn)
     }
 
     fn artifact_path(&self, hash: &str) -> PathBuf {
-        // `hash` is lowercase hex computed here, never caller text.
-        self.artifact_root.join(&hash[..2]).join(hash)
+        content_path(&self.artifact_root, hash)
     }
+}
+
+fn lock(conn: &Mutex<Connection>) -> std::sync::MutexGuard<'_, Connection> {
+    // A panic mid-call leaves at worst an open transaction, which rolls
+    // back when its handle drops; the connection stays usable.
+    conn.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Where the content with `hash` lies.
+fn content_path(artifact_root: &Path, hash: &str) -> PathBuf {
+    // `hash` is lowercase hex computed here, never caller text.
+    artifact_root.join(&hash[..2]).join(hash)
 }
 
 fn append_event(
@@ -430,8 +438,12 @@ fn remove_abandoned(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-struct Writer<'a> {
-    store: &'a SqliteStore,
+struct Writer {
+    /// The store's connection and limits, shared so that a writer borrows
+    /// nothing.
+    conn: Arc<Mutex<Connection>>,
+    artifact_root: PathBuf,
+    max_bytes: u64,
     id: ArtifactId,
     version: u32,
     /// The temporary file, locked while this writer lives.
@@ -442,7 +454,7 @@ struct Writer<'a> {
     failed: bool,
 }
 
-impl ArtifactWriter for Writer<'_> {
+impl ArtifactWriter for Writer {
     fn write(&mut self, chunk: &[u8]) -> Result<()> {
         if self.failed {
             return Err(SessionError::Storage);
@@ -451,7 +463,7 @@ impl ArtifactWriter for Writer<'_> {
         let size = u64::try_from(chunk.len())
             .ok()
             .and_then(|length| self.size.checked_add(length))
-            .filter(|&size| size <= self.store.limits.max_artifact_bytes)
+            .filter(|&size| size <= self.max_bytes)
             .ok_or(SessionError::TooLarge)?;
         self.file.write_all(chunk).map_err(storage)?;
         self.hash.update(chunk);
@@ -466,10 +478,10 @@ impl ArtifactWriter for Writer<'_> {
         }
         self.file.sync_all().map_err(storage)?;
         let hash = std::mem::take(&mut self.hash).finish();
-        let path = self.store.artifact_path(&hash);
+        let path = content_path(&self.artifact_root, &hash);
         private_dir(path.parent().ok_or(SessionError::Storage)?)?;
         let size = to_i64(self.size)?;
-        let mut conn = self.store.lock();
+        let mut conn = lock(&self.conn);
         // The file takes its name and gets its row in one write
         // transaction: a refused commit adds no file, and nothing that
         // removes unreferenced files can run in between.
@@ -495,7 +507,7 @@ impl ArtifactWriter for Writer<'_> {
     }
 }
 
-impl Drop for Writer<'_> {
+impl Drop for Writer {
     fn drop(&mut self) {
         // After a commit there is nothing under this name. Best effort: a
         // file left behind is not a stored artifact, and the next open
@@ -605,7 +617,7 @@ impl ArtifactStore for SqliteStore {
         self.limits.max_artifact_bytes
     }
 
-    fn begin(&self, id: &ArtifactId, version: u32) -> Result<Box<dyn ArtifactWriter + '_>> {
+    fn begin(&self, id: &ArtifactId, version: u32) -> Result<Box<dyn ArtifactWriter>> {
         // Refuse early; the commit looks again.
         if artifact_exists(&self.lock(), id, version)? {
             return Err(SessionError::AlreadyExists);
@@ -624,7 +636,9 @@ impl ArtifactStore for SqliteStore {
         }
         let file = options.open(&temp).map_err(storage)?;
         let writer = Writer {
-            store: self,
+            conn: Arc::clone(&self.conn),
+            artifact_root: self.artifact_root.clone(),
+            max_bytes: self.limits.max_artifact_bytes,
             id: id.clone(),
             version,
             file,
