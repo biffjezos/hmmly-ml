@@ -3,8 +3,10 @@
 //! computed again in its backward pass. The embedding gradient and the memory
 //! state are worked out on the host.
 
+use std::borrow::Cow;
+
 use cudarc::driver::CudaSlice;
-use hmmly_compute::ComputeError;
+use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_audio::artifact::{ArtifactError, MusicTransformer};
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
@@ -14,31 +16,32 @@ use hmmly_ml_llm_ops::{AdamW, bias_corrections};
 
 use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
-use crate::kernels::{In, Kernels, Step, Stored};
+use crate::kernels::{In, Kernels, Real, Step, Stored};
 use crate::layout::{BlockRanges, Ranges};
+use crate::precision::{Held, held, loss_scale, storage};
 use crate::shape::partial_sums;
 
 /// The buffers only the backward pass needs, sized like [`Work`]'s.
-struct Back {
+struct Back<R> {
     /// The gradient at a block's output, then at its input.
-    dy: CudaSlice<f32>,
+    dy: CudaSlice<R>,
     /// The rows after the attention of the block being worked on.
-    x1: CudaSlice<f32>,
+    x1: CudaSlice<R>,
     /// The gradient at those rows.
-    dx1: CudaSlice<f32>,
-    d_attended: CudaSlice<f32>,
-    dq: CudaSlice<f32>,
-    dk: CudaSlice<f32>,
-    dv: CudaSlice<f32>,
-    d_n: CudaSlice<f32>,
+    dx1: CudaSlice<R>,
+    d_attended: CudaSlice<R>,
+    dq: CudaSlice<R>,
+    dk: CudaSlice<R>,
+    dv: CudaSlice<R>,
+    d_n: CudaSlice<R>,
     /// A product about to be added.
-    term: CudaSlice<f32>,
-    d_gated: CudaSlice<f32>,
-    d_gate: CudaSlice<f32>,
-    d_up: CudaSlice<f32>,
+    term: CudaSlice<R>,
+    d_gated: CudaSlice<R>,
+    d_gate: CudaSlice<R>,
+    d_up: CudaSlice<R>,
 }
 
-impl Back {
+impl<R: Real> Back<R> {
     fn new(runtime: &CudaRuntime, sizes: Sizes) -> Result<Self, ComputeError> {
         let rows = sizes.positions.max(sizes.memory);
         let wide = || runtime.zeros(rows * sizes.hidden);
@@ -61,24 +64,26 @@ impl Back {
 }
 
 /// Everything on the device but the weights, gradient and moments.
-struct Pass {
-    kernels: Kernels,
+struct Pass<R> {
+    /// What the buffers hold.
+    dtype: DType,
+    kernels: Kernels<R>,
     sizes: Sizes,
     /// Keys and values of the block being worked on.
-    cache: BlockCache,
-    work: Work,
-    back: Back,
+    cache: BlockCache<R>,
+    work: Work<R>,
+    back: Back<R>,
     /// The input of each block.
-    inputs: Vec<CudaSlice<f32>>,
+    inputs: Vec<CudaSlice<R>>,
 }
 
-impl Pass {
+impl<R: Real> Pass<R> {
     /// Runs `inputs`-like `rows` rows through a block, leaving its activations
     /// in the buffers and the output in `work.x`.
     fn block(
         &mut self,
         runtime: &CudaRuntime,
-        w: &BlockWeights<'_>,
+        w: &BlockWeights<'_, R>,
         rows: usize,
     ) -> Result<(), ComputeError> {
         let wide = rows * self.sizes.hidden;
@@ -96,9 +101,9 @@ impl Pass {
     /// its matrices into `gradient`.
     fn backward(
         &mut self,
-        weights: &BlockWeights<'_>,
-        input: &In<'_>,
-        gradient: &mut CudaSlice<f32>,
+        weights: &BlockWeights<'_, R>,
+        input: &In<'_, R>,
+        gradient: &mut CudaSlice<R>,
         ranges: &BlockRanges,
         rows: usize,
     ) -> Result<(), ComputeError> {
@@ -109,8 +114,8 @@ impl Pass {
     /// From `back.dy` to `back.dx1`, the gradient between the two halves.
     fn feed_forward_backward(
         &mut self,
-        weights: &BlockWeights<'_>,
-        gradient: &mut CudaSlice<f32>,
+        weights: &BlockWeights<'_, R>,
+        gradient: &mut CudaSlice<R>,
         ranges: &BlockRanges,
         rows: usize,
     ) -> Result<(), ComputeError> {
@@ -201,9 +206,9 @@ impl Pass {
     /// From `back.dx1` to the gradient at the block's `input`, in `back.dy`.
     fn attention_backward(
         &mut self,
-        weights: &BlockWeights<'_>,
-        input: &In<'_>,
-        gradient: &mut CudaSlice<f32>,
+        weights: &BlockWeights<'_, R>,
+        input: &In<'_, R>,
+        gradient: &mut CudaSlice<R>,
         ranges: &BlockRanges,
         rows: usize,
     ) -> Result<(), ComputeError> {
@@ -286,11 +291,11 @@ impl Pass {
 
 /// The gradient `[out, ins]` of a layer's matrix: from the gradient at its
 /// output and its input.
-fn matrix_gradient(
-    kernels: &Kernels,
-    dy: &In<'_>,
-    x: &In<'_>,
-    gradient: &mut CudaSlice<f32>,
+fn matrix_gradient<R: Real>(
+    kernels: &Kernels<R>,
+    dy: &In<'_, R>,
+    x: &In<'_, R>,
+    gradient: &mut CudaSlice<R>,
     range: &std::ops::Range<usize>,
     [out, ins]: [usize; 2],
     rows: usize,
@@ -300,30 +305,37 @@ fn matrix_gradient(
 }
 
 /// What the heads are computed with.
-struct Heads {
-    logits: CudaSlice<f32>,
-    d_logits: CudaSlice<f32>,
+struct Heads<R> {
+    logits: CudaSlice<R>,
+    d_logits: CudaSlice<R>,
     targets: CudaSlice<f32>,
     weights: CudaSlice<f32>,
     losses: CudaSlice<f32>,
 }
 
-/// A model being trained on a CUDA device.
+/// A model being trained on a CUDA device. A half-precision model is trained
+/// in half, weights, rows, gradients and moments, when the choice of matrix
+/// products reads its format (the second moment as its square root).
 pub struct CudaTrainer<'a> {
+    held: Held<Core<'a, f32>, Core<'a, u16>>,
+}
+
+/// The trainer itself, by what the card holds the numbers as.
+struct Core<'a, R> {
     runtime: &'a CudaRuntime,
     /// The embeddings are current after every step, the rest after a snapshot.
     model: MusicTransformer,
     /// The step count is current, the moments after a snapshot.
     optimizer: AdamW,
     ranges: Ranges,
-    weights: CudaSlice<f32>,
-    gradient: CudaSlice<f32>,
-    first: CudaSlice<f32>,
-    second: CudaSlice<f32>,
+    weights: CudaSlice<R>,
+    gradient: CudaSlice<R>,
+    first: CudaSlice<R>,
+    second: CudaSlice<R>,
     /// Partial sums of the squared gradient.
     sums: CudaSlice<f32>,
-    heads: Heads,
-    pass: Pass,
+    heads: Heads<R>,
+    pass: Pass<R>,
 }
 
 fn device(error: impl std::fmt::Display) -> TrainError {
@@ -365,8 +377,9 @@ impl<'a> CudaTrainer<'a> {
         Self::with_matmul(runtime, model, optimizer, Matmul::Kernel)
     }
 
-    /// [`Self::new`] with the matrix products computed as `matmul` says. The weights,
-    /// gradients and optimizer state stay f32, so a run may resume in another.
+    /// [`Self::new`] with the matrix products computed as `matmul` says. What
+    /// is saved is in the model's precision whatever the choice, so a run may
+    /// resume with another.
     ///
     /// # Errors
     /// As [`Self::new`], and if the card or the machine lacks that
@@ -376,6 +389,39 @@ impl<'a> CudaTrainer<'a> {
         model: MusicTransformer,
         optimizer: Option<AdamW>,
         matmul: Matmul,
+    ) -> Result<Self, TrainError> {
+        let dtype = storage(model.config().precision.dtype(), matmul);
+        let held = if dtype == DType::F32 {
+            let kernels = Kernels::with_matmul(runtime, matmul).map_err(device)?;
+            Held::Full(Box::new(Core::new(
+                runtime, model, optimizer, kernels, dtype,
+            )?))
+        } else {
+            let kernels = Kernels::with_matmul_storing(runtime, matmul, dtype).map_err(device)?;
+            Held::Half(Box::new(Core::new(
+                runtime, model, optimizer, kernels, dtype,
+            )?))
+        };
+        Ok(Self { held })
+    }
+
+    /// The trained model.
+    ///
+    /// # Errors
+    /// [`TrainError`] if it cannot be read from the device.
+    pub fn into_model(mut self) -> Result<MusicTransformer, TrainError> {
+        self.snapshot()?;
+        Ok(held!(self.held, core => core.model))
+    }
+}
+
+impl<'a, R: Real> Core<'a, R> {
+    fn new(
+        runtime: &'a CudaRuntime,
+        model: MusicTransformer,
+        optimizer: Option<AdamW>,
+        kernels: Kernels<R>,
+        dtype: DType,
     ) -> Result<Self, TrainError> {
         let count = model.weights().len();
         let optimizer = match optimizer {
@@ -391,7 +437,8 @@ impl<'a> CudaTrainer<'a> {
             let wide = sizes.positions * sizes.hidden;
             let audio = sizes.positions - sizes.memory;
             let pass = Pass {
-                kernels: Kernels::with_matmul(runtime, matmul)?,
+                dtype,
+                kernels,
                 sizes,
                 cache: BlockCache::new(runtime, rows * sizes.hidden)?,
                 work: Work::new(runtime, sizes)?,
@@ -410,10 +457,10 @@ impl<'a> CudaTrainer<'a> {
             Ok((
                 pass,
                 heads,
-                runtime.upload(model.weights())?,
+                runtime.upload(&R::store(dtype, model.weights()))?,
                 runtime.zeros(count)?,
-                runtime.upload(&optimizer.first)?,
-                runtime.upload(&optimizer.second)?,
+                runtime.upload(&R::store(dtype, &optimizer.first))?,
+                runtime.upload(&R::store(dtype, &roots(dtype, &optimizer.second)))?,
                 runtime.zeros(partial_sums(count))?,
             ))
         };
@@ -433,15 +480,6 @@ impl<'a> CudaTrainer<'a> {
         })
     }
 
-    /// The trained model.
-    ///
-    /// # Errors
-    /// [`TrainError`] if it cannot be read from the device.
-    pub fn into_model(mut self) -> Result<MusicTransformer, TrainError> {
-        self.snapshot()?;
-        Ok(self.model)
-    }
-
     /// Runs the chunk to the outputs of the last block, in `work.x`. Returns
     /// the number of rows and the rows of the embedded frames.
     fn forward(&mut self, chunk: &Chunk<'_>) -> Result<usize, ComputeError> {
@@ -451,8 +489,10 @@ impl<'a> CudaTrainer<'a> {
         self.model.embed(&mut frames, &chunk.frames);
         let rows = memory + chunk.frames.len();
         if let Some(state) = chunk.state.as_deref() {
-            self.runtime
-                .write(state, &mut self.pass.work.x.slice_mut(0..tokens))?;
+            self.runtime.write(
+                &R::store(self.pass.dtype, state),
+                &mut self.pass.work.x.slice_mut(0..tokens),
+            )?;
             let w = BlockWeights::of(&self.weights, &self.ranges.memory_block);
             self.pass.block(self.runtime, &w, memory)?;
         } else {
@@ -462,7 +502,7 @@ impl<'a> CudaTrainer<'a> {
             )?;
         }
         self.runtime.write(
-            &frames,
+            &R::store(self.pass.dtype, &frames),
             &mut self.pass.work.x.slice_mut(tokens..rows * hidden),
         )?;
         for (index, range) in self.ranges.blocks.iter().enumerate() {
@@ -494,8 +534,8 @@ impl<'a> CudaTrainer<'a> {
         // Each codebook's mean over the counted rows, and their mean.
         #[expect(clippy::cast_precision_loss, reason = "a chunk's few thousand frames")]
         let share = 1.0 / (counted * CODEBOOKS) as f32;
-        // The gradients are scaled with the loss, and back in `backward`.
-        let scale = self.pass.kernels.choice().loss_scale();
+        // The gradients are scaled with the loss, and back in `update`.
+        let scale = loss_scale(self.pass.dtype, self.pass.kernels.choice());
         let weights: Vec<f32> = example
             .mask
             .iter()
@@ -523,8 +563,8 @@ impl<'a> CudaTrainer<'a> {
             let mut logits = heads.logits.slice_mut(0..scores);
             kernels.matmul(&outputs, &head, &mut logits, forward, Stored::Layer)?;
             kernels.cross_entropy(
+                &heads.logits.slice(0..scores),
                 [
-                    &heads.logits.slice(0..scores),
                     &heads.targets.slice(0..audio),
                     &heads.weights.slice(0..audio),
                 ],
@@ -569,6 +609,7 @@ impl<'a> CudaTrainer<'a> {
         let read = |range| {
             self.runtime
                 .read(&self.pass.work.x.slice(range))
+                .map(|stored| R::load(self.pass.dtype, stored))
                 .map_err(device)
         };
         let outputs = read(first..rows * hidden)?;
@@ -598,7 +639,11 @@ impl<'a> CudaTrainer<'a> {
         }
 
         // The frames' rows go to the embedding tables.
-        let dx = self.runtime.read(&self.pass.back.dy.slice(tokens..wide))?;
+        let dtype = self.pass.dtype;
+        let dx = R::load(
+            dtype,
+            self.runtime.read(&self.pass.back.dy.slice(tokens..wide))?,
+        );
         let mut tables = vec![0.0; self.ranges.embeddings.len()];
         for (frame, row) in chunk.frames.iter().zip(dx.chunks_exact(hidden)) {
             for (book, &id) in frame.iter().enumerate() {
@@ -612,7 +657,7 @@ impl<'a> CudaTrainer<'a> {
             }
         }
         self.runtime.write(
-            &tables,
+            &R::store(dtype, &tables),
             &mut self.gradient.slice_mut(self.ranges.embeddings.clone()),
         )?;
 
@@ -625,10 +670,11 @@ impl<'a> CudaTrainer<'a> {
         };
         let range = &self.ranges.memory_block;
         let w = BlockWeights::of(&self.weights, range);
+        let stored = R::store(dtype, state);
         self.runtime
-            .write(state, &mut self.pass.work.x.slice_mut(0..tokens))?;
+            .write(&stored, &mut self.pass.work.x.slice_mut(0..tokens))?;
         self.pass.block(self.runtime, &w, memory)?;
-        let input = self.runtime.upload(state)?;
+        let input = self.runtime.upload(&stored)?;
         self.pass
             .backward(&w, &input.as_view(), &mut self.gradient, range, memory)
     }
@@ -637,6 +683,7 @@ impl<'a> CudaTrainer<'a> {
     /// gradient is not finite.
     fn update(&mut self, loss: f32, learning_rate: f32) -> Result<(), TrainError> {
         let kernels = &self.pass.kernels;
+        let scale = loss_scale(self.pass.dtype, kernels.choice());
         kernels
             .squares(&self.gradient.as_view(), &mut self.sums.as_view_mut())
             .map_err(device)?;
@@ -646,15 +693,17 @@ impl<'a> CudaTrainer<'a> {
             clippy::cast_possible_truncation,
             reason = "a norm in the gradient's type"
         )]
-        let norm = squares.sqrt() as f32;
+        let norm = squares.sqrt() as f32 / scale;
         if !loss.is_finite() || !norm.is_finite() {
             return Err(TrainError::Diverged);
         }
         let step = self.optimizer.step.saturating_add(1);
         let settings = Step {
             rate: learning_rate,
-            clip: (MAX_GRADIENT_NORM / (norm + 1e-6)).min(1.0),
+            // The update also undoes the loss scale.
+            clip: (MAX_GRADIENT_NORM / (norm + 1e-6)).min(1.0) / scale,
             correct: bias_corrections(step),
+            number: step,
         };
         kernels
             .adamw(
@@ -673,12 +722,13 @@ impl<'a> CudaTrainer<'a> {
             .runtime
             .read(&self.weights.slice(embeddings.clone()))
             .map_err(device)?;
+        let current = R::load(self.pass.dtype, current);
         self.model.weights_mut()[embeddings].copy_from_slice(&current);
         Ok(())
     }
 }
 
-impl TrainEngine for CudaTrainer<'_> {
+impl<R: Real> TrainEngine for Core<'_, R> {
     fn step(
         &mut self,
         chunk: &Chunk<'_>,
@@ -690,15 +740,6 @@ impl TrainEngine for CudaTrainer<'_> {
         let loss = self.loss(chunk, rows, true).map_err(device)?;
         let state = self.state(chunk, rows)?;
         self.backward(chunk, rows).map_err(device)?;
-        let scale = self.pass.kernels.choice().loss_scale();
-        if scale > 1.0 {
-            let mut gradient = self.gradient.as_view_mut();
-            let len = gradient.len();
-            self.pass
-                .kernels
-                .scale(&mut gradient, len, scale.recip())
-                .map_err(device)?;
-        }
         self.update(loss, learning_rate)?;
         Ok((loss, state))
     }
@@ -714,12 +755,23 @@ impl TrainEngine for CudaTrainer<'_> {
     }
 
     fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
-        let read = |buffer: &CudaSlice<f32>| self.runtime.read(&buffer.as_view()).map_err(device);
+        let dtype = self.pass.dtype;
+        let read = |buffer: &CudaSlice<R>| {
+            self.runtime
+                .read(&buffer.as_view())
+                .map(|stored| R::load(dtype, stored))
+                .map_err(device)
+        };
         self.model
             .weights_mut()
             .copy_from_slice(&read(&self.weights)?);
         self.optimizer.first = read(&self.first)?;
         self.optimizer.second = read(&self.second)?;
+        if dtype != DType::F32 {
+            for value in &mut self.optimizer.second {
+                *value *= *value;
+            }
+        }
         Ok((&self.model, &self.optimizer))
     }
 
@@ -729,5 +781,40 @@ impl TrainEngine for CudaTrainer<'_> {
 
     fn config(&self) -> GeneratorConfig {
         self.model.config().clone()
+    }
+}
+
+impl TrainEngine for CudaTrainer<'_> {
+    fn step(
+        &mut self,
+        chunk: &Chunk<'_>,
+        learning_rate: f32,
+    ) -> Result<(f32, Vec<f32>), TrainError> {
+        held!(&mut self.held, core => core.step(chunk, learning_rate))
+    }
+
+    fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
+        held!(&mut self.held, core => core.evaluate(chunk))
+    }
+
+    fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
+        held!(&mut self.held, core => core.snapshot())
+    }
+
+    fn steps(&self) -> u64 {
+        held!(&self.held, core => core.steps())
+    }
+
+    fn config(&self) -> GeneratorConfig {
+        held!(&self.held, core => core.config())
+    }
+}
+
+/// The second moment as half storage holds it: its square root.
+fn roots(dtype: DType, second: &[f32]) -> Cow<'_, [f32]> {
+    if dtype == DType::F32 {
+        Cow::Borrowed(second)
+    } else {
+        Cow::Owned(second.iter().map(|v| v.sqrt()).collect())
     }
 }

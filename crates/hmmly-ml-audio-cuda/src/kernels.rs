@@ -5,8 +5,8 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use cudarc::driver::{
-    CudaFunction, CudaStream, CudaView, CudaViewMut, DeviceRepr, LaunchArgs, LaunchConfig,
-    PushKernelArg, ValidAsZeroBits,
+    CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DeviceRepr, LaunchArgs,
+    LaunchConfig, PushKernelArg, ValidAsZeroBits,
 };
 use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_cublas::{Factors, MatmulShape, Transpose};
@@ -63,6 +63,15 @@ pub(crate) trait Real: DeviceRepr + ValidAsZeroBits + Copy + 'static {
     /// The values of `stored`.
     fn load(dtype: DType, stored: Vec<Self>) -> Vec<f32>;
 
+    /// See [`Kernels::attention_backward`].
+    fn attention_backward(
+        kernels: &Kernels<Self>,
+        inputs: [&In<'_, Self>; 5],
+        stats: &mut CudaSlice<f32>,
+        gradients: [&mut Out<'_, Self>; 3],
+        shape: [usize; 3],
+    ) -> Result<(), ComputeError>;
+
     /// See [`Kernels::matmul`].
     fn matmul(
         kernels: &Kernels<Self>,
@@ -84,6 +93,19 @@ pub(crate) trait Real: DeviceRepr + ValidAsZeroBits + Copy + 'static {
 }
 
 impl Real for f32 {
+    fn attention_backward(
+        kernels: &Kernels<Self>,
+        inputs: [&In<'_>; 5],
+        stats: &mut CudaSlice<f32>,
+        gradients: [&mut Out<'_>; 3],
+        shape: [usize; 3],
+    ) -> Result<(), ComputeError> {
+        match &kernels.cublas {
+            Some(cublas) => kernels.matrix_attention_backward(cublas, inputs, gradients, shape),
+            None => kernels.own_attention_backward(inputs, stats, gradients, shape),
+        }
+    }
+
     fn store(_: DType, values: &[f32]) -> Cow<'_, [Self]> {
         Cow::Borrowed(values)
     }
@@ -128,6 +150,16 @@ impl Real for f32 {
 /// Half storage runs its matrix products on the crate's own kernels or on
 /// cuBLAS in the stored format, and its attention on the own kernel.
 impl Real for u16 {
+    fn attention_backward(
+        kernels: &Kernels<Self>,
+        inputs: [&In<'_, Self>; 5],
+        stats: &mut CudaSlice<f32>,
+        gradients: [&mut Out<'_, Self>; 3],
+        shape: [usize; 3],
+    ) -> Result<(), ComputeError> {
+        kernels.own_attention_backward(inputs, stats, gradients, shape)
+    }
+
     fn store(dtype: DType, values: &[f32]) -> Cow<'_, [Self]> {
         Cow::Owned(to_bits16(dtype, values))
     }
@@ -199,6 +231,8 @@ pub(crate) struct Step {
     pub(crate) clip: f32,
     /// The bias corrections of the two moments.
     pub(crate) correct: [f32; 2],
+    /// The step's number, which seeds the rounding in half storage.
+    pub(crate) number: u64,
 }
 
 /// The loaded kernels, typed by what they store, and the stream they run on.
@@ -478,12 +512,17 @@ impl<R: Real> Kernels<R> {
         call.arg(&len);
         launch(&mut call, grid)
     }
-}
 
-impl Kernels {
-    /// The kernels with their matrix products computed as `matmul` says.
-    pub(crate) fn with_matmul(runtime: &CudaRuntime, matmul: Matmul) -> Result<Self, ComputeError> {
-        Self::with_matmul_storing(runtime, matmul, DType::F32)
+    /// The gradients at the queries, keys and values of rows that saw only
+    /// each other. `inputs` are `q`, `k`, `v`, the output and its gradient.
+    pub(crate) fn attention_backward(
+        &self,
+        inputs: [&In<'_, R>; 5],
+        stats: &mut CudaSlice<f32>,
+        gradients: [&mut Out<'_, R>; 3],
+        shape: [usize; 3],
+    ) -> Result<(), ComputeError> {
+        R::attention_backward(self, inputs, stats, gradients, shape)
     }
 
     /// Who computes the matrix products.
@@ -491,6 +530,208 @@ impl Kernels {
         self.cublas
             .as_ref()
             .map_or(Matmul::Kernel, |cublas| cublas.matmul)
+    }
+
+    pub(crate) fn own_attention_backward(
+        &self,
+        inputs: [&In<'_, R>; 5],
+        stats: &mut CudaSlice<f32>,
+        [dq, dk, dv]: [&mut Out<'_, R>; 3],
+        shape: [usize; 3],
+    ) -> Result<(), ComputeError> {
+        let [q, k, v, _, d_out] = inputs;
+        self.attention_dq(inputs, &mut stats.as_view_mut(), dq, shape)?;
+        self.attention_dkv([q, k, v, d_out], &stats.as_view(), dk, dv, shape)
+    }
+
+    pub(crate) fn attention_dq(
+        &self,
+        [queries, keys, values, out, d_out]: [&In<'_, R>; 5],
+        stats: &mut Out<'_>,
+        dq: &mut Out<'_, R>,
+        [rows, heads, head_dim]: [usize; 3],
+    ) -> Result<(), ComputeError> {
+        let lens = [
+            queries.len(),
+            keys.len(),
+            values.len(),
+            out.len(),
+            d_out.len(),
+            dq.len(),
+            stats.len(),
+        ];
+        let (grid, [_, heads, head_dim]) =
+            shape::attention_backward(&lens, rows, heads, head_dim).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.attention_dq);
+        call.arg(queries);
+        call.arg(keys);
+        call.arg(values);
+        call.arg(out);
+        call.arg(d_out);
+        call.arg(stats);
+        call.arg(dq);
+        call.arg(&heads);
+        call.arg(&head_dim);
+        launch(&mut call, grid)
+    }
+
+    pub(crate) fn attention_dkv(
+        &self,
+        [queries, keys, values, d_out]: [&In<'_, R>; 4],
+        stats: &In<'_>,
+        dk: &mut Out<'_, R>,
+        dv: &mut Out<'_, R>,
+        [rows, heads, head_dim]: [usize; 3],
+    ) -> Result<(), ComputeError> {
+        let lens = [
+            queries.len(),
+            keys.len(),
+            values.len(),
+            d_out.len(),
+            dk.len(),
+            dv.len(),
+            stats.len(),
+        ];
+        let (grid, [rows, heads, head_dim]) =
+            shape::attention_backward(&lens, rows, heads, head_dim).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.attention_dkv);
+        call.arg(queries);
+        call.arg(keys);
+        call.arg(values);
+        call.arg(d_out);
+        call.arg(stats);
+        call.arg(dk);
+        call.arg(dv);
+        call.arg(&rows);
+        call.arg(&heads);
+        call.arg(&head_dim);
+        launch(&mut call, grid)
+    }
+
+    pub(crate) fn rms_norm_bwd(
+        &self,
+        [dy, x, gain]: [&In<'_, R>; 3],
+        dx: &mut Out<'_, R>,
+        per_row: &mut Out<'_, R>,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), ComputeError> {
+        let lens = [dy.len(), x.len(), gain.len(), dx.len(), per_row.len()];
+        let (grid, [rows, dim]) = shape::rms_norm_bwd(lens, rows, dim).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.rms_norm_bwd);
+        call.arg(dy);
+        call.arg(x);
+        call.arg(gain);
+        call.arg(dx);
+        call.arg(per_row);
+        call.arg(&rows);
+        call.arg(&dim);
+        call.arg(&EPS);
+        launch(&mut call, grid)
+    }
+
+    pub(crate) fn sum_rows(
+        &self,
+        x: &In<'_, R>,
+        y: &mut Out<'_, R>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), ComputeError> {
+        let lens = [x.len(), y.len()];
+        let (grid, [rows, cols]) = shape::sum_rows(lens, rows, cols).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.sum_rows);
+        call.arg(x);
+        call.arg(y);
+        call.arg(&rows);
+        call.arg(&cols);
+        launch(&mut call, grid)
+    }
+
+    pub(crate) fn swiglu_bwd(
+        &self,
+        [dy, gate, up]: [&In<'_, R>; 3],
+        d_gate: &mut Out<'_, R>,
+        d_up: &mut Out<'_, R>,
+        len: usize,
+    ) -> Result<(), ComputeError> {
+        let lens = [dy.len(), gate.len(), up.len(), d_gate.len(), d_up.len()];
+        let (grid, len) = shape::elementwise(&lens, len).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.swiglu_bwd);
+        call.arg(dy);
+        call.arg(gate);
+        call.arg(up);
+        call.arg(d_gate);
+        call.arg(d_up);
+        call.arg(&len);
+        launch(&mut call, grid)
+    }
+
+    pub(crate) fn cross_entropy(
+        &self,
+        logits: &In<'_, R>,
+        [targets, weights]: [&In<'_>; 2],
+        d_logits: &mut Out<'_, R>,
+        losses: &mut Out<'_>,
+        rows: usize,
+        vocab: usize,
+    ) -> Result<(), ComputeError> {
+        let lens = [
+            logits.len(),
+            targets.len(),
+            weights.len(),
+            d_logits.len(),
+            losses.len(),
+        ];
+        let (grid, [rows, vocab]) = shape::cross_entropy(lens, rows, vocab).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.cross_entropy);
+        call.arg(logits);
+        call.arg(targets);
+        call.arg(weights);
+        call.arg(d_logits);
+        call.arg(losses);
+        call.arg(&rows);
+        call.arg(&vocab);
+        launch(&mut call, grid)
+    }
+
+    pub(crate) fn squares(&self, x: &In<'_, R>, partial: &mut Out<'_>) -> Result<(), ComputeError> {
+        let lens = [x.len(), partial.len()];
+        let (grid, [len, stretch]) = shape::squares(lens).map_err(refused)?;
+        let mut call = self.stream.launch_builder(&self.squares);
+        call.arg(x);
+        call.arg(partial);
+        call.arg(&len);
+        call.arg(&stretch);
+        launch(&mut call, grid)
+    }
+
+    /// `parameters` is `[weights, first moment, second moment]`. The targets of
+    /// cross entropy are whole numbers below the vocabulary; see
+    /// `cross_entropy`.
+    pub(crate) fn adamw(
+        &self,
+        [weights, first, second]: [&mut Out<'_, R>; 3],
+        gradient: &In<'_, R>,
+        step: Step,
+    ) -> Result<(), ComputeError> {
+        let lens = [weights.len(), gradient.len(), first.len(), second.len()];
+        let (grid, len) = shape::elementwise(&lens, weights.len()).map_err(refused)?;
+        let [c1, c2] = step.correct;
+        let mut call = self.stream.launch_builder(&self.adamw);
+        call.arg(weights).arg(gradient).arg(first).arg(second);
+        call.arg(&len).arg(&step.rate).arg(&step.clip);
+        call.arg(&c1).arg(&c2);
+        call.arg(&ADAM_BETA1).arg(&ADAM_BETA2);
+        call.arg(&ADAM_EPS).arg(&ADAM_WEIGHT_DECAY);
+        call.arg(&step.number);
+        launch(&mut call, grid)
+    }
+}
+
+impl Kernels {
+    /// The kernels with their matrix products computed as `matmul` says.
+    pub(crate) fn with_matmul(runtime: &CudaRuntime, matmul: Matmul) -> Result<Self, ComputeError> {
+        Self::with_matmul_storing(runtime, matmul, DType::F32)
     }
 
     /// The same product through cuBLAS, which wants buffers of exactly the
@@ -537,186 +778,6 @@ impl Kernels {
         let mut call = self.stream.launch_builder(&self.scale);
         call.arg(y);
         call.arg(&len).arg(&factor);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn attention_dq(
-        &self,
-        [queries, keys, values, out, d_out]: [&In<'_>; 5],
-        stats: &mut Out<'_>,
-        dq: &mut Out<'_>,
-        [rows, heads, head_dim]: [usize; 3],
-    ) -> Result<(), ComputeError> {
-        let lens = [
-            queries.len(),
-            keys.len(),
-            values.len(),
-            out.len(),
-            d_out.len(),
-            dq.len(),
-            stats.len(),
-        ];
-        let (grid, [_, heads, head_dim]) =
-            shape::attention_backward(&lens, rows, heads, head_dim).map_err(refused)?;
-        let mut call = self.stream.launch_builder(&self.attention_dq);
-        call.arg(queries);
-        call.arg(keys);
-        call.arg(values);
-        call.arg(out);
-        call.arg(d_out);
-        call.arg(stats);
-        call.arg(dq);
-        call.arg(&heads);
-        call.arg(&head_dim);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn attention_dkv(
-        &self,
-        [queries, keys, values, d_out, stats]: [&In<'_>; 5],
-        dk: &mut Out<'_>,
-        dv: &mut Out<'_>,
-        [rows, heads, head_dim]: [usize; 3],
-    ) -> Result<(), ComputeError> {
-        let lens = [
-            queries.len(),
-            keys.len(),
-            values.len(),
-            d_out.len(),
-            dk.len(),
-            dv.len(),
-            stats.len(),
-        ];
-        let (grid, [rows, heads, head_dim]) =
-            shape::attention_backward(&lens, rows, heads, head_dim).map_err(refused)?;
-        let mut call = self.stream.launch_builder(&self.attention_dkv);
-        call.arg(queries);
-        call.arg(keys);
-        call.arg(values);
-        call.arg(d_out);
-        call.arg(stats);
-        call.arg(dk);
-        call.arg(dv);
-        call.arg(&rows);
-        call.arg(&heads);
-        call.arg(&head_dim);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn rms_norm_bwd(
-        &self,
-        [dy, x, gain]: [&In<'_>; 3],
-        dx: &mut Out<'_>,
-        per_row: &mut Out<'_>,
-        rows: usize,
-        dim: usize,
-    ) -> Result<(), ComputeError> {
-        let lens = [dy.len(), x.len(), gain.len(), dx.len(), per_row.len()];
-        let (grid, [rows, dim]) = shape::rms_norm_bwd(lens, rows, dim).map_err(refused)?;
-        let mut call = self.stream.launch_builder(&self.rms_norm_bwd);
-        call.arg(dy);
-        call.arg(x);
-        call.arg(gain);
-        call.arg(dx);
-        call.arg(per_row);
-        call.arg(&rows);
-        call.arg(&dim);
-        call.arg(&EPS);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn sum_rows(
-        &self,
-        x: &In<'_>,
-        y: &mut Out<'_>,
-        rows: usize,
-        cols: usize,
-    ) -> Result<(), ComputeError> {
-        let lens = [x.len(), y.len()];
-        let (grid, [rows, cols]) = shape::sum_rows(lens, rows, cols).map_err(refused)?;
-        let mut call = self.stream.launch_builder(&self.sum_rows);
-        call.arg(x);
-        call.arg(y);
-        call.arg(&rows);
-        call.arg(&cols);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn swiglu_bwd(
-        &self,
-        [dy, gate, up]: [&In<'_>; 3],
-        d_gate: &mut Out<'_>,
-        d_up: &mut Out<'_>,
-        len: usize,
-    ) -> Result<(), ComputeError> {
-        let lens = [dy.len(), gate.len(), up.len(), d_gate.len(), d_up.len()];
-        let (grid, len) = shape::elementwise(&lens, len).map_err(refused)?;
-        let mut call = self.stream.launch_builder(&self.swiglu_bwd);
-        call.arg(dy);
-        call.arg(gate);
-        call.arg(up);
-        call.arg(d_gate);
-        call.arg(d_up);
-        call.arg(&len);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn cross_entropy(
-        &self,
-        [logits, targets, weights]: [&In<'_>; 3],
-        d_logits: &mut Out<'_>,
-        losses: &mut Out<'_>,
-        rows: usize,
-        vocab: usize,
-    ) -> Result<(), ComputeError> {
-        let lens = [
-            logits.len(),
-            targets.len(),
-            weights.len(),
-            d_logits.len(),
-            losses.len(),
-        ];
-        let (grid, [rows, vocab]) = shape::cross_entropy(lens, rows, vocab).map_err(refused)?;
-        let mut call = self.stream.launch_builder(&self.cross_entropy);
-        call.arg(logits);
-        call.arg(targets);
-        call.arg(weights);
-        call.arg(d_logits);
-        call.arg(losses);
-        call.arg(&rows);
-        call.arg(&vocab);
-        launch(&mut call, grid)
-    }
-
-    pub(crate) fn squares(&self, x: &In<'_>, partial: &mut Out<'_>) -> Result<(), ComputeError> {
-        let lens = [x.len(), partial.len()];
-        let (grid, [len, stretch]) = shape::squares(lens).map_err(refused)?;
-        let mut call = self.stream.launch_builder(&self.squares);
-        call.arg(x);
-        call.arg(partial);
-        call.arg(&len);
-        call.arg(&stretch);
-        launch(&mut call, grid)
-    }
-
-    /// `parameters` is `[weights, first moment, second moment]`. The targets of
-    /// cross entropy are whole numbers below the vocabulary; see
-    /// `cross_entropy`.
-    pub(crate) fn adamw(
-        &self,
-        [weights, first, second]: [&mut Out<'_>; 3],
-        gradient: &In<'_>,
-        step: Step,
-    ) -> Result<(), ComputeError> {
-        let lens = [weights.len(), gradient.len(), first.len(), second.len()];
-        let (grid, len) = shape::elementwise(&lens, weights.len()).map_err(refused)?;
-        let [c1, c2] = step.correct;
-        let mut call = self.stream.launch_builder(&self.adamw);
-        call.arg(weights).arg(gradient).arg(first).arg(second);
-        call.arg(&len).arg(&step.rate).arg(&step.clip);
-        call.arg(&c1).arg(&c2);
-        call.arg(&ADAM_BETA1).arg(&ADAM_BETA2);
-        call.arg(&ADAM_EPS).arg(&ADAM_WEIGHT_DECAY);
         launch(&mut call, grid)
     }
 }

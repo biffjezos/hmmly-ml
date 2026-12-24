@@ -93,13 +93,46 @@ impl Matmul {
     pub(crate) fn is_half(self) -> bool {
         matches!(self, Self::CublasF16 | Self::CublasBf16)
     }
+}
 
-    /// What the trainer multiplies the loss by, so that small gradients keep
-    /// their digits. Only fp16 has too narrow an exponent without it.
-    pub(crate) fn loss_scale(self) -> f32 {
-        if self == Self::CublasF16 { 1024.0 } else { 1.0 }
+/// What the card holds a model of `model`'s format as: its own half format,
+/// with the crate's kernels or cuBLAS in that format; `f32` for a model in
+/// `f32` and for a choice that asks for other arithmetic.
+pub(crate) fn storage(model: DType, matmul: Matmul) -> DType {
+    if matmul == Matmul::Kernel || matmul.half_format() == Some(model) {
+        model
+    } else {
+        DType::F32
     }
 }
+
+/// What the trainer multiplies the loss by, so that small gradients keep
+/// their digits. Only fp16 has too narrow an exponent without it, whether
+/// the numbers are stored in it or only multiplied in it.
+pub(crate) fn loss_scale(storage: DType, matmul: Matmul) -> f32 {
+    if storage == DType::F16 || matmul == Matmul::CublasF16 {
+        1024.0
+    } else {
+        1.0
+    }
+}
+
+/// One of the two storages a model runs in.
+pub(crate) enum Held<F, H> {
+    Full(Box<F>),
+    Half(Box<H>),
+}
+
+/// Calls `$call` on what is held, whatever it stores.
+macro_rules! held {
+    ($held:expr, $it:ident => $call:expr) => {
+        match $held {
+            $crate::precision::Held::Full($it) => $call,
+            $crate::precision::Held::Half($it) => $call,
+        }
+    };
+}
+pub(crate) use held;
 
 /// cuBLAS and the half buffers the two factors of a product are converted
 /// into, which grow to the largest product seen.

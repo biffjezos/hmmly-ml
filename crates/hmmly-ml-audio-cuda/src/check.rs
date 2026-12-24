@@ -69,7 +69,8 @@ impl CardReport {
     #[must_use]
     pub fn passed(&self) -> bool {
         self.error.is_none()
-            && self.cases.len() == COMPARISONS * self.matmuls.len()
+            && self.cases.len()
+                == COMPARISONS * self.matmuls.len() + 2 * half_runs(&self.matmuls).count()
             && self.cublas_speeds.len() + 1 == self.matmuls.len()
             && self.cases.iter().all(|case| case.passed)
             && self.frames_per_second.is_some()
@@ -158,6 +159,29 @@ const CASES: [Case; 3] = [
 /// and `EnCodec`'s encoder and decoder.
 const COMPARISONS: usize = 2 * CASES.len() + 2;
 
+/// The half formats a model may be held in, each with the names of its two
+/// comparisons. Every card runs both, whichever its class would pick.
+const HALVES: [(Precision, &str, &str); 2] = [
+    (Precision::Float16, "fp16 model", "training, fp16 model"),
+    (Precision::Bfloat16, "bf16 model", "training, bf16 model"),
+];
+
+/// The half models to compare and who computes their products: the own
+/// kernels, and cuBLAS in the same format where the card has it.
+fn half_runs(
+    matmuls: &[Matmul],
+) -> impl Iterator<Item = ((Precision, &'static str, &'static str), Matmul)> {
+    HALVES.into_iter().flat_map(move |half| {
+        matmuls
+            .iter()
+            .copied()
+            .filter(move |&matmul| {
+                matmul == Matmul::Kernel || matmul.half_format() == Some(half.0.dtype())
+            })
+            .map(move |matmul| (half, matmul))
+    })
+}
+
 /// Largest allowed difference, relative to the largest reference value.
 const TOLERANCE: f32 = 1e-3;
 
@@ -178,7 +202,10 @@ struct Case {
     memory: usize,
 }
 
-fn model(case: &Case) -> Result<MusicTransformer, Box<dyn std::error::Error>> {
+fn model(
+    case: &Case,
+    precision: Precision,
+) -> Result<MusicTransformer, Box<dyn std::error::Error>> {
     let config = GeneratorConfig {
         architecture_id: ARCHITECTURE_ID.to_owned(),
         codec_id: CODEC_ID.to_owned(),
@@ -194,7 +221,7 @@ fn model(case: &Case) -> Result<MusicTransformer, Box<dyn std::error::Error>> {
         context_frames: case.context,
         chunk_frames: case.chunk,
         memory_tokens: case.memory,
-        precision: Precision::Float32,
+        precision,
     };
     let (d, f) = (case.hidden, case.ffn);
     let mut rng = Rng::seed_from_u64(1);
@@ -242,9 +269,10 @@ fn difference(reference: &[f32], other: &[f32], floor: f32) -> f32 {
 fn compare(
     runtime: &CudaRuntime,
     case: &Case,
+    precision: Precision,
     matmul: Matmul,
 ) -> Result<f32, Box<dyn std::error::Error>> {
-    let model = model(case)?;
+    let model = model(case, precision)?;
     let mut cpu = CpuEngine::new(&model);
     let mut gpu = CudaEngine::with_matmul(runtime, &model, matmul)?;
     let mut frames: Vec<Frame> = (0..max_history(model.config())).map(frame).collect();
@@ -308,9 +336,10 @@ fn chunk_of(example: &Example, history: usize, state: Option<Vec<f32>>) -> Chunk
 fn compare_training(
     runtime: &CudaRuntime,
     case: &Case,
+    precision: Precision,
     matmul: Matmul,
 ) -> Result<f32, Box<dyn std::error::Error>> {
-    let model = model(case)?;
+    let model = model(case, precision)?;
     let history = max_history(model.config());
     let mut cpu = CpuTrainer::new(model.clone(), None)?;
     let mut gpu = CudaTrainer::with_matmul(runtime, model, None, matmul)?;
@@ -343,7 +372,7 @@ fn training_speed(
     case: &Case,
     matmul: Matmul,
 ) -> Result<f64, Box<dyn std::error::Error>> {
-    let model = model(case)?;
+    let model = model(case, Precision::Float32)?;
     let history = max_history(model.config());
     let state = vec![1.0; case.memory * case.hidden];
     let example = example(case.chunk, history);
@@ -375,7 +404,7 @@ fn speed(
     cancel: &AtomicBool,
     log: &mut dyn FnMut(&str),
 ) -> Result<Option<f64>, Box<dyn std::error::Error>> {
-    let model = model(&SPEED)?;
+    let model = model(&SPEED, Precision::Float32)?;
     let mut engine = CudaEngine::with_matmul(runtime, &model, matmul)?;
     let options = GenerateOptions {
         seconds: 8,
@@ -409,9 +438,12 @@ fn record(
     matmul: Matmul,
     difference: f32,
 ) {
+    let half_model = HALVES
+        .iter()
+        .any(|&(_, run, training)| name == run || name == training);
     let tolerance = match matmul {
-        Matmul::Kernel | Matmul::CublasF32 => TOLERANCE,
-        Matmul::CublasTf32 | Matmul::CublasF16 | Matmul::CublasBf16 => COARSE_TOLERANCE,
+        Matmul::Kernel | Matmul::CublasF32 if !half_model => TOLERANCE,
+        _ => COARSE_TOLERANCE,
     };
     let passed = difference <= tolerance;
     log(&format!(
@@ -499,10 +531,11 @@ fn check_card(
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(());
                 }
+                let precision = Precision::Float32;
                 let difference = if training {
-                    compare_training(&runtime, case, matmul)?
+                    compare_training(&runtime, case, precision, matmul)?
                 } else {
-                    compare(&runtime, case, matmul)?
+                    compare(&runtime, case, precision, matmul)?
                 };
                 record(card, log, name, matmul, difference);
             }
@@ -511,6 +544,18 @@ fn check_card(
             return Ok(());
         }
         codec_seconds.push(check_codec(card, &runtime, matmul, log)?);
+    }
+    for ((precision, run, training), matmul) in half_runs(&card.matmuls.clone()) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let difference = compare(&runtime, &CASES[0], precision, matmul)?;
+        record(card, log, run, matmul, difference);
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let difference = compare_training(&runtime, &CASES[0], precision, matmul)?;
+        record(card, log, training, matmul, difference);
     }
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
@@ -604,7 +649,7 @@ mod tests {
         };
         let card = CardReport {
             matmuls: vec![Matmul::Kernel],
-            cases: vec![case(true); COMPARISONS],
+            cases: vec![case(true); COMPARISONS + 4],
             frames_per_second: Some(1.0),
             seconds_per_step: Some(1.0),
             encode_seconds: Some(1.0),
@@ -627,7 +672,8 @@ mod tests {
         let mut half = card.clone();
         half.matmuls.push(Matmul::CublasF16);
         assert!(!report(half.clone()).passed());
-        half.cases.extend(vec![case(true); COMPARISONS]);
+        // Its own comparisons and the fp16 model's two with it.
+        half.cases.extend(vec![case(true); COMPARISONS + 2]);
         assert!(!report(half.clone()).passed());
         half.cublas_speeds.push(CublasSpeed {
             matmul: Matmul::CublasF16,

@@ -327,17 +327,36 @@ extern "C" __global__ void squares(const real* __restrict__ x,
 }
 
 // One AdamW step with the gradient scaled by clip; c1 and c2 are the bias
-// corrections.
-extern "C" __global__ void adamw(float* __restrict__ w, const float* __restrict__ g,
-                                 float* __restrict__ m, float* __restrict__ v,
+// corrections. In half storage v holds the second moment's square root and
+// the three results are rounded stochastically, as AdamW::round_to does at
+// this step.
+extern "C" __global__ void adamw(real* __restrict__ w, const real* __restrict__ g,
+                                 real* __restrict__ m, real* __restrict__ v,
                                  int len, float rate, float clip, float c1, float c2,
-                                 float beta1, float beta2, float eps, float decay) {
+                                 float beta1, float beta2, float eps, float decay,
+                                 unsigned long long step) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= len) return;
-    const float grad = g[i] * clip;
-    m[i] = beta1 * m[i] + (1.0f - beta1) * grad;
-    v[i] = beta2 * v[i] + (1.0f - beta2) * grad * grad;
-    w[i] = w[i] * (1.0f - rate * decay) - rate * (m[i] / c1) / (sqrtf(v[i] / c2) + eps);
+    const float grad = load(g[i]) * clip;
+    const float first = beta1 * load(m[i]) + (1.0f - beta1) * grad;
+#ifdef REAL_HALF
+    const float held = load(v[i]) * load(v[i]);
+#else
+    const float held = v[i];
+#endif
+    const float second = beta2 * held + (1.0f - beta2) * grad * grad;
+    const float weight =
+        load(w[i]) * (1.0f - rate * decay) - rate * (first / c1) / (sqrtf(second / c2) + eps);
+#ifdef REAL_HALF
+    const unsigned long long seed = (step << 32) ^ (unsigned long long)i;
+    w[i] = store_stochastic(weight, seed);
+    m[i] = store_stochastic(first, seed ^ (1ULL << 29));
+    v[i] = store_stochastic(sqrtf(second), seed ^ (2ULL << 29));
+#else
+    w[i] = weight;
+    m[i] = first;
+    v[i] = second;
+#endif
 }
 
 // y[len] = x in a half format.

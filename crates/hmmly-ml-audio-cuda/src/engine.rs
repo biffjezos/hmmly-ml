@@ -14,17 +14,12 @@ use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
 use crate::kernels::{Kernels, Real, Stored};
 use crate::layout::Ranges;
+use crate::precision::{Held, held, storage};
 use crate::shape::MAX_HEAD_DIM;
 
 /// A model on a CUDA device, ready to generate.
 pub struct CudaEngine<'a> {
-    held: Held<'a>,
-}
-
-/// The engine by what the card holds the numbers as.
-enum Held<'a> {
-    Full(Box<Core<'a, f32>>),
-    Half(Box<Core<'a, u16>>),
+    held: Held<Core<'a, f32>, Core<'a, u16>>,
 }
 
 /// The engine itself.
@@ -97,16 +92,13 @@ impl<'a> CudaEngine<'a> {
         model: &'a MusicTransformer,
         matmul: Matmul,
     ) -> Result<Self, ComputeError> {
-        let dtype = model.config().precision.dtype();
-        // A half model stays in half unless the caller chose other arithmetic.
-        let in_half = dtype != DType::F32
-            && (matmul == Matmul::Kernel || matmul.half_format() == Some(dtype));
-        let held = if in_half {
+        let dtype = storage(model.config().precision.dtype(), matmul);
+        let held = if dtype == DType::F32 {
+            let kernels = Kernels::with_matmul(runtime, matmul)?;
+            Held::Full(Box::new(Core::new(runtime, model, kernels, dtype)?))
+        } else {
             let kernels = Kernels::with_matmul_storing(runtime, matmul, dtype)?;
             Held::Half(Box::new(Core::new(runtime, model, kernels, dtype)?))
-        } else {
-            let kernels = Kernels::with_matmul(runtime, matmul)?;
-            Held::Full(Box::new(Core::new(runtime, model, kernels, DType::F32)?))
         };
         Ok(Self { held })
     }
@@ -237,16 +229,6 @@ impl<R: Real> Engine for Core<'_, R> {
         }
         Ok(logits)
     }
-}
-
-/// Calls `$call` on the engine of either storage.
-macro_rules! held {
-    ($held:expr, $engine:ident => $call:expr) => {
-        match $held {
-            Held::Full($engine) => $call,
-            Held::Half($engine) => $call,
-        }
-    };
 }
 
 impl Engine for CudaEngine<'_> {

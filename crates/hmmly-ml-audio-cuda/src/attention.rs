@@ -4,7 +4,7 @@
 //! `dk = ds^T q` and `dv = p^T d_out`. The crate's own kernels, which hold no
 //! score matrix, serve [`crate::Matmul::Kernel`] and the single frames.
 
-use cudarc::driver::{CudaSlice, PushKernelArg};
+use cudarc::driver::PushKernelArg;
 use hmmly_compute::ComputeError;
 
 use crate::kernels::{In, Kernels, Out, Stored, launch, refused};
@@ -12,22 +12,14 @@ use crate::precision::Cublas;
 use crate::shape;
 
 impl Kernels {
-    /// The gradients at the queries, keys and values of rows that saw only
-    /// each other. `inputs` are `q`, `k`, `v`, the output and its gradient.
-    pub(crate) fn attention_backward(
+    /// [`Kernels::attention_backward`] as matrix products.
+    pub(crate) fn matrix_attention_backward(
         &self,
-        inputs: [&In<'_>; 5],
-        stats: &mut CudaSlice<f32>,
+        cublas: &Cublas,
+        [q, k, v, out, d_out]: [&In<'_>; 5],
         mut gradients: [&mut Out<'_>; 3],
         shape: [usize; 3],
     ) -> Result<(), ComputeError> {
-        let [q, k, v, out, d_out] = inputs;
-        let Some(cublas) = &self.cublas else {
-            let [dq, dk, dv] = gradients;
-            self.attention_dq(inputs, &mut stats.as_view_mut(), dq, shape)?;
-            let stats = stats.as_view();
-            return self.attention_dkv([q, k, v, d_out, &stats], dk, dv, shape);
-        };
         let [rows, heads, head_dim] = shape;
         let (narrow, square) = (rows * head_dim, rows * rows);
         let mut buffers = cublas.heads.borrow_mut();
