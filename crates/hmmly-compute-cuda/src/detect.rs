@@ -1,13 +1,13 @@
 //! What CUDA offers on this machine, for an application to show and let its
 //! user choose from. No card is chosen here: the caller opens the ones it
-//! wants with [`CudaRuntime::new`], creates a model in a format they share
-//! ([`hmmly_compute::common_dtypes`]) and hands them to the trainer.
+//! wants with [`CudaRuntime::new`] and computes in a format they share
+//! ([`hmmly_compute::common_dtypes`]).
 
+use crate::{CudaRuntime, device_count};
 use hmmly_compute::{
     BackendCaps, ComputeBackend, ComputeDevice, DType, DeviceFeature, DeviceInfo, DeviceReport,
     ReasonCode, Role, common_dtypes,
 };
-use hmmly_compute_cuda::{CudaRuntime, device_count};
 
 /// Every NVIDIA card, by the driver's number. A card that cannot be used is
 /// listed without formats. The roles carry the formats all usable cards
