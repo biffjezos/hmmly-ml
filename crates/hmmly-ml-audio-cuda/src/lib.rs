@@ -3,7 +3,7 @@
 //! the `gpu_check` example). One set of kernels serves every class from
 //! Pascal on. The matrix products of the music
 //! Transformer can run through cuBLAS instead, in fp32 on every card and in
-//! fp16 or bf16 on newer ones ([`Matmul`]).
+//! TF32, fp16 or bf16 on newer ones ([`Matmul`]).
 //!
 //! [`CudaEngine`] implements [`hmmly_ml_audio::generate::Engine`], so
 //! sampling, history and cancel are the CPU's own code. [`CudaTrainer`]

@@ -173,7 +173,12 @@ impl Kernels {
         let shape = MatmulShape { rows, inner, cols };
         let mut y = y.slice_mut(0..rows * cols);
         if !cublas.matmul.is_half() {
-            let factors = Factors::F32(x.slice(0..lens[0]), w.slice(0..lens[1]));
+            let (x, w) = (x.slice(0..lens[0]), w.slice(0..lens[1]));
+            let factors = if cublas.matmul == Matmul::CublasTf32 {
+                Factors::Tf32(x, w)
+            } else {
+                Factors::F32(x, w)
+            };
             return cublas.gemm.multiply(factors, ops, shape, &mut y);
         }
         let mut halves = cublas.halves(lens)?;

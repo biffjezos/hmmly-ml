@@ -156,9 +156,9 @@ const CODEC_COMPARISONS: usize = 2;
 /// Largest allowed difference, relative to the largest reference value.
 const TOLERANCE: f32 = 1e-3;
 
-/// The same with half matrix products, whose factors keep three or four
-/// digits.
-const HALF_TOLERANCE: f32 = 3e-2;
+/// The same with TF32 and half matrix products, whose factors keep three or
+/// four digits.
+const COARSE_TOLERANCE: f32 = 3e-2;
 
 struct Case {
     name: &'static str,
@@ -406,7 +406,7 @@ fn record(
 ) {
     let tolerance = match matmul {
         Matmul::Kernel | Matmul::CublasF32 => TOLERANCE,
-        Matmul::CublasF16 | Matmul::CublasBf16 => HALF_TOLERANCE,
+        Matmul::CublasTf32 | Matmul::CublasF16 | Matmul::CublasBf16 => COARSE_TOLERANCE,
     };
     let passed = difference <= tolerance;
     log(&format!(
@@ -477,11 +477,12 @@ fn check_card(
     let memory = card
         .memory_bytes
         .map_or_else(|| "unknown".to_owned(), |b| format!("{} MiB", b >> 20));
+    let class = runtime.class()?.name();
+    card.class = Some(class);
     log(&format!(
-        "device {}: {} (sm_{major}{minor}, memory {memory})",
+        "device {}: {} (sm_{major}{minor}, class {class}, memory {memory})",
         card.ordinal, card.name
     ));
-    card.class = Some(runtime.class()?.name());
     card.matmuls = Matmul::available(&runtime)?;
     if card.matmuls == [Matmul::Kernel] {
         log("cuBLAS is not installed: only the own kernel is checked");

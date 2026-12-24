@@ -24,6 +24,9 @@ pub enum Matmul {
     Kernel,
     /// cuBLAS, fp32, every card.
     CublasF32,
+    /// cuBLAS with fp32 factors rounded to TF32 by the tensor cores, Ampere
+    /// and newer.
+    CublasTf32,
     /// cuBLAS with fp16 factors, Volta and newer.
     CublasF16,
     /// cuBLAS with bfloat16 factors, Ampere and newer.
@@ -39,11 +42,19 @@ impl Matmul {
     pub fn available(runtime: &CudaRuntime) -> Result<Vec<Self>, ComputeError> {
         let mut choices = vec![Self::Kernel];
         if CublasGemm::new(runtime)?.is_some() {
-            choices.extend(runtime.dtypes().iter().map(|dtype| match dtype {
-                DType::F32 => Self::CublasF32,
-                DType::F16 => Self::CublasF16,
-                DType::Bf16 => Self::CublasBf16,
-            }));
+            // In the order `best` wants them: the last one wins.
+            let has = |dtype| runtime.dtypes().contains(&dtype);
+            choices.push(Self::CublasF32);
+            // TF32 came with bfloat16, in Ampere's tensor cores.
+            if has(DType::Bf16) {
+                choices.push(Self::CublasTf32);
+            }
+            if has(DType::F16) {
+                choices.push(Self::CublasF16);
+            }
+            if has(DType::Bf16) {
+                choices.push(Self::CublasBf16);
+            }
         }
         Ok(choices)
     }
@@ -64,6 +75,7 @@ impl Matmul {
         match self {
             Self::Kernel => "own kernel fp32",
             Self::CublasF32 => "cuBLAS fp32",
+            Self::CublasTf32 => "cuBLAS tf32",
             Self::CublasF16 => "cuBLAS fp16",
             Self::CublasBf16 => "cuBLAS bf16",
         }

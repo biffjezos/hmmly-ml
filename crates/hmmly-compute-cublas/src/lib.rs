@@ -1,5 +1,6 @@
-//! cuBLAS matrix product as an optional kernel provider: fp32 factors, or fp16
-//! and bf16 factors with an fp32 result.
+//! cuBLAS matrix product as an optional kernel provider: fp32 factors (summed
+//! in fp32 or, on tensor cores, in TF32), or fp16 and bf16 factors with an
+//! fp32 result.
 //!
 //! [`OPTION_ID`] is the option id a benchmark result carries for this
 //! provider. It is used only when stored results show it wins and matches the
@@ -40,6 +41,9 @@ pub const OPTION_ID: &str = "cublas";
 pub enum Factors<'a> {
     /// 32-bit floats.
     F32(CudaView<'a, f32>, CudaView<'a, f32>),
+    /// 32-bit floats that the tensor cores round to TF32 (a 10-bit
+    /// mantissa). Ampere and newer.
+    Tf32(CudaView<'a, f32>, CudaView<'a, f32>),
     /// 16-bit floats. cuBLAS uses tensor cores from Volta.
     F16(CudaView<'a, u16>, CudaView<'a, u16>),
     /// bfloat16. Ampere and newer.
@@ -184,20 +188,21 @@ impl CublasGemm {
         shape: MatmulShape,
         out: &mut CudaViewMut<'_, f32>,
     ) -> Result<(), ComputeError> {
+        use cublasComputeType_t::{CUBLAS_COMPUTE_32F as PLAIN, CUBLAS_COMPUTE_32F_FAST_TF32};
+        use cudaDataType::{CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F};
+        let ops = [a_op, b_op];
         match factors {
-            Factors::F32(a, b) => {
-                self.gemm(cudaDataType::CUDA_R_32F, [&a, &b], [a_op, b_op], shape, out)
-            }
-            Factors::F16(a, b) => {
-                self.gemm(cudaDataType::CUDA_R_16F, [&a, &b], [a_op, b_op], shape, out)
-            }
-            Factors::Bf16(a, b) => self.gemm(
-                cudaDataType::CUDA_R_16BF,
+            Factors::F32(a, b) => self.gemm(CUDA_R_32F, PLAIN, [&a, &b], ops, shape, out),
+            Factors::Tf32(a, b) => self.gemm(
+                CUDA_R_32F,
+                CUBLAS_COMPUTE_32F_FAST_TF32,
                 [&a, &b],
-                [a_op, b_op],
+                ops,
                 shape,
                 out,
             ),
+            Factors::F16(a, b) => self.gemm(CUDA_R_16F, PLAIN, [&a, &b], ops, shape, out),
+            Factors::Bf16(a, b) => self.gemm(CUDA_R_16BF, PLAIN, [&a, &b], ops, shape, out),
         }
     }
 
@@ -210,6 +215,7 @@ impl CublasGemm {
     fn gemm<T>(
         &self,
         format: cudaDataType,
+        compute: cublasComputeType_t,
         [a, b]: [&CudaView<'_, T>; 2],
         [a_op, b_op]: [Transpose; 2],
         shape: MatmulShape,
@@ -238,8 +244,8 @@ impl CublasGemm {
         // with those leading dimensions cuBLAS reads and writes only inside
         // the three buffers. `out` is a distinct `&mut`, so it does not alias
         // `a` or `b`. `alpha` and `beta` are f32 host values that live for
-        // the call, as an f32 compute type needs; beta is 0, so `out` is not
-        // read.
+        // the call, as both f32 compute types (plain and TF32) need; beta is 0,
+        // so `out` is not read.
         let status = unsafe {
             cublasGemmEx(
                 *self.blas.handle(),
@@ -259,7 +265,7 @@ impl CublasGemm {
                 out_ptr as *mut _,
                 cudaDataType::CUDA_R_32F,
                 call.ld_out,
-                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                compute,
                 cublasGemmAlgo_t::CUBLAS_GEMM_DFALT,
             )
         };
