@@ -1,6 +1,7 @@
 //! The shape of a music Transformer, with the bounds that make a shape read
 //! from a file safe to size buffers from.
 
+use hmmly_compute::{BackendCaps, ComputeBackend, common_dtypes};
 use hmmly_ml_ops::number::DType;
 use serde::{Deserialize, Serialize};
 
@@ -43,14 +44,39 @@ pub enum Precision {
 }
 
 impl Precision {
-    /// The format to create a model in on a device that computes with
-    /// `dtypes`: bfloat16 where it has it, else fp16, else fp32.
-    #[must_use]
-    pub fn best(dtypes: &[DType]) -> Self {
-        [(DType::Bf16, Self::Bfloat16), (DType::F16, Self::Float16)]
+    /// The format to create a new model in for the chosen `cards` (their
+    /// ordinals) of `caps`. On CUDA it is the narrowest format every card
+    /// computes with: bfloat16, else fp16, else fp32. On wgpu it is bfloat16,
+    /// which every device stores while it computes in fp32. The CPU takes no
+    /// cards and fp32. A model that exists keeps its own format.
+    ///
+    /// # Errors
+    /// [`ConfigError::Unsupported`] on a GPU for no card, or a card that
+    /// `caps` does not list as usable.
+    pub fn for_new_model(caps: &BackendCaps, cards: &[u32]) -> Result<Self, ConfigError> {
+        if caps.backend == ComputeBackend::Cpu {
+            return Ok(Self::Float32);
+        }
+        let chosen = cards
+            .iter()
+            .map(|&card| {
+                caps.devices
+                    .iter()
+                    .find(|device| device.info.ordinal == card && !device.dtypes.is_empty())
+                    .ok_or(ConfigError::Unsupported("card"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if chosen.is_empty() {
+            return Err(ConfigError::Unsupported("no card"));
+        }
+        if caps.backend == ComputeBackend::Wgpu {
+            return Ok(Self::Bfloat16);
+        }
+        let common = common_dtypes(chosen);
+        Ok([(DType::Bf16, Self::Bfloat16), (DType::F16, Self::Float16)]
             .into_iter()
-            .find(|(dtype, _)| dtypes.contains(dtype))
-            .map_or(Self::Float32, |(_, precision)| precision)
+            .find(|(dtype, _)| common.contains(dtype))
+            .map_or(Self::Float32, |(_, precision)| precision))
     }
 
     /// The number format.
@@ -254,7 +280,57 @@ impl GeneratorConfig {
 
 #[cfg(test)]
 mod tests {
+    use hmmly_compute::{DeviceInfo, DeviceReport, Role};
+
     use super::*;
+
+    fn caps(backend: ComputeBackend, cards: &[&[DType]]) -> BackendCaps {
+        BackendCaps {
+            backend,
+            train: Role::supported(Vec::new()),
+            infer: Role::supported(Vec::new()),
+            devices: cards
+                .iter()
+                .zip(0..)
+                .map(|(dtypes, ordinal)| DeviceReport {
+                    info: DeviceInfo {
+                        backend,
+                        ordinal,
+                        name: "card".to_owned(),
+                        total_memory_bytes: None,
+                    },
+                    adapter: None,
+                    limits: None,
+                    features: Vec::new(),
+                    dtypes: dtypes.to_vec(),
+                    compute_class: None,
+                })
+                .collect(),
+            compute_class: None,
+        }
+    }
+
+    #[test]
+    fn a_new_model_takes_the_format_all_chosen_cards_have() {
+        use DType::{Bf16, F16, F32};
+        let pick = |caps: &BackendCaps, cards: &[u32]| Precision::for_new_model(caps, cards).ok();
+        let cuda = caps(
+            ComputeBackend::Cuda,
+            &[&[F32, F16, Bf16], &[F32, F16], &[F32], &[]],
+        );
+        assert_eq!(pick(&cuda, &[0]), Some(Precision::Bfloat16));
+        assert_eq!(pick(&cuda, &[0, 1]), Some(Precision::Float16));
+        assert_eq!(pick(&cuda, &[0, 1, 2]), Some(Precision::Float32));
+        // No card, one that cannot be used, one that is not there.
+        assert_eq!(pick(&cuda, &[]), None);
+        assert_eq!(pick(&cuda, &[0, 3]), None);
+        assert_eq!(pick(&cuda, &[4]), None);
+        let wgpu = caps(ComputeBackend::Wgpu, &[&[F32]]);
+        assert_eq!(pick(&wgpu, &[0]), Some(Precision::Bfloat16));
+        assert_eq!(pick(&wgpu, &[]), None);
+        let cpu = caps(ComputeBackend::Cpu, &[]);
+        assert_eq!(pick(&cpu, &[]), Some(Precision::Float32));
+    }
 
     fn base() -> GeneratorConfig {
         let shape = Shape {
