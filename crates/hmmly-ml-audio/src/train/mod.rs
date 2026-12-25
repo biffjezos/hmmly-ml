@@ -5,7 +5,6 @@
 //! training data is the caller's.
 
 mod backward;
-mod cards;
 mod checkpoint;
 mod cpu;
 mod host;
@@ -22,7 +21,6 @@ use crate::config::{CODEBOOK_SIZE, GeneratorConfig};
 use crate::generate::max_history;
 use crate::model::{BOS, EOS, ForwardError, Frame};
 
-pub use cards::{Cards, Replicated, step_cards};
 pub use checkpoint::{load_optimizer, save_optimizer};
 pub use cpu::CpuTrainer;
 pub use host::{check_chunk, embedding_gradient, resumed, row_weights, targets};

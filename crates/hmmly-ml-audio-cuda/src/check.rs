@@ -10,13 +10,14 @@ use hmmly_compute::ComputeDevice;
 use hmmly_compute_cuda::{CudaRuntime, device_count};
 pub use hmmly_ml_audio::check::CaseReport;
 use hmmly_ml_audio::check::{
-    CASES, COARSE_TOLERANCE, CODEC, Case, HALVES, REPLICAS, SPECTRAL, TOLERANCE, chunk_of,
-    codec_audio, codec_frames, compare_inference, compare_replicas, compare_spectral,
-    compare_training, difference, example, judge, model, one_step,
+    CASES, COARSE_TOLERANCE, CODEC, Case, HALVES, SPECTRAL, TOLERANCE, chunk_of, codec_audio,
+    codec_frames, compare_inference, compare_spectral, compare_training, difference, example,
+    judge, model, one_step,
 };
 use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder, SegmentDecoder};
 use hmmly_ml_audio::config::{FRAME_RATE, Precision};
 use hmmly_ml_audio::generate::{GenerateOptions, generate, max_history};
+use hmmly_ml_audio::train::{CpuTrainer, TrainEngine};
 
 use crate::{
     CudaEncodecDecoder, CudaEncodecEncoder, CudaEngine, CudaTrainer, Matmul, SpectralEngine,
@@ -120,6 +121,17 @@ impl Report {
 /// and `EnCodec`'s encoder and decoder.
 const COMPARISONS: usize = 2 * CASES.len() + 2;
 
+/// The models two replicas are trained with, each with its comparison's name
+/// on one card and across the cards.
+const REPLICAS: [(Precision, &str, &str); 2] = [
+    (Precision::Float32, "two replicas", "all cards"),
+    (
+        Precision::Float16,
+        "two replicas, fp16 model",
+        "all cards, fp16 model",
+    ),
+];
+
 /// The half models to compare and who computes their products: the own
 /// kernels, and cuBLAS in the same format where the card has it.
 fn half_runs(
@@ -161,15 +173,41 @@ async fn compare_trainer(
     compare_training(&mut gpu, model, case).await
 }
 
-/// [`compare_replicas`] on `cards`.
-async fn replicas(
+/// Three steps on a batch of two different chunks, on `cards` and on the CPU:
+/// losses, states, weights and first moments, and that every card holds the
+/// same. Differences between replicas count as infinite.
+async fn compare_replicas(
     cards: &[CudaRuntime],
     case: &Case,
     precision: Precision,
 ) -> Result<f32, Box<dyn std::error::Error>> {
     let model = model(case, precision)?;
-    let mut gpu = CudaTrainer::new(cards, model.clone(), None)?;
-    compare_replicas(&mut gpu, model, case).await
+    let history = max_history(model.config());
+    let mut cpu = CpuTrainer::new(model.clone(), None)?;
+    let mut gpu = CudaTrainer::new(cards, model, None)?;
+    let examples = [example(case.chunk, 0), example(case.chunk, history)];
+    let chunks = [
+        chunk_of(&examples[0], 0, None),
+        chunk_of(&examples[1], history, None),
+    ];
+    let mut worst = 0.0f32;
+    for _ in 0..3 {
+        let reference = cpu.step_batch(&chunks, 1e-4).await?;
+        let other = gpu.step_batch(&chunks, 1e-4).await?;
+        for ((loss, state), (other_loss, other_state)) in reference.iter().zip(&other) {
+            worst = worst.max(difference(&[*loss], &[*other_loss], 1.0));
+            worst = worst.max(difference(state, other_state, 1.0));
+        }
+        if !gpu.replicas_match()? {
+            return Ok(f32::INFINITY);
+        }
+    }
+    let (model, optimizer) = cpu.snapshot().await?;
+    let (other_model, other_optimizer) = gpu.snapshot().await?;
+    worst = worst.max(difference(model.weights(), other_model.weights(), 1.0));
+    let floor = f32::MIN_POSITIVE;
+    worst = worst.max(difference(&optimizer.first, &other_optimizer.first, floor));
+    Ok(worst)
 }
 
 /// Seconds for one training step of `case`'s model on a full chunk after a
@@ -412,7 +450,7 @@ async fn check_once(
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let difference = replicas(&twice, &CASES[0], precision).await?;
+        let difference = compare_replicas(&twice, &CASES[0], precision).await?;
         record(card, log, name, Matmul::Kernel, difference);
     }
     Ok(())
@@ -433,7 +471,7 @@ async fn check_together(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let difference = replicas(&cards, &CASES[0], precision).await?;
+        let difference = compare_replicas(&cards, &CASES[0], precision).await?;
         let mut card = CardReport::default();
         record(&mut card, log, name, Matmul::Kernel, difference);
         report.together.append(&mut card.cases);
