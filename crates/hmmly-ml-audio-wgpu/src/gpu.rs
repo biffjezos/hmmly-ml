@@ -111,6 +111,9 @@ pub(crate) struct Gpu {
     /// Bytes of the storage buffers made, for the memory estimates' test.
     #[cfg(test)]
     pub(crate) made: Arc<std::sync::atomic::AtomicU64>,
+    /// Held until the last clone of a test's device is dropped.
+    #[cfg(test)]
+    pub(crate) _turn: Option<Arc<crate::test_device::Turn>>,
 }
 
 /// A storage buffer and the number of values it holds. A clone is the same
@@ -129,6 +132,8 @@ impl Gpu {
             queue: device.queue().clone(),
             #[cfg(test)]
             made: Arc::default(),
+            #[cfg(test)]
+            _turn: None,
         }
     }
 
