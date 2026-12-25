@@ -8,6 +8,10 @@
 //! and there is no fallback to another backend. A caller that wants the CPU
 //! uses `hmmly-compute-cpu` explicitly.
 
+mod detect;
+
+pub use detect::detect;
+
 use hmmly_compute::{ComputeBackend, ComputeDevice, ComputeError, DType, DeviceInfo};
 
 /// Why an adapter was refused, or `None` if it is a real GPU.
@@ -63,6 +67,24 @@ pub fn features_to_request(adapter: wgpu::Features) -> wgpu::Features {
     adapter & wgpu::Features::SHADER_F16
 }
 
+fn instance() -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle())
+}
+
+/// The adapter [`WgpuDevice::request`] opens, before it is checked.
+async fn default_adapter(
+    instance: &wgpu::Instance,
+) -> Result<wgpu::Adapter, wgpu::RequestAdapterError> {
+    instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            ..Default::default()
+        })
+        .await
+}
+
 /// One initialized wgpu device and queue.
 ///
 /// Keep it inside the process's single-owner executor, like any device.
@@ -81,14 +103,7 @@ impl WgpuDevice {
     /// adapter or it is a software or unknown-type adapter.
     pub async fn request(ordinal: u32) -> Result<Self, ComputeError> {
         check_ordinal(ordinal)?;
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                ..Default::default()
-            })
+        let adapter = default_adapter(&instance())
             .await
             .map_err(|error| ComputeError::Initialization(format!("no wgpu adapter: {error}")))?;
         let adapter_info = adapter.get_info();
