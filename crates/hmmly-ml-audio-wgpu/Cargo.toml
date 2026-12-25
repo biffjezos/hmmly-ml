@@ -1,0 +1,21 @@
+[package]
+name = "hmmly-ml-audio-wgpu"
+description = "The models on Vulkan, Metal, DX12 and WebGPU"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hmmly-compute.workspace = true
+hmmly-compute-wgpu.workspace = true
+hmmly-ml-audio = { path = "../hmmly-ml-audio" }
+thiserror.workspace = true
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }
+pollster.workspace = true
+
+[lints]
+workspace = true

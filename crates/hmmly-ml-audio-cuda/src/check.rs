@@ -10,6 +10,8 @@ use hmmly_audio::Planar;
 use hmmly_compute::ComputeDevice;
 use hmmly_compute_cuda::{CudaRuntime, device_count};
 use hmmly_ml_audio::artifact::MusicTransformer;
+pub use hmmly_ml_audio::check::CaseReport;
+use hmmly_ml_audio::check::{SPECTRAL, TOLERANCE, compare_spectral, difference};
 use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder, SAMPLES_PER_FRAME, SEGMENT_FRAMES};
 use hmmly_ml_audio::config::{
     ARCHITECTURE_ID, CODEBOOK_SIZE, CODEBOOKS, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE,
@@ -17,26 +19,12 @@ use hmmly_ml_audio::config::{
 };
 use hmmly_ml_audio::generate::{CpuEngine, Engine, GenerateOptions, generate, max_history};
 use hmmly_ml_audio::model::{BOS, Frame};
-use hmmly_ml_audio::spectral::{self, Frames, Preprocessing};
 use hmmly_ml_audio::train::{Chunk, CpuTrainer, Example, TrainEngine, TrainError};
 use hmmly_ml_llm_ops::Rng;
 
 use crate::{
     CudaEncodecDecoder, CudaEncodecEncoder, CudaEngine, CudaTrainer, Matmul, SpectralEngine,
 };
-
-/// What one comparison with the CPU reference found.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CaseReport {
-    /// Which model.
-    pub name: &'static str,
-    /// Who computed the matrix products.
-    pub matmul: Matmul,
-    /// The largest difference, relative to the largest reference value.
-    pub difference: f32,
-    /// Whether the difference is within the tolerance.
-    pub passed: bool,
-}
 
 /// The check of one card.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -174,9 +162,6 @@ const CASES: [Case; 3] = [
 /// and `EnCodec`'s encoder and decoder.
 const COMPARISONS: usize = 2 * CASES.len() + 2;
 
-/// The name of the Spectral model's comparison, which has no matrix products.
-const SPECTRAL: &str = "spectral";
-
 /// The models two replicas are trained with, each with its comparison's name
 /// on one card and across the cards.
 const REPLICAS: [(Precision, &str, &str); 2] = [
@@ -210,9 +195,6 @@ fn half_runs(
             .map(move |matmul| (half, matmul))
     })
 }
-
-/// Largest allowed difference, relative to the largest reference value.
-const TOLERANCE: f32 = 1e-3;
 
 /// The same with TF32 and half matrix products, whose factors keep three or
 /// four digits.
@@ -274,24 +256,6 @@ fn model(
         config,
         weights,
     )?)
-}
-
-/// The largest difference relative to the largest reference value, but to no
-/// less than `floor`.
-fn difference(reference: &[f32], other: &[f32], floor: f32) -> f32 {
-    if reference.len() != other.len() {
-        return f32::INFINITY;
-    }
-    let largest = reference.iter().fold(floor, |m: f32, v| m.max(v.abs()));
-    let worst = reference
-        .iter()
-        .zip(other)
-        .map(|(a, b)| (a - b).abs())
-        .fold(
-            0.0,
-            |m: f32, d| if d.is_nan() { f32::INFINITY } else { m.max(d) },
-        );
-    worst / largest
 }
 
 /// Two chunks, the second with a state, then a few single frames with scores.
@@ -533,7 +497,7 @@ fn record(
     ));
     card.cases.push(CaseReport {
         name,
-        matmul,
+        matmul: matmul.name(),
         difference,
         passed,
     });
@@ -686,7 +650,7 @@ async fn check_once(
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let difference = compare_spectral(runtime).await?;
+    let difference = compare_spectral(&SpectralEngine::new(runtime)?).await?;
     record(card, log, SPECTRAL, Matmul::Kernel, difference);
     // Two copies of the model on one card run the path of several cards.
     let twice = [
@@ -701,35 +665,6 @@ async fn check_once(
         record(card, log, name, Matmul::Kernel, difference);
     }
     Ok(())
-}
-
-/// The Spectral model trained and played on the card and on the CPU, from the
-/// same random frames: the larger difference of the two.
-async fn compare_spectral(runtime: &CudaRuntime) -> Result<f32, Box<dyn std::error::Error>> {
-    let preprocessing = Preprocessing {
-        sample_rate: spectral::SAMPLE_RATE,
-        fft_size: 256,
-        hop_size: 64,
-    };
-    let mut rng = Rng::seed_from_u64(7);
-    let bytes: Vec<u8> = (0..40 * preprocessing.bins()?)
-        .flat_map(|_| rng.next_f32().to_le_bytes())
-        .collect();
-    let frames = Frames::from_le_bytes(&bytes, &preprocessing)?;
-    let mut reference = spectral::Model::new("check", frames.bins())?;
-    let mut card = reference.clone();
-    let engine = SpectralEngine::new(runtime)?;
-    // Twice, so that the second batch continues from the first.
-    for _ in 0..2 {
-        spectral::cpu::train(&mut reference, &frames)?;
-        engine.train(&mut card, &frames).await?;
-    }
-    let values = |m: &spectral::Model| [m.mean(), m.transitions()].concat();
-    let trained = difference(&values(&reference), &values(&card), 1e-3);
-    let run = AtomicBool::new(false);
-    let expected = spectral::cpu::generate(&reference, 0.1, 0.8, &run)?;
-    let played = engine.generate(&reference, 0.1, 0.8, &run).await?;
-    Ok(trained.max(difference(&expected, &played, 1e-3)))
 }
 
 /// Training with a replica on every card that was checked.
@@ -810,7 +745,7 @@ mod tests {
     fn only_a_complete_check_of_some_card_passes() {
         let case = |passed| CaseReport {
             name: "c",
-            matmul: Matmul::Kernel,
+            matmul: "kernel",
             difference: 0.0,
             passed,
         };

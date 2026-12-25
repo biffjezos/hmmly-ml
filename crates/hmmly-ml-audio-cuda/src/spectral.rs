@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cudarc::driver::{CudaFunction, CudaStream, DriverError, PushKernelArg};
 use hmmly_compute::ComputeError;
 use hmmly_compute_cuda::{CudaRuntime, GpuClass, KernelSources, SourceFile};
-use hmmly_ml_audio::spectral::{Frames, Model, SpectralError};
+use hmmly_ml_audio::spectral::{Engine, Frames, Model, SpectralError};
 
 use crate::kernels::{launch, refused};
 use crate::shape;
@@ -41,7 +41,9 @@ pub enum CudaSpectralError {
     Driver(#[from] DriverError),
 }
 
-/// Training and generation of the Spectral model on one card.
+/// Training and generation of the Spectral model on one card. Its methods
+/// block until the card is done, though the trait declares them `async`: run
+/// them on a thread that may block.
 pub struct SpectralEngine {
     stream: Arc<CudaStream>,
     mean: CudaFunction,
@@ -70,12 +72,12 @@ impl SpectralEngine {
             synthesis: load("spectral_synthesis")?,
         })
     }
+}
 
-    /// Learns a batch of frames.
-    ///
-    /// # Errors
-    /// As [`hmmly_ml_audio::spectral::cpu::train`], and if the card fails.
-    pub async fn train(&self, model: &mut Model, frames: &Frames) -> Result<(), CudaSpectralError> {
+impl Engine for SpectralEngine {
+    type Error = CudaSpectralError;
+
+    async fn train(&self, model: &mut Model, frames: &Frames) -> Result<(), CudaSpectralError> {
         let sampling = model.prepare(frames)?;
         let (bins, count) = (frames.bins(), frames.count());
         let batch = self.stream.clone_htod(frames.values())?;
@@ -116,13 +118,7 @@ impl SpectralEngine {
         Ok(())
     }
 
-    /// `seconds` of mono audio at
-    /// [`hmmly_ml_audio::spectral::SAMPLE_RATE`]. Setting `cancel` stops it
-    /// after the launch under way.
-    ///
-    /// # Errors
-    /// As [`hmmly_ml_audio::spectral::cpu::generate`], and if the card fails.
-    pub async fn generate(
+    async fn generate(
         &self,
         model: &Model,
         seconds: f32,

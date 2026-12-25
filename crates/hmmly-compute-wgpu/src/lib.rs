@@ -21,6 +21,9 @@ pub fn refusal_reason(info: &wgpu::AdapterInfo) -> Option<String> {
             "refusing software adapter {:?} ({:?}); a hardware GPU is required",
             info.name, info.backend
         )),
+        // A browser says nothing about the kind of its adapter but whether it
+        // is the software one, which arrives here as `Cpu`.
+        wgpu::DeviceType::Other if info.backend == wgpu::Backend::BrowserWebGpu => None,
         wgpu::DeviceType::Other => Some(format!(
             "refusing adapter {:?} of unknown type ({:?})",
             info.name, info.backend
@@ -164,6 +167,16 @@ mod tests {
     fn software_and_unknown_adapters_are_refused() {
         assert!(refusal_reason(&adapter(wgpu::DeviceType::Cpu)).is_some());
         assert!(refusal_reason(&adapter(wgpu::DeviceType::Other)).is_some());
+    }
+
+    #[test]
+    fn a_browsers_adapter_of_unknown_type_is_accepted_but_not_its_software_one() {
+        let browser = |device_type| wgpu::AdapterInfo {
+            device_type,
+            ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::BrowserWebGpu)
+        };
+        assert!(refusal_reason(&browser(wgpu::DeviceType::Other)).is_none());
+        assert!(refusal_reason(&browser(wgpu::DeviceType::Cpu)).is_some());
     }
 
     #[test]

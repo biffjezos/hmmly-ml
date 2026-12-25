@@ -9,6 +9,8 @@ mod file;
 
 pub(crate) use file::{MANIFEST_KEY, load_after_header};
 
+use std::sync::atomic::AtomicBool;
+
 use serde::{Deserialize, Serialize};
 
 /// The one sample rate, of the frames and of the audio made from them.
@@ -24,6 +26,30 @@ const GENERATED_FRAMES: (usize, usize) = (8, 110_000);
 /// Most frames a batch turns into transitions, roughly: a longer batch is
 /// sampled at a stride.
 const SAMPLED_PAIRS: usize = 4096;
+
+/// Training and generation on a GPU. Its methods are asynchronous because a
+/// browser cannot wait for its GPU. [`cpu`] is the reference.
+#[expect(
+    async_fn_in_trait,
+    reason = "a browser's futures are not Send, so the trait does not ask for it"
+)]
+pub trait Engine {
+    /// Why the device did not do what was asked.
+    type Error: std::error::Error + From<SpectralError>;
+
+    /// Learns a batch of frames, as [`cpu::train`] does.
+    async fn train(&self, model: &mut Model, frames: &Frames) -> Result<(), Self::Error>;
+
+    /// `seconds` of mono audio at [`SAMPLE_RATE`], as [`cpu::generate`]
+    /// makes it. Setting `cancel` stops it after the step under way.
+    async fn generate(
+        &self,
+        model: &Model,
+        seconds: f32,
+        temperature: f32,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<f32>, Self::Error>;
+}
 
 /// Why frames, a model or a request is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

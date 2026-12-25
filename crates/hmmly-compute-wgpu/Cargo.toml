@@ -10,5 +10,15 @@ publish.workspace = true
 hmmly-compute.workspace = true
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# A browser build without threads may treat wgpu's handles as Send and Sync,
+# which `ComputeDevice` asks of every device.
+wgpu = { version = "31", default-features = false, features = [
+    "std",
+    "webgpu",
+    "wgsl",
+    "fragile-send-sync-non-atomic-wasm",
+] }
+
 [lints]
 workspace = true
