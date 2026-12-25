@@ -363,8 +363,9 @@ impl Gpu {
         staging
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| signal.set(result));
-        // Natively this runs the callback; in a browser it does nothing and
-        // the event loop runs it while the future waits.
+        // Natively this runs the callback. A browser refuses to wait: its
+        // event loop runs the callback while the future is pending.
+        #[cfg(not(target_arch = "wasm32"))]
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|error| failed("waiting for the device", error))?;
