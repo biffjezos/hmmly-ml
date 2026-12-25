@@ -202,6 +202,29 @@ pub trait SegmentDecoder {
     }
 }
 
+/// A borrowed encoder encodes, so that one box holds any encoder, owned or
+/// borrowed.
+#[async_trait(?Send)]
+impl<T: SegmentEncoder + ?Sized> SegmentEncoder for &T {
+    async fn encode_segment(
+        &self,
+        audio: &Planar,
+    ) -> Result<Vec<Frame>, DeviceCodecError<ComputeError>> {
+        (**self).encode_segment(audio).await
+    }
+}
+
+/// As for [`SegmentEncoder`].
+#[async_trait(?Send)]
+impl<T: SegmentDecoder + ?Sized> SegmentDecoder for &T {
+    async fn decode_segment(
+        &self,
+        frames: &[Frame],
+    ) -> Result<[Vec<f32>; 2], DeviceCodecError<ComputeError>> {
+        (**self).decode_segment(frames).await
+    }
+}
+
 #[async_trait(?Send)]
 impl SegmentEncoder for EncodecEncoder {
     async fn encode_segment(
@@ -242,6 +265,10 @@ mod tests {
         let frames = crate::check::codec_frames();
         let go = AtomicBool::new(false);
         let [left, _] = cpu.decode_segment(&frames).unwrap();
+        // A box of a borrowed decoder, as an application holds any backend's.
+        let boxed: Box<dyn SegmentDecoder + '_> = Box::new(&cpu);
+        let [again, _] = pollster::block_on(boxed.decode_segment(&frames)).unwrap();
+        assert_eq!(again.len(), left.len());
         let song = pollster::block_on(decoder.decode(&frames, 2.0, &go)).unwrap();
         let found = song.channel(0).unwrap();
         assert_eq!(found.len(), left.len());
