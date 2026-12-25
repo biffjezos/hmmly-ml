@@ -27,6 +27,27 @@ pub struct CaseReport {
     pub passed: bool,
 }
 
+/// Judges one comparison against `tolerance` and logs the verdict.
+pub fn judge(
+    log: &mut dyn FnMut(&str),
+    name: &'static str,
+    matmul: &'static str,
+    difference: f32,
+    tolerance: f32,
+) -> CaseReport {
+    let passed = difference <= tolerance;
+    log(&format!(
+        "{name}, {matmul}: {} (largest difference {difference:e})",
+        if passed { "PASS" } else { "FAIL" }
+    ));
+    CaseReport {
+        name,
+        matmul,
+        difference,
+        passed,
+    }
+}
+
 /// The largest difference between `other` and `reference`, relative to the
 /// largest reference value or to `floor`; infinite for another length or a
 /// value that is not a number.
@@ -86,6 +107,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_verdict_is_logged_as_it_is_recorded() {
+        let mut lines = Vec::new();
+        let mut log = |line: &str| lines.push(line.to_owned());
+        assert!(judge(&mut log, "a", "kernel", 0.5, 0.5).passed);
+        assert!(!judge(&mut log, "b", "kernel", f32::INFINITY, 0.5).passed);
+        assert!(lines[0].starts_with("a, kernel: PASS"));
+        assert!(lines[1].starts_with("b, kernel: FAIL"));
+    }
 
     #[test]
     fn a_difference_is_relative_and_never_hidden() {

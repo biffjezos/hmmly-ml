@@ -11,7 +11,7 @@ use hmmly_compute::ComputeDevice;
 use hmmly_compute_cuda::{CudaRuntime, device_count};
 use hmmly_ml_audio::artifact::MusicTransformer;
 pub use hmmly_ml_audio::check::CaseReport;
-use hmmly_ml_audio::check::{SPECTRAL, TOLERANCE, compare_spectral, difference};
+use hmmly_ml_audio::check::{SPECTRAL, TOLERANCE, compare_spectral, difference, judge};
 use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder, SAMPLES_PER_FRAME, SEGMENT_FRAMES};
 use hmmly_ml_audio::config::{
     ARCHITECTURE_ID, CODEBOOK_SIZE, CODEBOOKS, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE,
@@ -489,18 +489,8 @@ fn record(
         Matmul::Kernel | Matmul::CublasF32 if !half_model => TOLERANCE,
         _ => COARSE_TOLERANCE,
     };
-    let passed = difference <= tolerance;
-    log(&format!(
-        "{name}, {}: {} (largest difference {difference:e})",
-        matmul.name(),
-        if passed { "PASS" } else { "FAIL" }
-    ));
-    card.cases.push(CaseReport {
-        name,
-        matmul: matmul.name(),
-        difference,
-        passed,
-    });
+    card.cases
+        .push(judge(log, name, matmul.name(), difference, tolerance));
 }
 
 /// `EnCodec` on one second of a made-up tone, with made-up weights of the real

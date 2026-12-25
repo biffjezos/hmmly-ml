@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use hmmly_compute::ComputeDevice;
 use hmmly_compute_wgpu::WgpuDevice;
-use hmmly_ml_audio::check::{CaseReport, SPECTRAL, TOLERANCE, compare_spectral};
+use hmmly_ml_audio::check::{CaseReport, SPECTRAL, TOLERANCE, compare_spectral, judge};
 
 use crate::SpectralEngine;
 
@@ -68,17 +68,8 @@ async fn check(
     }
     let engine = SpectralEngine::new(&device).await?;
     let difference = compare_spectral(&engine).await?;
-    let passed = difference <= TOLERANCE;
-    let verdict = if passed { "PASS" } else { "FAIL" };
-    log(&format!(
-        "{SPECTRAL}: difference {difference:.2e} {verdict}"
-    ));
-    report.cases.push(CaseReport {
-        name: SPECTRAL,
-        matmul: "kernel",
-        difference,
-        passed,
-    });
+    let case = judge(log, SPECTRAL, "kernel", difference, TOLERANCE);
+    report.cases.push(case);
     Ok(())
 }
 

@@ -11,7 +11,7 @@ hmmly-compute.workspace = true
 hmmly-compute-wgpu.workspace = true
 hmmly-ml-audio = { path = "../hmmly-ml-audio" }
 thiserror.workspace = true
-wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+wgpu.workspace = true
 
 [dev-dependencies]
 naga = { version = "31", features = ["wgsl-in"] }

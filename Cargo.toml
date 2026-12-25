@@ -47,6 +47,8 @@ thiserror = "2"
 async-trait = "0.1"
 # Runs the asynchronous engines in tests and examples.
 pollster = "0.4"
+# Each crate adds only its own backends.
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 hmmly-compute = { path = "crates/hmmly-compute" }
 hmmly-compute-cpu = { path = "crates/hmmly-compute-cpu" }
 hmmly-compute-cublas = { path = "crates/hmmly-compute-cublas" }
