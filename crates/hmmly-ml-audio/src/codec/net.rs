@@ -1,5 +1,5 @@
 //! The network of `EnCodec`, written once over the operations a device offers:
-//! [`Ops`] is implemented by the CPU reference here and by the CUDA crate.
+//! [`Ops`] is implemented by the CPU reference here and by the GPU crates.
 
 /// What a device does with a signal and the weights of one layer.
 pub trait Ops {

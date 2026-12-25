@@ -189,6 +189,18 @@ pub(crate) fn elementwise(
     Ok([groups(count)?, 1])
 }
 
+/// A grid of `[columns, rows]` threads in workgroups of 64 x 1, over buffers
+/// that hold at least the elements `needs` names, each a product.
+pub(crate) fn grid(
+    needs: &[(usize, &[usize])],
+    [columns, rows]: [usize; 2],
+) -> Result<[u32; 2], ComputeError> {
+    for &(len, factors) in needs {
+        holds(len, factors)?;
+    }
+    two([columns.div_ceil(BLOCK), rows])
+}
+
 fn end(first: usize, count: usize) -> Result<usize, ComputeError> {
     let end = first
         .checked_add(count)
@@ -237,6 +249,13 @@ mod tests {
         assert!(attention([600, 600, 600, 600], [0, 1], 0, [2, 300]).is_err());
         assert!(elementwise(&[4, 4], [2, 2]).is_ok());
         assert!(elementwise(&[4, 3], [2, 2]).is_err());
+    }
+
+    #[test]
+    fn a_grid_refuses_a_short_buffer() {
+        assert!(grid(&[(12, &[3, 4])], [4, 3]).is_ok());
+        assert!(grid(&[(11, &[3, 4])], [4, 3]).is_err());
+        assert!(grid(&[(0, &[])], [4, MAX_GROUPS + 1]).is_err());
     }
 
     #[test]

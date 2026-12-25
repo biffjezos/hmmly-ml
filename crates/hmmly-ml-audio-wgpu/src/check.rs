@@ -7,14 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use hmmly_compute::ComputeDevice;
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_audio::check::{
-    CASES, CaseReport, SPECTRAL, TOLERANCE, compare_inference, compare_spectral, judge, model,
+    CASES, CODEC, CaseReport, SPECTRAL, TOLERANCE, codec_audio, codec_frames, compare_inference,
+    compare_spectral, difference, judge, model,
 };
+use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder};
 use hmmly_ml_audio::config::Precision;
 
-use crate::{SpectralEngine, WgpuEngine};
+use crate::{SpectralEngine, WgpuEncodecDecoder, WgpuEncodecEncoder, WgpuEngine};
 
-/// Every Transformer case's generation, and the Spectral model.
-const COMPARISONS: usize = CASES.len() + 1;
+/// Every Transformer case's generation, `EnCodec`'s encoder and decoder, and
+/// the Spectral model.
+const COMPARISONS: usize = CASES.len() + CODEC.len() + 1;
 
 /// The check of one device.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -82,11 +85,38 @@ async fn check(
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
+    for (name, difference) in CODEC.into_iter().zip(codec(&device).await?) {
+        let judged = judge(log, name, "kernel", difference, TOLERANCE);
+        report.cases.push(judged);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let engine = SpectralEngine::new(&device).await?;
     let difference = compare_spectral(&engine).await?;
     let case = judge(log, SPECTRAL, "kernel", difference, TOLERANCE);
     report.cases.push(case);
     Ok(())
+}
+
+/// `EnCodec` with made-up weights of the real sizes: the encoder's output and
+/// the decoded audio against the CPU's.
+async fn codec(device: &WgpuDevice) -> Result<[f32; 2], Box<dyn std::error::Error>> {
+    let floor = f32::MIN_POSITIVE;
+    let tone = codec_audio()?;
+    let encoder = EncodecEncoder::random(1)?;
+    let on_device = WgpuEncodecEncoder::new(device, &encoder).await?;
+    let reference = encoder.embedding(&tone)?;
+    let other = on_device.embedding(&tone).await?;
+    let embedding = difference(&reference.data, &other.data, floor);
+
+    let frames = codec_frames();
+    let decoder = EncodecDecoder::random(2)?;
+    let on_device = WgpuEncodecDecoder::new(device, &decoder).await?;
+    let [left, right] = decoder.decode_segment(&frames)?;
+    let [other_left, other_right] = on_device.decode_segment(&frames).await?;
+    let audio = difference(&left, &other_left, floor).max(difference(&right, &other_right, floor));
+    Ok([embedding, audio])
 }
 
 #[cfg(test)]

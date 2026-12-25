@@ -88,6 +88,85 @@ impl Norm {
     }
 }
 
+/// The sizes of one convolution's pass, which every device computes alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvShape {
+    /// Taps of the kernel.
+    pub kernel: usize,
+    /// Output steps.
+    pub outputs: usize,
+    /// Reflected samples in front.
+    pub left: usize,
+    /// Samples the signal is extended to with zeros before reflecting.
+    pub length: usize,
+}
+
+impl ConvShape {
+    /// The sizes for `weights` values from `inputs` to `channels` channels
+    /// over `time` samples; `None` if they do not fit together.
+    #[must_use]
+    pub fn new(
+        weights: usize,
+        [inputs, channels]: [usize; 2],
+        stride: usize,
+        time: usize,
+    ) -> Option<Self> {
+        let step = channels.checked_mul(inputs).filter(|&n| n > 0)?;
+        let kernel = weights / step;
+        let total = kernel.checked_sub(stride)?;
+        if !weights.is_multiple_of(step) || stride == 0 || time == 0 {
+            return None;
+        }
+        let outputs = time.div_ceil(stride);
+        let left = total - total / 2;
+        let right = total / 2 + outputs * stride - time;
+        Some(Self {
+            kernel,
+            outputs,
+            left,
+            length: time.max(left.max(right) + 1),
+        })
+    }
+}
+
+/// The sizes of one transposed convolution's pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpShape {
+    /// Taps of the kernel.
+    pub kernel: usize,
+    /// Output steps before trimming.
+    pub full: usize,
+    /// Output steps kept.
+    pub kept: usize,
+    /// Steps trimmed in front.
+    pub left: usize,
+}
+
+impl UpShape {
+    /// The sizes for `weights` values from `inputs` to `channels` channels
+    /// over `time` steps; `None` if they do not fit together.
+    #[must_use]
+    pub fn new(
+        weights: usize,
+        [inputs, channels]: [usize; 2],
+        stride: usize,
+        time: usize,
+    ) -> Option<Self> {
+        let step = channels.checked_mul(inputs).filter(|&n| n > 0)?;
+        let kernel = weights / step;
+        let trim = kernel.checked_sub(stride)?;
+        if !weights.is_multiple_of(step) || stride == 0 || time == 0 {
+            return None;
+        }
+        Some(Self {
+            kernel,
+            full: (time - 1).checked_mul(stride)?.checked_add(kernel)?,
+            kept: time.checked_mul(stride)?,
+            left: trim - trim / 2,
+        })
+    }
+}
+
 /// Where the sample at `index` of a signal padded by `left` comes from, with
 /// reflection at both ends; `None` is a zero. A signal no longer than the
 /// padding is first extended with zeros, as the reference does.
@@ -112,21 +191,15 @@ impl Conv {
     /// last possibly of fewer, which are padded on the right.
     pub(super) fn apply(&self, x: &Signal) -> Result<Signal, OpError> {
         let channels = self.bias.len();
-        let step = channels
-            .checked_mul(x.channels)
-            .filter(|&n| n > 0 && self.weight.len().is_multiple_of(n))
-            .ok_or(OpError::ShapeMismatch)?;
-        let kernel = self.weight.len() / step;
-        let total = kernel
-            .checked_sub(self.stride)
-            .ok_or(OpError::ShapeMismatch)?;
         let time = x.time;
-        if self.stride == 0 || time == 0 || x.data.len() != x.channels * time {
-            return Err(OpError::ShapeMismatch);
-        }
-        let outputs = time.div_ceil(self.stride);
-        let left = total - total / 2;
-        let right = total / 2 + outputs * self.stride - time;
+        let ConvShape {
+            kernel,
+            outputs,
+            left,
+            length,
+        } = ConvShape::new(self.weight.len(), [x.channels, channels], self.stride, time)
+            .filter(|_| x.data.len() == x.channels * time)
+            .ok_or(OpError::ShapeMismatch)?;
         // Each column holds the `in * kernel` samples one output step sees.
         let inner = x.channels * kernel;
         let mut columns = zeroed_f32(inner.checked_mul(outputs).ok_or(OpError::Overflow)?)?;
@@ -134,7 +207,7 @@ impl Conv {
             let (channel, tap) = (i / kernel, i % kernel);
             let source = &x.data[channel * time..(channel + 1) * time];
             for (t, value) in row.iter_mut().enumerate() {
-                *value = reflect(t * self.stride + tap, left, time, left.max(right))
+                *value = reflect(t * self.stride + tap, left, time, length - 1)
                     .map_or(0.0, |s| source[s]);
             }
         }
@@ -159,36 +232,41 @@ impl Conv {
 }
 
 impl Upsample {
+    /// The weights, `[in, out, kernel]`, reordered to `[out * kernel, in]`.
+    #[must_use]
+    pub fn transposed_weight(&self, inputs: usize) -> Vec<f32> {
+        let outputs = self.bias.len();
+        let kernel = self.weight.len() / (outputs * inputs).max(1);
+        let mut out = Vec::with_capacity(self.weight.len());
+        for channel in 0..outputs {
+            for tap in 0..kernel {
+                out.extend(
+                    (0..inputs).map(|i| self.weight[(i * outputs + channel) * kernel + tap]),
+                );
+            }
+        }
+        out
+    }
+
     /// Lengthens the signal `stride` times.
     pub(super) fn apply(&self, x: &Signal) -> Result<Signal, OpError> {
         let channels = self.bias.len();
-        let step = channels
-            .checked_mul(x.channels)
-            .filter(|&n| n > 0 && self.weight.len().is_multiple_of(n))
-            .ok_or(OpError::ShapeMismatch)?;
-        let kernel = self.weight.len() / step;
-        let trim = kernel
-            .checked_sub(self.stride)
-            .ok_or(OpError::ShapeMismatch)?;
         let time = x.time;
-        if time == 0 || x.data.len() != x.channels * time {
-            return Err(OpError::ShapeMismatch);
-        }
-        let full = (time - 1) * self.stride + kernel;
+        let UpShape {
+            kernel,
+            full,
+            kept,
+            left,
+        } = UpShape::new(self.weight.len(), [x.channels, channels], self.stride, time)
+            .filter(|_| x.data.len() == x.channels * time)
+            .ok_or(OpError::ShapeMismatch)?;
         // `[out * kernel, time]` = weight^T x, then added at every stride.
         let shape = MatmulShape {
             rows: channels * kernel,
             inner: x.channels,
             cols: time,
         };
-        let mut transposed = reserve_f32(self.weight.len())?;
-        for out in 0..channels {
-            for tap in 0..kernel {
-                transposed.extend(
-                    (0..x.channels).map(|i| self.weight[(i * channels + out) * kernel + tap]),
-                );
-            }
-        }
+        let transposed = self.transposed_weight(x.channels);
         let parts = matmul_f32(&transposed, Transpose::No, &x.data, Transpose::No, shape)?;
         let mut data = zeroed_f32(channels.checked_mul(full).ok_or(OpError::Overflow)?)?;
         for (i, part) in parts.chunks_exact(time).enumerate() {
@@ -210,8 +288,6 @@ impl Upsample {
         };
         // The reference normalises before it trims.
         self.norm.apply(&mut out);
-        let (right, kept) = (trim / 2, time * self.stride);
-        let left = trim - right;
         let mut data = reserve_f32(channels * kept)?;
         for row in out.data.chunks_exact(full) {
             data.extend_from_slice(&row[left..left + kept]);

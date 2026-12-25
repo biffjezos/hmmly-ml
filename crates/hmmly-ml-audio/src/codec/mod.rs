@@ -23,7 +23,7 @@ use crate::model::Frame;
 pub use encoder::EncodecEncoder;
 pub use net::{DecoderNet, Down, EncoderNet, Ops, Residual, Up};
 use ops::Cpu;
-pub use ops::{Conv, Lstm, NORM_EPS, Norm, Signal, Upsample};
+pub use ops::{Conv, ConvShape, Lstm, NORM_EPS, Norm, Signal, UpShape, Upsample};
 pub use weights::{WEIGHTS_BYTES, WEIGHTS_SHA256, WeightsError};
 
 /// Frames in a full segment: one second.

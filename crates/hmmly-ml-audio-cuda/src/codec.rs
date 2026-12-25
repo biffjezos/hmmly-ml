@@ -9,8 +9,8 @@ use hmmly_audio::Planar;
 use hmmly_compute::ComputeError;
 use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_audio::codec::{
-    CodecError, Conv, DecoderNet, EncodecDecoder, EncodecEncoder, EncoderNet, Lstm, NORM_EPS, Norm,
-    Ops, Signal, Upsample, channels, join,
+    CodecError, Conv, ConvShape, DecoderNet, EncodecDecoder, EncodecEncoder, EncoderNet, Lstm,
+    NORM_EPS, Norm, Ops, Signal, UpShape, Upsample, channels, join,
 };
 use hmmly_ml_audio::model::Frame;
 use thiserror::Error;
@@ -128,27 +128,18 @@ impl<'a> Device<'a> {
         })
     }
 
-    /// The weights `[in, out, kernel]` reordered to `[out * kernel, in]`.
     fn transposed(&self, layer: &Upsample, inputs: usize) -> Result<DeviceUpsample, ComputeError> {
         let outputs = layer.bias.len();
         let step = times(outputs, inputs)?;
         if !layer.weight.len().is_multiple_of(step) {
             return Err(shape("weight size"));
         }
-        let kernel = layer.weight.len() / step;
-        let mut weight = Vec::with_capacity(layer.weight.len());
-        for out in 0..outputs {
-            for tap in 0..kernel {
-                weight
-                    .extend((0..inputs).map(|i| layer.weight[(i * outputs + out) * kernel + tap]));
-            }
-        }
         Ok(DeviceUpsample {
-            weight: self.runtime.upload(&weight)?,
+            weight: self.runtime.upload(&layer.transposed_weight(inputs))?,
             bias: self.runtime.upload(&layer.bias)?,
             norm: self.norm(&layer.norm)?,
             outputs,
-            kernel,
+            kernel: layer.weight.len() / step,
             stride: layer.stride,
         })
     }
@@ -203,19 +194,18 @@ impl Ops for Device<'_> {
     type Error = ComputeError;
 
     fn conv(&self, layer: &DeviceConv, x: &DeviceSignal) -> Result<DeviceSignal, ComputeError> {
-        let step = times(layer.outputs, x.channels)?;
-        if !layer.weight.len().is_multiple_of(step) {
-            return Err(shape("weight size"));
-        }
-        let kernel = layer.weight.len() / step;
-        let total = kernel
-            .checked_sub(layer.stride)
-            .filter(|_| layer.stride > 0)
-            .ok_or_else(|| shape("stride"))?;
-        let outputs = x.time.div_ceil(layer.stride);
-        let left = total - total / 2;
-        let right = total / 2 + outputs * layer.stride - x.time;
-        let length = x.time.max(left.max(right) + 1);
+        let ConvShape {
+            kernel,
+            outputs,
+            left,
+            length,
+        } = ConvShape::new(
+            layer.weight.len(),
+            [x.channels, layer.outputs],
+            layer.stride,
+            x.time,
+        )
+        .ok_or_else(|| shape("sizes"))?;
         let inner = times(x.channels, kernel)?;
         let mut columns = self.runtime.zeros(times(inner, outputs)?)?;
         self.codec.gather(
@@ -252,11 +242,15 @@ impl Ops for Device<'_> {
         x: &DeviceSignal,
     ) -> Result<DeviceSignal, ComputeError> {
         let rows = times(layer.outputs, layer.kernel)?;
-        let trim = layer
-            .kernel
-            .checked_sub(layer.stride)
-            .ok_or_else(|| shape("stride"))?;
-        let full = times(x.time.saturating_sub(1), layer.stride).unwrap_or(0) + layer.kernel;
+        let UpShape {
+            full, kept, left, ..
+        } = UpShape::new(
+            times(rows, x.channels)?,
+            [x.channels, layer.outputs],
+            layer.stride,
+            x.time,
+        )
+        .ok_or_else(|| shape("sizes"))?;
         let mut parts = self.runtime.zeros(times(rows, x.time)?)?;
         self.kernels.matmul(
             &layer.weight.as_view(),
@@ -278,7 +272,6 @@ impl Ops for Device<'_> {
         )?;
         // The reference normalises before it trims.
         self.normalise(&mut whole, &layer.norm)?;
-        let kept = times(x.time, layer.stride)?;
         let mut out = DeviceSignal {
             channels: layer.outputs,
             time: kept,
@@ -287,7 +280,7 @@ impl Ops for Device<'_> {
         self.codec.trim(
             &whole.data.as_view(),
             &mut out.data.as_view_mut(),
-            [layer.outputs, full, kept, trim - trim / 2],
+            [layer.outputs, full, kept, left],
         )?;
         Ok(out)
     }
