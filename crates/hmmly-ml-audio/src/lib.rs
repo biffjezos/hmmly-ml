@@ -13,6 +13,7 @@ pub mod config;
 pub mod generate;
 mod init;
 pub mod model;
+pub mod spectral;
 pub mod train;
 
 #[cfg(test)]

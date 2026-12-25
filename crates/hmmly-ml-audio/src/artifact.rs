@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{
     ARCHITECTURE_ID, CODEC_FORMAT_VERSION, CODEC_ID, ConfigError, GeneratorConfig,
 };
+use crate::spectral;
 
 /// Largest accepted file header.
 pub const MAX_HEADER_BYTES: u64 = 64 * 1024;
@@ -207,10 +208,10 @@ struct Metadata {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Tensor {
-    dtype: String,
-    shape: Vec<u64>,
-    data_offsets: [u64; 2],
+pub(crate) struct Tensor {
+    pub(crate) dtype: String,
+    pub(crate) shape: Vec<u64>,
+    pub(crate) data_offsets: [u64; 2],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -299,6 +300,21 @@ pub enum ModelInfo {
         /// gives a model.
         trained: bool,
     },
+    /// A Spectral model.
+    Spectral {
+        /// The identifier the file carries.
+        model_id: String,
+        /// Batches learned.
+        version: u64,
+        /// Values in one frame.
+        bins: usize,
+        /// Frames learned in all.
+        frames_learned: usize,
+        /// The number of values the model holds.
+        parameter_count: u64,
+        /// Whether anything has been learned.
+        trained: bool,
+    },
 }
 
 /// Checks a model file as completely as [`load`] does, without keeping its
@@ -307,7 +323,19 @@ pub enum ModelInfo {
 /// # Errors
 /// [`ArtifactError`] for anything but a complete, consistent file.
 pub fn inspect(mut source: impl Read) -> Result<ModelInfo, ArtifactError> {
-    let (manifest, count) = read_manifest(&mut source)?;
+    let header = read_header_bytes(&mut source)?;
+    if is_spectral(&header) {
+        let model = spectral::load_after_header(&header, source)?;
+        return Ok(ModelInfo::Spectral {
+            model_id: model.model_id().to_owned(),
+            version: model.version(),
+            bins: model.bins(),
+            frames_learned: model.frames_learned(),
+            parameter_count: model.parameter_count(),
+            trained: model.frames_learned() > 0,
+        });
+    }
+    let (manifest, count) = parse_manifest(&header)?;
     let dtype = manifest.config.precision.dtype();
     read_payload(
         &mut source,
@@ -339,7 +367,13 @@ pub fn rename(
     if !valid_id(model_id) {
         return Err(ArtifactError::Manifest("model_id"));
     }
-    let (mut manifest, count) = read_manifest(&mut source)?;
+    let header = read_header_bytes(&mut source)?;
+    if is_spectral(&header) {
+        let mut model = spectral::load_after_header(&header, source)?;
+        model.set_model_id(model_id);
+        return model.save(sink);
+    }
+    let (mut manifest, count) = parse_manifest(&header)?;
     model_id.clone_into(&mut manifest.model_id);
     write_manifest(&mut sink, &manifest)?;
     let dtype = manifest.config.precision.dtype();
@@ -373,11 +407,23 @@ pub fn load(mut source: impl Read) -> Result<MusicTransformer, ArtifactError> {
 
 /// The file's header and manifest, checked, and the parameter count.
 fn read_manifest(source: &mut impl Read) -> Result<(Manifest, usize), ArtifactError> {
-    let header = read_header(source)?;
+    parse_manifest(&read_header_bytes(source)?)
+}
+
+/// The manifest in `header`, checked, and the parameter count.
+fn parse_manifest(header: &[u8]) -> Result<(Manifest, usize), ArtifactError> {
+    let header: Header =
+        serde_json::from_slice(header).map_err(|e| ArtifactError::Header(e.to_string()))?;
     let manifest: Manifest = serde_json::from_str(&header.metadata.fahrstuhl_manifest)
         .map_err(|e| ArtifactError::Header(e.to_string()))?;
     let count = check(&manifest, &header.flat_parameters_v1)?;
     Ok((manifest, count))
+}
+
+/// Whether the header's metadata names a Spectral manifest.
+fn is_spectral(header: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(header)
+        .is_ok_and(|h| h["__metadata__"].get(spectral::MANIFEST_KEY).is_some())
 }
 
 /// The header of a file with `manifest`, which has been checked.
@@ -394,16 +440,11 @@ fn write_manifest(sink: &mut impl Write, manifest: &Manifest) -> Result<(), Arti
     write_header(sink, &header)
 }
 
-fn end(source: &mut impl Read) -> Result<(), ArtifactError> {
+pub(crate) fn end(source: &mut impl Read) -> Result<(), ArtifactError> {
     if source.read(&mut [0; 1])? != 0 {
         return Err(ArtifactError::Trailing);
     }
     Ok(())
-}
-
-fn read_header(source: &mut impl Read) -> Result<Header, ArtifactError> {
-    let bytes = read_header_bytes(source)?;
-    serde_json::from_slice(&bytes).map_err(|e| ArtifactError::Header(e.to_string()))
 }
 
 /// The JSON header of a safetensors stream, at most [`MAX_HEADER_BYTES`].
@@ -465,7 +506,7 @@ fn check(manifest: &Manifest, tensor: &Tensor) -> Result<usize, ArtifactError> {
 }
 
 /// 1 to 96 ASCII letters, digits, `-` or `_`.
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 96
         && id
@@ -506,6 +547,30 @@ fn read_payload(
     Ok(())
 }
 
+/// Reads `count` finite values.
+pub(crate) fn read_values(
+    source: &mut impl Read,
+    dtype: DType,
+    count: usize,
+) -> Result<Vec<f32>, ArtifactError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| ArtifactError::Memory)?;
+    let mut buffer = vec![0; CHUNK_BYTES];
+    while values.len() < count {
+        let take = (count - values.len()).min(CHUNK_BYTES / size(dtype));
+        let chunk = &mut buffer[..take * size(dtype)];
+        source.read_exact(chunk)?;
+        values.extend(chunk.chunks_exact(size(dtype)).map(|v| decode(dtype, v)));
+        if values[values.len() - take..].iter().any(|v| !v.is_finite()) {
+            return Err(ArtifactError::NotFinite);
+        }
+    }
+    Ok(values)
+}
+
+/// [`read_values`] for weights that must have the hash `sha256`.
 pub(crate) fn read_weights(
     source: &mut impl Read,
     dtype: DType,
@@ -668,12 +733,9 @@ mod tests {
     #[test]
     fn the_golden_header_is_accepted_up_to_the_weights() {
         let mut source = GOLDEN_HEADER;
-        let header = read_header(&mut source).unwrap();
-        let manifest: Manifest = serde_json::from_str(&header.metadata.fahrstuhl_manifest).unwrap();
-        assert_eq!(
-            check(&manifest, &header.flat_parameters_v1).unwrap(),
-            138_912
-        );
+        let header = read_header_bytes(&mut source).unwrap();
+        let (manifest, count) = parse_manifest(&header).unwrap();
+        assert_eq!(count, 138_912);
         assert_eq!(manifest.decode_scale, None);
         assert!(source.is_empty());
         assert!(matches!(load(GOLDEN_HEADER), Err(ArtifactError::Io(_))));
