@@ -10,7 +10,7 @@ use hmmly_ml_audio::check::{
     CASES, COARSE_TOLERANCE, CODEC, CaseReport, HALVES, SPECTRAL, TOLERANCE, codec_audio,
     codec_frames, compare_inference, compare_spectral, compare_training, difference, judge, model,
 };
-use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder};
+use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder, SegmentDecoder};
 use hmmly_ml_audio::config::Precision;
 
 use crate::{SpectralEngine, WgpuEncodecDecoder, WgpuEncodecEncoder, WgpuEngine, WgpuTrainer};

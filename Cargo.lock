@@ -491,7 +491,9 @@ dependencies = [
 name = "hmmly-ml-audio"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "hmmly-audio",
+ "hmmly-compute",
  "hmmly-compute-cpu",
  "hmmly-ml-ops",
  "pollster",
@@ -505,6 +507,7 @@ dependencies = [
 name = "hmmly-ml-audio-cuda"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "cudarc",
  "hmmly-audio",
  "hmmly-compute",
@@ -520,6 +523,7 @@ dependencies = [
 name = "hmmly-ml-audio-wgpu"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "hmmly-audio",
  "hmmly-compute",
  "hmmly-compute-wgpu",

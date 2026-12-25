@@ -3,14 +3,13 @@
 //! and are the CPU's own code. Nothing is read back before the end of a
 //! segment, so that a browser need not wait in between.
 
-use std::sync::atomic::AtomicBool;
-
+use async_trait::async_trait;
 use hmmly_audio::Planar;
 use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_audio::codec::{
     Conv, ConvShape, DecoderNet, DeviceCodecError, EncodecDecoder, EncodecEncoder, EncoderNet,
-    Lstm, NORM_EPS, Norm, Ops, Signal, UpShape, Upsample, channels, join,
+    Lstm, NORM_EPS, Norm, Ops, SegmentDecoder, SegmentEncoder, Signal, UpShape, Upsample, channels,
 };
 use hmmly_ml_audio::model::Frame;
 use hmmly_ml_ops::wgsl;
@@ -532,17 +531,6 @@ impl<'a> WgpuEncodecEncoder<'a> {
             .await
     }
 
-    /// As [`EncodecEncoder::encode_segment`].
-    ///
-    /// # Errors
-    /// [`DeviceCodecError`].
-    pub async fn encode_segment(
-        &self,
-        audio: &Planar,
-    ) -> Result<Vec<Frame>, DeviceCodecError<ComputeError>> {
-        Ok(self.host.codes(&self.embedding(audio).await?)?)
-    }
-
     /// The network's output, before quantisation.
     pub(crate) async fn embedding(
         &self,
@@ -609,12 +597,21 @@ impl<'a> WgpuEncodecDecoder<'a> {
             })
             .await
     }
+}
 
-    /// As [`EncodecDecoder::decode_segment`].
-    ///
-    /// # Errors
-    /// [`DeviceCodecError`].
-    pub async fn decode_segment(
+#[async_trait(?Send)]
+impl SegmentEncoder for WgpuEncodecEncoder<'_> {
+    async fn encode_segment(
+        &self,
+        audio: &Planar,
+    ) -> Result<Vec<Frame>, DeviceCodecError<ComputeError>> {
+        Ok(self.host.codes(&self.embedding(audio).await?)?)
+    }
+}
+
+#[async_trait(?Send)]
+impl SegmentDecoder for WgpuEncodecDecoder<'_> {
+    async fn decode_segment(
         &self,
         frames: &[Frame],
     ) -> Result<[Vec<f32>; 2], DeviceCodecError<ComputeError>> {
@@ -636,22 +633,6 @@ impl<'a> WgpuEncodecDecoder<'a> {
                 )?)
             })
             .await
-    }
-
-    /// As [`EncodecDecoder::decode`].
-    ///
-    /// # Errors
-    /// [`DeviceCodecError`].
-    pub async fn decode(
-        &self,
-        frames: &[Frame],
-        scale: f32,
-        cancel: &AtomicBool,
-    ) -> Result<Planar, DeviceCodecError<ComputeError>> {
-        join(frames, scale, cancel, async |frames| {
-            self.decode_segment(frames).await
-        })
-        .await
     }
 }
 

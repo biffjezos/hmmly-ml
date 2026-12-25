@@ -7,7 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 hmmly-audio.workspace = true
+hmmly-compute.workspace = true
 hmmly-compute-cpu = { path = "../hmmly-compute-cpu" }
 hmmly-ml-ops = { path = "../hmmly-ml-ops" }
 serde.workspace = true
