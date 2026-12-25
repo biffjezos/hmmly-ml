@@ -6,7 +6,7 @@
 use std::sync::atomic::AtomicBool;
 
 use hmmly_audio::Planar;
-use hmmly_compute::ComputeError;
+use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_audio::codec::{
     Conv, ConvShape, DecoderNet, DeviceCodecError, EncodecDecoder, EncodecEncoder, EncoderNet,
@@ -115,7 +115,7 @@ impl Device {
         let own = |entry| gpu::pipeline(&gpu.device, source, entry);
         let shared = |source| gpu::pipeline(&gpu.device, source, "main");
         let pipelines = Pipelines {
-            matmul: shared(wgsl::MATMUL),
+            matmul: shared(&wgsl::with_format(wgsl::MATMUL, DType::F32)),
             add: shared(wgsl::ADD),
             gather: own("gather"),
             transpose: own("transpose"),

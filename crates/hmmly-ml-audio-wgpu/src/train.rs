@@ -1,32 +1,34 @@
 //! Training the music Transformer on a wgpu device: the CPU trainer's loss
 //! and gradient, kernel for kernel. Only the blocks' inputs are kept; each
 //! block's activations are computed again in its backward pass. The embedding
-//! gradient and the memory state are worked out on the host. The model is
-//! trained in `f32`; a model stored in another precision is refused.
+//! gradient and the memory state are worked out on the host. The weights and
+//! both moments are held in the model's precision, packed two to a word in a
+//! half format and rounded as the CPU rounds them; activations, gradients and
+//! the arithmetic are `f32`.
 
 use std::ops::Range;
 
-use hmmly_compute::ComputeError;
+use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_audio::artifact::MusicTransformer;
-use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig, Precision};
+use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
 use hmmly_ml_audio::layout::{BlockRanges, Ranges};
-use hmmly_ml_audio::memory::training_bytes;
 use hmmly_ml_audio::model::{EPS, deinterleave, interleave, next_state};
 use hmmly_ml_audio::train::{
     Chunk, TrainEngine, TrainError, batch_weights, check_chunk, embedding_gradient, resumed,
     row_weights, targets, update_factor,
 };
 use hmmly_ml_llm_ops::{
-    ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY, AdamW, bias_corrections, wgsl,
+    ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY, AdamW, bias_corrections, stored_second,
+    wgsl,
 };
 
-use crate::gpu::{self, ELEMENTS_PER_DISPATCH, Gpu, Values, padded, params, pieces, words};
+use crate::gpu::{
+    self, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, padded, params, per_word, pieces, words,
+};
+use crate::memory::{STRETCH, training_bytes};
 use crate::shape;
 use crate::transformer::{Cache, Pass, Sizes, Weights};
-
-/// Elements one partial sum of squares covers.
-const STRETCH: usize = 4096;
 
 struct Kernels {
     rms_norm_bwd: wgpu::ComputePipeline,
@@ -37,19 +39,21 @@ struct Kernels {
     attention_dkv: wgpu::ComputePipeline,
     adamw: wgpu::ComputePipeline,
     squares: wgpu::ComputePipeline,
+    load: wgpu::ComputePipeline,
 }
 
 impl Kernels {
-    fn new(gpu: &Gpu) -> Self {
+    fn new(gpu: &Gpu, dtype: DType) -> Self {
         let build = |source| gpu::pipeline(&gpu.device, source, "main");
         Self {
-            rms_norm_bwd: build(wgsl::RMS_NORM_BWD),
+            rms_norm_bwd: build(&wgsl::with_format(wgsl::RMS_NORM_BWD, dtype)),
             sum_rows: build(wgsl::SUM_ROWS),
             swiglu_bwd: build(wgsl::SWIGLU_BWD),
             cross_entropy: build(wgsl::CROSS_ENTROPY),
             attention_dq: build(wgsl::ATTENTION_DQ),
             attention_dkv: build(wgsl::ATTENTION_DKV),
-            adamw: build(wgsl::ADAMW),
+            adamw: build(&wgsl::with_format(wgsl::ADAMW, dtype)),
+            load: build(&wgsl::with_format(wgsl::LOAD, dtype)),
             squares: build(wgsl::SQUARES),
         }
     }
@@ -61,10 +65,11 @@ struct Param {
     range: Range<usize>,
     /// Whether its rows are held reordered, as queries and keys are.
     paired: bool,
-    w: Values,
+    w: Stored,
     g: Values,
-    m: Values,
-    v: Values,
+    m: Stored,
+    /// The second moment, its square root in a half format.
+    v: Stored,
 }
 
 /// The buffers only the backward pass needs, for the longest pass.
@@ -160,6 +165,12 @@ impl From<TrainError> for Failure {
     }
 }
 
+/// A block's weights and their gradients.
+struct BlockBuffers {
+    w: Weights,
+    g: Weights<Values>,
+}
+
 /// The model, its optimizer and the buffers of a step on the device.
 struct Core {
     pass: Pass,
@@ -171,8 +182,8 @@ struct Core {
     /// Every matrix of the model.
     params: Vec<Param>,
     /// The weights and gradients of the blocks and the memory block.
-    blocks: Vec<[Weights; 2]>,
-    memory_block: [Weights; 2],
+    blocks: Vec<BlockBuffers>,
+    memory_block: BlockBuffers,
     /// The index of the first head in `params`; the bank follows the blocks.
     heads_at: usize,
     bank_at: usize,
@@ -184,29 +195,36 @@ struct Core {
     heads: Heads,
     /// Partial sums of the squared gradient.
     sums: Values,
+    /// The row of the file of each row of a paired matrix, and of one whose
+    /// rows are as the file's.
+    paired_rows: Values,
+    whole: Values,
+    /// The state of the recording's previous chunk.
+    state_rows: Values,
 }
 
-/// Uploads the matrix at `range` with its gradient and moments.
+/// Uploads the moments of the matrix at `range`, whose weights and gradient
+/// are on the device.
 fn param(
     gpu: &Gpu,
     model: &MusicTransformer,
     optimizer: &AdamW,
     range: Range<usize>,
-    w: Values,
-    g: Values,
+    (w, g): (Stored, Values),
     paired: bool,
 ) -> Result<Param, ComputeError> {
     let config = model.config();
+    let dtype = config.precision.dtype();
     let head_dim = config.hidden_size / config.attention_heads;
-    let upload = |from: &[f32]| {
-        let part = &from[range.clone()];
+    let upload = |part: &[f32]| {
         if paired {
-            gpu.upload(&interleave(part, head_dim, config.hidden_size))
+            gpu.upload_stored(&interleave(part, head_dim, config.hidden_size), dtype)
         } else {
-            gpu.upload(part)
+            gpu.upload_stored(part, dtype)
         }
     };
-    let (m, v) = (upload(&optimizer.first)?, upload(&optimizer.second)?);
+    let m = upload(&optimizer.first[range.clone()])?;
+    let v = upload(&stored_second(dtype, &optimizer.second[range.clone()]))?;
     Ok(Param {
         range,
         paired,
@@ -218,7 +236,7 @@ fn param(
 }
 
 /// The ranges of a block's matrices, in the order of [`Weights::fields`].
-fn fields(r: &BlockRanges) -> [&Range<usize>; 9] {
+pub(crate) fn fields(r: &BlockRanges) -> [&Range<usize>; 9] {
     [
         &r.q, &r.k, &r.v, &r.o, &r.gate, &r.up, &r.down, &r.norm1, &r.norm2,
     ]
@@ -229,30 +247,29 @@ impl Core {
         let pass = Pass::new(gpu, model.config())?;
         let (sizes, gpu) = (pass.sizes, &pass.gpu);
         let config = model.config();
+        let dtype = config.precision.dtype();
         let ranges = Ranges::new(config);
         let layout = model.layout();
         let mut params = Vec::new();
-        let mut add = |range: &Range<usize>, w: Values, g: Values, paired| {
-            params.push(param(gpu, &model, &optimizer, range.clone(), w, g, paired)?);
+        let mut add = |range: &Range<usize>, held, paired| {
+            params.push(param(gpu, &model, &optimizer, range.clone(), held, paired)?);
             Ok::<_, ComputeError>(())
         };
-        let zeros = |range: &Range<usize>| gpu.zeros(range.len());
-        add(
-            &ranges.embeddings,
-            gpu.upload(layout.embeddings)?,
-            zeros(&ranges.embeddings)?,
-            false,
-        )?;
+        let held = |range: &Range<usize>, weights: &[f32]| {
+            Ok::<_, ComputeError>((gpu.upload_stored(weights, dtype)?, gpu.zeros(range.len())?))
+        };
+        let range = &ranges.embeddings;
+        add(range, held(range, layout.embeddings)?, false)?;
         let heads_at = 1;
         for (range, head) in ranges
             .heads
             .iter()
             .zip(layout.heads.chunks_exact(CODEBOOK_SIZE * sizes.hidden))
         {
-            add(range, gpu.upload(head)?, zeros(range)?, false)?;
+            add(range, held(range, head)?, false)?;
         }
-        let mut block = |weights, r: &BlockRanges| -> Result<[Weights; 2], ComputeError> {
-            let w = Weights::new(gpu, weights, sizes)?;
+        let mut block = |weights, r: &BlockRanges| -> Result<BlockBuffers, ComputeError> {
+            let w = Weights::new(gpu, weights, sizes, dtype)?;
             let g = Weights::zeros(gpu, sizes)?;
             for (index, ((range, w), g)) in fields(r)
                 .into_iter()
@@ -260,9 +277,9 @@ impl Core {
                 .zip(g.fields())
                 .enumerate()
             {
-                add(range, w.clone(), g.clone(), index < 2)?;
+                add(range, (w.clone(), g.clone()), index < 2)?;
             }
-            Ok([w, g])
+            Ok(BlockBuffers { w, g })
         };
         let blocks = layout
             .blocks
@@ -273,19 +290,24 @@ impl Core {
         let memory_block = block(&layout.memory_block, &ranges.memory_block)?;
         let bank_at = params.len();
         let range = &ranges.memory_bank;
-        params.push(param(
-            gpu,
-            &model,
-            &optimizer,
-            range.clone(),
-            gpu.upload(layout.memory_bank)?,
-            gpu.zeros(range.len())?,
-            false,
-        )?);
-        let partials = params.iter().map(|p| p.w.len.div_ceil(STRETCH)).sum();
+        let bank = held(range, layout.memory_bank)?;
+        params.push(param(gpu, &model, &optimizer, range.clone(), bank, false)?);
+        let head_dim = sizes.hidden / sizes.heads;
+        #[expect(clippy::cast_precision_loss, reason = "a few thousand rows")]
+        let rows: Vec<f32> = (0..sizes.hidden).map(|row| row as f32).collect();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "row numbers"
+        )]
+        let paired: Vec<usize> = interleave(&rows, head_dim, 1)
+            .into_iter()
+            .map(|row| row as usize)
+            .collect();
+        let partials = params.iter().map(|p| p.g.len.div_ceil(STRETCH)).sum();
         let frames = sizes.positions - config.memory_tokens;
         Ok(Self {
-            kernels: Kernels::new(gpu),
+            kernels: Kernels::new(gpu, dtype),
             params,
             blocks,
             memory_block,
@@ -298,6 +320,9 @@ impl Core {
             back: Back::new(gpu, sizes)?,
             heads: Heads::new(gpu, sizes, frames)?,
             sums: gpu.zeros(partials)?,
+            paired_rows: gpu.upload_words(&paired)?,
+            whole: gpu.upload_words(&[0])?,
+            state_rows: gpu.zeros(config.memory_tokens * sizes.hidden)?,
             optimizer,
             model,
             pass,
@@ -317,16 +342,31 @@ impl Core {
         if let Some(state) = chunk.state.as_deref() {
             gpu.write(x, state)?;
             self.pass
-                .block(&self.memory_block[0], &self.cache, memory, 0)?;
+                .block(&self.memory_block.w, &self.cache, memory, 0)?;
         } else {
-            gpu.copy(&self.params[self.bank_at].w, x, 0, tokens)?;
+            self.load(&self.params[self.bank_at].w, x)?;
         }
         gpu.write_at(x, tokens, &frames)?;
-        for ([w, _], input) in self.blocks.iter().zip(&self.inputs) {
+        for (block, input) in self.blocks.iter().zip(&self.inputs) {
             gpu.copy(x, input, 0, rows * hidden)?;
-            self.pass.block(w, &self.cache, rows, 0)?;
+            self.pass.block(&block.w, &self.cache, rows, 0)?;
         }
         Ok(rows)
+    }
+
+    /// Widens all of `from` to the start of `to`.
+    fn load(&self, from: &Stored, to: &Values) -> Result<(), ComputeError> {
+        for [first, count] in pieces(from.len, 1, ELEMENTS_PER_DISPATCH) {
+            let needs: [(usize, &[usize]); 2] =
+                [(from.len, &[first + count]), (to.len, &[from.len])];
+            let groups = shape::grid(&needs, [count, 1])?;
+            let p = padded(words(&[first, count])?);
+            let storage = [(1, &from.words), (2, to)];
+            self.pass
+                .gpu
+                .dispatch(&self.kernels.load, &p, &storage, groups);
+        }
+        Ok(())
     }
 
     /// The loss of the chunk's outputs. With `learn`, also leaves the gradient
@@ -415,7 +455,8 @@ impl Core {
         pass.gpu.product(
             &pass.kernels.matmul,
             pass.budget,
-            [dy, x, gradient],
+            [dy, gradient],
+            (x, x.len),
             [out, rows, ins],
             [true, true],
         )
@@ -426,15 +467,16 @@ impl Core {
     fn input_gradient(
         &self,
         dy: &Values,
-        w: &Values,
+        w: &Stored,
         dx: &Values,
         [rows, out, ins]: [usize; 3],
     ) -> Result<(), ComputeError> {
         let pass = &self.pass;
         pass.gpu.product(
-            &pass.kernels.matmul,
+            &pass.kernels.weighted,
             pass.budget,
-            [dy, w, dx],
+            [dy, dx],
+            (&w.words, w.len),
             [rows, out, ins],
             [false, true],
         )
@@ -443,7 +485,7 @@ impl Core {
     fn rms_norm_bwd(
         &self,
         x: &Values,
-        gain: &Values,
+        gain: &Stored,
         dx: &Values,
         rows: usize,
     ) -> Result<(), ComputeError> {
@@ -453,7 +495,7 @@ impl Core {
             let lens = [dy.len, x.len, gain.len, dx.len, per_row.len];
             let groups = shape::rms_norm_bwd(lens, [first, count], dim)?;
             let p = params(&[first, count, dim], EPS)?;
-            let storage = [(1, dy), (2, x), (3, gain), (4, dx), (5, per_row)];
+            let storage = [(1, dy), (2, x), (3, &gain.words), (4, dx), (5, per_row)];
             self.pass
                 .gpu
                 .dispatch(&self.kernels.rms_norm_bwd, &p, &storage, groups);
@@ -567,7 +609,7 @@ impl Core {
     /// its matrices to `g`.
     fn backward_block(
         &self,
-        [w, g]: &[Weights; 2],
+        BlockBuffers { w, g }: &BlockBuffers,
         input: &Values,
         rows: usize,
     ) -> Result<(), ComputeError> {
@@ -620,9 +662,9 @@ impl Core {
         for (weights, input) in self.blocks.iter().zip(&self.inputs).rev() {
             // Run the block again for its activations.
             gpu.copy(input, x, 0, wide)?;
-            self.pass.attend(&weights[0], &self.cache, rows, 0)?;
+            self.pass.attend(&weights.w, &self.cache, rows, 0)?;
             gpu.copy(x, &self.back.x1, 0, wide)?;
-            self.pass.feed_forward(&weights[0], rows)?;
+            self.pass.feed_forward(&weights.w, rows)?;
             self.backward_block(weights, input, rows)?;
         }
 
@@ -635,13 +677,14 @@ impl Core {
         let Some(state) = chunk.state.as_deref() else {
             return gpu.copy(&self.back.dy, &self.params[self.bank_at].g, 0, tokens);
         };
-        let input = gpu.upload(state)?;
-        gpu.copy(&input, x, 0, tokens)?;
+        let input = &self.state_rows;
+        gpu.write(input, state)?;
+        gpu.copy(input, x, 0, tokens)?;
         self.pass
-            .attend(&self.memory_block[0], &self.cache, memory, 0)?;
+            .attend(&self.memory_block.w, &self.cache, memory, 0)?;
         gpu.copy(x, &self.back.x1, 0, tokens)?;
-        self.pass.feed_forward(&self.memory_block[0], memory)?;
-        self.backward_block(&self.memory_block, &input, memory)
+        self.pass.feed_forward(&self.memory_block.w, memory)?;
+        self.backward_block(&self.memory_block, input, memory)
     }
 
     /// The next state: from the memory outputs and the chunk's but the first,
@@ -713,19 +756,39 @@ impl Core {
             ADAM_WEIGHT_DECAY,
         ];
         let gpu = &self.pass.gpu;
+        // The rounding's seed holds the low half of the step.
+        let low = usize::try_from(step & u64::from(u32::MAX)).unwrap_or_default();
+        let hidden = self.pass.sizes.hidden;
         for param in &self.params {
             let Param { w, g, m, v, .. } = param;
-            for [first, count] in pieces(w.len, 1, ELEMENTS_PER_DISPATCH) {
-                let groups = shape::elementwise(&[w.len, g.len, m.len, v.len], [first, count])?;
-                let mut p = words(&[first, count])?;
+            let (rows, width) = if param.paired {
+                (&self.paired_rows, hidden)
+            } else {
+                (&self.whole, g.len)
+            };
+            for [first, count] in pieces(w.words.len, 1, ELEMENTS_PER_DISPATCH) {
+                let groups = shape::adamw(
+                    [w.words.len, m.words.len, v.words.len],
+                    [g.len, rows.len],
+                    [w.len, per_word(w.dtype), width],
+                    [first, count],
+                )?;
+                let mut p = words(&[first, count, param.range.start, width])?;
                 p.extend(floats.iter().flat_map(|f| f.to_le_bytes()));
-                let storage = [(1, w), (2, g), (3, m), (4, v)];
+                p.extend(words(&[low, g.len])?);
+                let storage = [
+                    (1, &w.words),
+                    (2, g),
+                    (3, &m.words),
+                    (4, &v.words),
+                    (5, rows),
+                ];
                 gpu.dispatch(&self.kernels.adamw, &padded(p), &storage, groups);
             }
         }
         self.optimizer.step = step;
         let embeddings = &self.params[0];
-        let current = gpu.download(&embeddings.w).await?;
+        let current = gpu.download_stored(&embeddings.w).await?;
         self.model.weights_mut()[embeddings.range.clone()].copy_from_slice(&current);
         Ok(())
     }
@@ -738,8 +801,8 @@ impl Core {
         );
         let gpu = &self.pass.gpu;
         for param in &self.params {
-            let read = async |from: &Values| {
-                let values = gpu.download(from).await?;
+            let read = async |from: &Stored| {
+                let values = gpu.download_stored(from).await?;
                 Ok::<_, ComputeError>(if param.paired {
                     deinterleave(&values, head_dim, width)
                 } else {
@@ -754,7 +817,14 @@ impl Core {
             );
             self.model.weights_mut()[range.clone()].copy_from_slice(&w);
             self.optimizer.first[range.clone()].copy_from_slice(&m);
-            self.optimizer.second[range].copy_from_slice(&v);
+            let second = self.optimizer.second[range].iter_mut();
+            for (second, v) in second.zip(v) {
+                *second = if param.w.dtype == DType::F32 {
+                    v
+                } else {
+                    v * v
+                };
+            }
         }
         Ok(())
     }
@@ -772,10 +842,9 @@ impl WgpuTrainer {
     /// `device`, with the buffers of the longest chunk.
     ///
     /// # Errors
-    /// [`TrainError`] if the model is not stored in `f32`, the state has
-    /// another size, the attention heads are wider than 256 or the device
-    /// cannot hold what training needs; the message then says about how much
-    /// that is. Nothing falls back to the CPU.
+    /// [`TrainError`] if the state has another size, the attention heads are
+    /// wider than 256 or the device cannot hold what training needs; the
+    /// message then says how much that is. Nothing falls back to the CPU.
     pub async fn new(
         device: &WgpuDevice,
         model: MusicTransformer,
@@ -789,11 +858,6 @@ impl WgpuTrainer {
         model: MusicTransformer,
         optimizer: Option<AdamW>,
     ) -> Result<Self, TrainError> {
-        if model.config().precision != Precision::Float32 {
-            return Err(TrainError::Other(
-                "training on this backend supports only fp32 models".to_owned(),
-            ));
-        }
         let optimizer = resumed(optimizer, model.weights().len())?;
         let needed = training_bytes(model.config()).map_err(failed)?;
         let core = gpu
@@ -804,7 +868,7 @@ impl WgpuTrainer {
             .await
             .map_err(|failure| {
                 failed(format!(
-                    "{}; training this model needs about {} MiB",
+                    "{}; training this model holds {} MiB on the device",
                     failure.0,
                     needed >> 20
                 ))
@@ -908,7 +972,11 @@ impl TrainEngine for WgpuTrainer {
 
 #[cfg(test)]
 mod tests {
-    use hmmly_ml_audio::check::{CASES, TOLERANCE, compare_training, model};
+    use hmmly_ml_audio::check::{
+        CASES, COARSE_TOLERANCE, HALVES, TOLERANCE, compare_training, model,
+    };
+    use hmmly_ml_audio::config::Precision;
+    use hmmly_ml_llm_ops::Rng;
     use pollster::block_on;
 
     use super::*;
@@ -936,10 +1004,76 @@ mod tests {
         assert!(found <= TOLERANCE, "{found}");
     }
 
+    /// A rate that is no number must show in the weights, not round to the
+    /// largest one of the format.
     #[test]
-    fn a_half_precision_model_is_refused() {
-        let model = model(&CASES[0], Precision::Float16).unwrap();
-        let refused = block_on(WgpuTrainer::on(gpu(), model, None));
-        assert!(matches!(refused, Err(TrainError::Other(why)) if why.contains("fp32")));
+    fn a_weight_that_is_no_number_stays_one() {
+        for (precision, ..) in HALVES {
+            let model = model(&CASES[0], precision).unwrap();
+            let mut trainer = block_on(WgpuTrainer::on(gpu(), model, None)).unwrap();
+            block_on(trainer.core.update(1.0, f32::NAN)).unwrap();
+            let (found, _) = block_on(trainer.snapshot()).unwrap();
+            assert!(found.weights().iter().all(|w| !w.is_finite()));
+        }
+    }
+
+    #[test]
+    fn half_models_train_as_on_the_cpu() {
+        for case in &CASES[..2] {
+            for (precision, _, name) in HALVES {
+                let model = model(case, precision).unwrap();
+                let mut trainer = block_on(WgpuTrainer::on(gpu(), model.clone(), None)).unwrap();
+                let found = block_on(compare_training(&mut trainer, model, case)).unwrap();
+                assert!(found <= COARSE_TOLERANCE, "{}, {name}: {found}", case.name);
+            }
+        }
+    }
+
+    /// The update and its rounding alone, far along a run, so that the step's
+    /// number matters to the seed: what the device stores is what
+    /// `AdamW::round_to` stores, but for the odd last bit of an `f32` sum.
+    #[test]
+    fn an_update_rounds_as_the_cpu_rounds() {
+        for (precision, ..) in HALVES {
+            let case = &CASES[1];
+            let dtype = precision.dtype();
+            let model = model(case, precision).unwrap();
+            let count = model.weights().len();
+            let mut state = AdamW::new(count).unwrap();
+            state.step = 70_000;
+            let mut trainer =
+                block_on(WgpuTrainer::on(gpu(), model.clone(), Some(state.clone()))).unwrap();
+            let mut rng = Rng::seed_from_u64(7);
+            let mut gradient = vec![0.0; count];
+            for param in &trainer.core.params {
+                let part = &mut gradient[param.range.clone()];
+                part.fill_with(|| rng.next_f32() - 0.5);
+                let head_dim = case.hidden / case.heads;
+                let held = if param.paired {
+                    interleave(part, head_dim, case.hidden)
+                } else {
+                    part.to_vec()
+                };
+                trainer.core.pass.gpu.write(&param.g, &held).unwrap();
+            }
+            let mut weights = model.weights().to_vec();
+            state.update(&mut weights, &gradient, 1e-3).unwrap();
+            state.round_to(dtype, &mut weights);
+            block_on(trainer.core.update(1.0, 1e-3)).unwrap();
+            let (found, optimizer) = block_on(trainer.snapshot()).unwrap();
+            assert_eq!(optimizer.step, 70_001);
+            for (name, ours, theirs) in [
+                ("weights", found.weights(), &weights[..]),
+                ("first", &optimizer.first[..], &state.first[..]),
+                ("second", &optimizer.second[..], &state.second[..]),
+            ] {
+                let differing = ours
+                    .iter()
+                    .zip(theirs)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                assert!(differing * 1000 <= count, "{name}: {differing} of {count}");
+            }
+        }
     }
 }

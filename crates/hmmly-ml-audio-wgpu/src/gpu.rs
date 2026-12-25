@@ -5,8 +5,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-use hmmly_compute::ComputeError;
+use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_wgpu::WgpuDevice;
+use hmmly_ml_llm_ops::number::{decode, encode, size};
 
 use crate::shape;
 
@@ -86,11 +87,38 @@ fn within(held: usize, at: usize, len: usize) -> Result<(), ComputeError> {
     Ok(())
 }
 
+/// Values a buffer holds in the format of the model, packed as
+/// [`wgsl::with_format`] reads them.
+#[derive(Clone)]
+pub(crate) struct Stored {
+    /// The words that hold them.
+    pub(crate) words: Values,
+    /// How many there are.
+    pub(crate) len: usize,
+    pub(crate) dtype: DType,
+}
+
+/// The values of `dtype` one word holds.
+pub(crate) fn per_word(dtype: DType) -> usize {
+    4 / size(dtype)
+}
+
+/// The words that hold `len` values of `dtype`.
+pub(crate) fn words_of(len: usize, dtype: DType) -> usize {
+    len.div_ceil(per_word(dtype))
+}
+
 /// A device and its queue.
 #[derive(Clone)]
 pub(crate) struct Gpu {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
+    /// Bytes of the storage buffers made, for the memory estimates' test.
+    #[cfg(test)]
+    pub(crate) made: Arc<std::sync::atomic::AtomicU64>,
+    /// Held until the last clone of a test's device is dropped.
+    #[cfg(test)]
+    pub(crate) _turn: Option<Arc<crate::test_device::Turn>>,
 }
 
 /// A storage buffer and the number of values it holds. A clone is the same
@@ -107,6 +135,10 @@ impl Gpu {
         Self {
             device: device.device().clone(),
             queue: device.queue().clone(),
+            #[cfg(test)]
+            made: Arc::default(),
+            #[cfg(test)]
+            _turn: None,
         }
     }
 
@@ -135,6 +167,9 @@ impl Gpu {
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
+        #[cfg(test)]
+        self.made
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         Ok(Values {
             buffer: self.buffer(bytes, usage),
             len,
@@ -146,6 +181,50 @@ impl Gpu {
         let buffer = self.zeros(values.len())?;
         self.write(&buffer, values)?;
         Ok(buffer)
+    }
+
+    /// A buffer of zeros for `len` values of `dtype`.
+    pub(crate) fn stored_zeros(&self, len: usize, dtype: DType) -> Result<Stored, ComputeError> {
+        Ok(Stored {
+            words: self.zeros(words_of(len, dtype))?,
+            len,
+            dtype,
+        })
+    }
+
+    /// A buffer holding `values` rounded to `dtype`.
+    pub(crate) fn upload_stored(
+        &self,
+        values: &[f32],
+        dtype: DType,
+    ) -> Result<Stored, ComputeError> {
+        let stored = self.stored_zeros(values.len(), dtype)?;
+        let mut bytes = Vec::with_capacity(stored.words.len * 4);
+        for &value in values {
+            encode(dtype, value, &mut bytes);
+        }
+        bytes.resize(stored.words.len * 4, 0);
+        self.queue.write_buffer(&stored.words.buffer, 0, &bytes);
+        Ok(stored)
+    }
+
+    /// A buffer of integers.
+    pub(crate) fn upload_words(&self, values: &[usize]) -> Result<Values, ComputeError> {
+        let buffer = self.zeros(values.len())?;
+        self.queue.write_buffer(&buffer.buffer, 0, &words(values)?);
+        Ok(buffer)
+    }
+
+    /// The values of `stored`, widened.
+    pub(crate) async fn download_stored(&self, stored: &Stored) -> Result<Vec<f32>, ComputeError> {
+        // The words' bits arrive unchanged through the floats.
+        let words = self.download(&stored.words).await?;
+        let bytes = bytes_of(&words);
+        Ok(bytes
+            .chunks_exact(size(stored.dtype))
+            .take(stored.len)
+            .map(|value| decode(stored.dtype, value))
+            .collect())
     }
 
     /// Writes `values` to the start of `to`.
@@ -313,10 +392,10 @@ impl Gpu {
         &self,
         matmul: &wgpu::ComputePipeline,
         budget: usize,
-        buffers: [&Values; 3],
+        [x, w, y]: [&Values; 3],
         sizes: [usize; 3],
     ) -> Result<(), ComputeError> {
-        self.product(matmul, budget, buffers, sizes, [false, false])
+        self.product(matmul, budget, [x, y], (w, w.len), sizes, [false, false])
     }
 
     /// [`Self::matmul`], reading `x` as `[inner, rows]` or `w` as
@@ -325,14 +404,15 @@ impl Gpu {
         &self,
         matmul: &wgpu::ComputePipeline,
         budget: usize,
-        [x, w, y]: [&Values; 3],
+        [x, y]: [&Values; 2],
+        (w, w_len): (&Values, usize),
         [rows, inner, cols]: [usize; 3],
         [x_transposed, w_transposed]: [bool; 2],
     ) -> Result<(), ComputeError> {
         let (x_row, x_inner) = if x_transposed { (1, rows) } else { (inner, 1) };
         let (w_col, w_inner) = if w_transposed { (1, cols) } else { (inner, 1) };
         for [first, count] in pieces(rows, inner.saturating_mul(cols), budget) {
-            let groups = shape::matmul([x.len, w.len, y.len], [first, count], inner, cols)?;
+            let groups = shape::matmul([x.len, w_len, y.len], [first, count], inner, cols)?;
             let p = words(&[first, count, inner, cols, x_row, x_inner, w_col, w_inner])?;
             self.dispatch(matmul, &p, &[(1, x), (2, w), (3, y)], groups);
         }
@@ -400,5 +480,31 @@ impl Future for Signal {
         }
         state.1 = Some(context.waker().clone());
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pollster::block_on;
+
+    use super::*;
+    use crate::test_device::gpu;
+
+    #[test]
+    fn an_odd_number_of_halves_comes_back() {
+        let gpu = gpu();
+        for dtype in [DType::F16, DType::Bf16] {
+            let values = [1.0, -2.5, 0.0, 1024.0, -0.125];
+            let stored = gpu.upload_stored(&values, dtype).unwrap();
+            assert_eq!(stored.words.len, 3);
+            let found = block_on(gpu.download_stored(&stored)).unwrap();
+            assert_eq!(found.len(), values.len());
+            assert!(
+                found
+                    .iter()
+                    .zip(values)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
     }
 }

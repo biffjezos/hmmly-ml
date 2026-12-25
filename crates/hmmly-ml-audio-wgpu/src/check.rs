@@ -7,17 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use hmmly_compute::ComputeDevice;
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_audio::check::{
-    CASES, CODEC, CaseReport, SPECTRAL, TOLERANCE, codec_audio, codec_frames, compare_inference,
-    compare_spectral, compare_training, difference, judge, model,
+    CASES, COARSE_TOLERANCE, CODEC, CaseReport, HALVES, SPECTRAL, TOLERANCE, codec_audio,
+    codec_frames, compare_inference, compare_spectral, compare_training, difference, judge, model,
 };
 use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder};
 use hmmly_ml_audio::config::Precision;
 
 use crate::{SpectralEngine, WgpuEncodecDecoder, WgpuEncodecEncoder, WgpuEngine, WgpuTrainer};
 
-/// Every Transformer case's generation and training, `EnCodec`'s encoder and
-/// decoder, and the Spectral model.
-const COMPARISONS: usize = 2 * CASES.len() + CODEC.len() + 1;
+/// Every Transformer case's generation and training, the first case's in each
+/// half format, `EnCodec`'s encoder and decoder, and the Spectral model.
+const COMPARISONS: usize = 2 * (CASES.len() + HALVES.len()) + CODEC.len() + 1;
 
 /// The check of one device.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -72,12 +72,20 @@ async fn check(
     report.name.clone_from(&device.info().name);
     report.api = format!("{:?}", device.adapter_info().backend).to_lowercase();
     log(&format!("device: {} ({})", report.name, report.api));
-    for case in &CASES {
-        for (name, training) in [(case.name, false), (case.training, true)] {
+    log("half models: weights and moments are stored in 16 bits, the arithmetic is f32");
+    let full = CASES.iter().map(|case| {
+        let names = (case.name, case.training);
+        (case, Precision::Float32, names, TOLERANCE)
+    });
+    let half = HALVES.iter().map(|&(precision, run, training)| {
+        (&CASES[0], precision, (run, training), COARSE_TOLERANCE)
+    });
+    for (case, precision, (run, train), tolerance) in full.chain(half) {
+        for (name, training) in [(run, false), (train, true)] {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let model = model(case, Precision::Float32)?;
+            let model = model(case, precision)?;
             let difference = if training {
                 let mut trainer = WgpuTrainer::new(&device, model.clone(), None).await?;
                 compare_training(&mut trainer, model, case).await?
@@ -85,7 +93,7 @@ async fn check(
                 let mut engine = WgpuEngine::new(&device, &model).await?;
                 compare_inference(&mut engine, case).await?
             };
-            let judged = judge(log, name, "kernel", difference, TOLERANCE);
+            let judged = judge(log, name, "kernel", difference, tolerance);
             report.cases.push(judged);
         }
     }

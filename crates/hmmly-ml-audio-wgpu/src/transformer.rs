@@ -1,9 +1,10 @@
 //! Generation with the music Transformer on a wgpu device, step for step the
 //! CPU reference's. Embedding lookups and the memory state stay on the host.
-//! The arithmetic is `f32`, as the reference's, whatever precision the model
-//! is stored in.
+//! The weights are held in the model's precision, packed two to a word in a
+//! half format; the arithmetic, and the caches, are `f32`, as the
+//! reference's.
 
-use hmmly_compute::ComputeError;
+use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_audio::artifact::MusicTransformer;
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
@@ -11,11 +12,16 @@ use hmmly_ml_audio::generate::{Engine, GenerateError, chunk_positions};
 use hmmly_ml_audio::model::{Block, EPS, Frame, ROPE_THETA, interleave};
 use hmmly_ml_llm_ops::{rope_apply_at, wgsl};
 
-use crate::gpu::{self, ELEMENTS_PER_DISPATCH, Gpu, Values, WORK_PER_DISPATCH, params, pieces};
+use crate::gpu::{
+    self, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, WORK_PER_DISPATCH, params, pieces,
+};
 use crate::shape;
 
 pub(crate) struct Kernels {
+    /// Products with rows of the pass.
     pub(crate) matmul: wgpu::ComputePipeline,
+    /// Products with a matrix of weights.
+    pub(crate) weighted: wgpu::ComputePipeline,
     rms_norm: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
     attention: wgpu::ComputePipeline,
@@ -24,11 +30,13 @@ pub(crate) struct Kernels {
 }
 
 impl Kernels {
-    fn new(gpu: &Gpu) -> Self {
+    fn new(gpu: &Gpu, dtype: DType) -> Self {
         let build = |source| gpu::pipeline(&gpu.device, source, "main");
+        let plain = wgsl::with_format(wgsl::MATMUL, DType::F32);
         Self {
-            matmul: build(wgsl::MATMUL),
-            rms_norm: build(wgsl::RMS_NORM),
+            matmul: build(&plain),
+            weighted: build(&wgsl::with_format(wgsl::MATMUL, dtype)),
+            rms_norm: build(&wgsl::with_format(wgsl::RMS_NORM, dtype)),
             rope: build(wgsl::ROPE),
             attention: build(wgsl::ATTENTION),
             swiglu: build(wgsl::SWIGLU),
@@ -39,22 +47,22 @@ impl Kernels {
 
 /// One block's weights on the device, each matrix in its own buffer, so that
 /// none is larger than it must be.
-pub(crate) struct Weights {
-    pub(crate) q: Values,
-    pub(crate) k: Values,
-    pub(crate) v: Values,
-    pub(crate) o: Values,
-    pub(crate) gate: Values,
-    pub(crate) up: Values,
-    pub(crate) down: Values,
-    pub(crate) norm1: Values,
-    pub(crate) norm2: Values,
+pub(crate) struct Weights<T = Stored> {
+    pub(crate) q: T,
+    pub(crate) k: T,
+    pub(crate) v: T,
+    pub(crate) o: T,
+    pub(crate) gate: T,
+    pub(crate) up: T,
+    pub(crate) down: T,
+    pub(crate) norm1: T,
+    pub(crate) norm2: T,
 }
 
-impl Weights {
+impl<T> Weights<T> {
     /// The matrices in the order of the file; the first two hold their rows
     /// reordered.
-    pub(crate) fn fields(&self) -> [&Values; 9] {
+    pub(crate) fn fields(&self) -> [&T; 9] {
         [
             &self.q,
             &self.k,
@@ -67,7 +75,9 @@ impl Weights {
             &self.norm2,
         ]
     }
+}
 
+impl Weights<Values> {
     /// Buffers of zeros of the same sizes, for gradients.
     pub(crate) fn zeros(gpu: &Gpu, sizes: Sizes) -> Result<Self, ComputeError> {
         let Sizes { hidden, ffn, .. } = sizes;
@@ -84,22 +94,30 @@ impl Weights {
             norm2: gpu.zeros(hidden)?,
         })
     }
+}
 
-    pub(crate) fn new(gpu: &Gpu, block: &Block<'_>, sizes: Sizes) -> Result<Self, ComputeError> {
+impl Weights {
+    pub(crate) fn new(
+        gpu: &Gpu,
+        block: &Block<'_>,
+        sizes: Sizes,
+        dtype: DType,
+    ) -> Result<Self, ComputeError> {
         let head_dim = sizes.hidden / sizes.heads;
-        let paired = |matrix| gpu.upload(&interleave(matrix, head_dim, sizes.hidden));
+        let upload = |matrix: &[f32]| gpu.upload_stored(matrix, dtype);
+        let paired = |matrix| upload(&interleave(matrix, head_dim, sizes.hidden));
         // The matrices' rows are reordered, so that the queries and keys come
         // out as the reference reorders them.
         Ok(Self {
             q: paired(block.q)?,
             k: paired(block.k)?,
-            v: gpu.upload(block.v)?,
-            o: gpu.upload(block.o)?,
-            gate: gpu.upload(block.gate)?,
-            up: gpu.upload(block.up)?,
-            down: gpu.upload(block.down)?,
-            norm1: gpu.upload(block.norm1)?,
-            norm2: gpu.upload(block.norm2)?,
+            v: upload(block.v)?,
+            o: upload(block.o)?,
+            gate: upload(block.gate)?,
+            up: upload(block.up)?,
+            down: upload(block.down)?,
+            norm1: upload(block.norm1)?,
+            norm2: upload(block.norm2)?,
         })
     }
 }
@@ -206,6 +224,7 @@ impl From<ComputeError> for Failure {
 
 impl Pass {
     pub(crate) fn new(gpu: Gpu, config: &GeneratorConfig) -> Result<Self, ComputeError> {
+        let dtype = config.precision.dtype();
         let sizes = Sizes::of(config);
         let head_dim = sizes.hidden / sizes.heads;
         // The reference's own rotation of (1, 0) pairs.
@@ -213,7 +232,7 @@ impl Pass {
         rope_apply_at(&mut turns, sizes.rows, 1, head_dim, ROPE_THETA, 0, false)
             .map_err(|error| ComputeError::Unsupported(error.to_string()))?;
         Ok(Self {
-            kernels: Kernels::new(&gpu),
+            kernels: Kernels::new(&gpu, dtype),
             sizes,
             turns: gpu.upload(&turns)?,
             work: Work::new(&gpu, sizes)?,
@@ -222,22 +241,25 @@ impl Pass {
         })
     }
 
+    /// `y = x w^T` with a matrix of weights.
     pub(crate) fn matmul(
         &self,
         x: &Values,
-        w: &Values,
+        w: &Stored,
         y: &Values,
         sizes: [usize; 3],
     ) -> Result<(), ComputeError> {
+        let kernel = &self.kernels.weighted;
+        let weights = (&w.words, w.len);
         self.gpu
-            .matmul(&self.kernels.matmul, self.budget, [x, w, y], sizes)
+            .product(kernel, self.budget, [x, y], weights, sizes, [false, false])
     }
 
-    fn norm(&self, x: &Values, gain: &Values, y: &Values, rows: usize) -> Result<(), ComputeError> {
+    fn norm(&self, x: &Values, gain: &Stored, y: &Values, rows: usize) -> Result<(), ComputeError> {
         let dim = self.sizes.hidden;
         let groups = shape::rms_norm([x.len, gain.len, y.len], [0, rows], dim)?;
         let p = params(&[0, rows, dim], EPS)?;
-        let storage = [(1, x), (2, gain), (3, y)];
+        let storage = [(1, x), (2, &gain.words), (3, y)];
         self.gpu
             .dispatch(&self.kernels.rms_norm, &p, &storage, groups);
         Ok(())
@@ -352,7 +374,7 @@ struct Core {
     pass: Pass,
     blocks: Vec<Weights>,
     memory_block: Weights,
-    heads: Vec<Values>,
+    heads: Vec<Stored>,
     caches: Vec<Cache>,
     memory_cache: Cache,
     row: Values,
@@ -366,18 +388,19 @@ impl Core {
         let config = model.config();
         let pass = Pass::new(gpu, config)?;
         let (sizes, gpu) = (pass.sizes, &pass.gpu);
+        let dtype = config.precision.dtype();
         let layout = model.layout();
         Ok(Self {
             blocks: layout
                 .blocks
                 .iter()
-                .map(|block| Weights::new(gpu, block, sizes))
+                .map(|block| Weights::new(gpu, block, sizes, dtype))
                 .collect::<Result<_, _>>()?,
-            memory_block: Weights::new(gpu, &layout.memory_block, sizes)?,
+            memory_block: Weights::new(gpu, &layout.memory_block, sizes, dtype)?,
             heads: layout
                 .heads
                 .chunks_exact(CODEBOOK_SIZE * sizes.hidden)
-                .map(|head| gpu.upload(head))
+                .map(|head| gpu.upload_stored(head, dtype))
                 .collect::<Result<_, _>>()?,
             caches: (0..config.layers)
                 .map(|_| Cache::new(gpu, sizes.positions * sizes.hidden))
@@ -519,7 +542,9 @@ impl Engine for WgpuEngine<'_> {
 
 #[cfg(test)]
 mod tests {
-    use hmmly_ml_audio::check::{CASES, TOLERANCE, compare_inference, model};
+    use hmmly_ml_audio::check::{
+        CASES, COARSE_TOLERANCE, HALVES, TOLERANCE, compare_inference, model,
+    };
     use hmmly_ml_audio::config::Precision;
     use pollster::block_on;
 
@@ -528,22 +553,32 @@ mod tests {
 
     #[test]
     fn the_shared_kernels_are_valid_wgsl() {
-        for source in [
-            wgsl::MATMUL,
-            wgsl::RMS_NORM,
+        let mut sources: Vec<String> = [
             wgsl::ROPE,
             wgsl::ATTENTION,
             wgsl::SWIGLU,
             wgsl::ADD,
-            wgsl::RMS_NORM_BWD,
             wgsl::SUM_ROWS,
             wgsl::SWIGLU_BWD,
             wgsl::CROSS_ENTROPY,
             wgsl::ATTENTION_DQ,
             wgsl::ATTENTION_DKV,
-            wgsl::ADAMW,
             wgsl::SQUARES,
-        ] {
+        ]
+        .map(String::from)
+        .into();
+        for dtype in [DType::F32, DType::F16, DType::Bf16] {
+            for kernel in [
+                wgsl::MATMUL,
+                wgsl::RMS_NORM,
+                wgsl::RMS_NORM_BWD,
+                wgsl::ADAMW,
+                wgsl::LOAD,
+            ] {
+                sources.push(wgsl::with_format(kernel, dtype));
+            }
+        }
+        for source in &sources {
             let module = naga::front::wgsl::parse_str(source).unwrap();
             naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
@@ -564,6 +599,16 @@ mod tests {
         engine.core.pass.budget = 1 << 14;
         let found = block_on(compare_inference(&mut engine, case)).unwrap();
         assert!(found <= TOLERANCE, "{found}");
+    }
+
+    #[test]
+    fn half_models_generate_as_the_cpu_does() {
+        for (precision, name, _) in HALVES {
+            let model = model(&CASES[1], precision).unwrap();
+            let mut engine = block_on(WgpuEngine::on(gpu(), &model)).unwrap();
+            let found = block_on(compare_inference(&mut engine, &CASES[1])).unwrap();
+            assert!(found <= COARSE_TOLERANCE, "{name}: {found}");
+        }
     }
 
     #[test]
