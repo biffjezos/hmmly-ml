@@ -6,17 +6,17 @@ use std::sync::Arc;
 
 use cudarc::driver::{
     CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DeviceRepr, LaunchArgs,
-    LaunchConfig, PushKernelArg, ValidAsZeroBits,
+    PushKernelArg, ValidAsZeroBits,
 };
 use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_cublas::{Factors, MatmulShape, Transpose};
-use hmmly_compute_cuda::{CudaRuntime, GpuClass, KernelSources, SourceFile};
+use hmmly_compute_cuda::{CudaRuntime, GpuClass, Grid, KernelSources, SourceFile, launched};
 use hmmly_ml_audio::model::{EPS, ROPE_THETA};
 use hmmly_ml_ops::number::{from_bits16, to_bits16};
 use hmmly_ml_ops::{ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY};
 
 use crate::precision::{Cublas, Matmul};
-use crate::shape::{self, BadShape, Grid};
+use crate::shape::{self, BadShape};
 
 /// The header both kernel files include.
 pub(crate) const REDUCE: SourceFile = SourceFile {
@@ -781,15 +781,8 @@ impl Kernels {
     unsafe_code,
     reason = "cudarc's launch is unsafe; `shape` has checked every index bound first"
 )]
-pub(crate) fn launch(
-    call: &mut LaunchArgs<'_>,
-    Grid { grid, block }: Grid,
-) -> Result<(), ComputeError> {
-    let config = LaunchConfig {
-        grid_dim: grid,
-        block_dim: block,
-        shared_mem_bytes: 0,
-    };
+pub(crate) fn launch(call: &mut LaunchArgs<'_>, grid: Grid) -> Result<(), ComputeError> {
+    let config = grid.config();
     // SAFETY: the indexing contract of `music_transformer.cu`, `encodec.cu` and
     // `spectral.cu` is
     // that a kernel reads and writes only inside the sizes its `shape`
@@ -806,7 +799,5 @@ pub(crate) fn launch(
     // with their C types. Shared memory is declared statically, within the
     // block sizes `shape` returns. Output buffers are distinct `&mut`s, so
     // they alias no input.
-    unsafe { call.launch(config) }
-        .map(drop)
-        .map_err(|error| ComputeError::Launch(error.to_string()))
+    launched(unsafe { call.launch(config) })
 }
