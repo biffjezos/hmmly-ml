@@ -3,37 +3,51 @@
 
 use std::ops::Range;
 
-use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
+use crate::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
 
 /// The matrices of one transformer block.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct BlockRanges {
-    pub(crate) q: Range<usize>,
-    pub(crate) k: Range<usize>,
-    pub(crate) v: Range<usize>,
-    pub(crate) o: Range<usize>,
-    pub(crate) gate: Range<usize>,
-    pub(crate) up: Range<usize>,
-    pub(crate) down: Range<usize>,
-    pub(crate) norm1: Range<usize>,
-    pub(crate) norm2: Range<usize>,
+pub struct BlockRanges {
+    /// The `q` matrix.
+    pub q: Range<usize>,
+    /// The `k` matrix.
+    pub k: Range<usize>,
+    /// The `v` matrix.
+    pub v: Range<usize>,
+    /// The `o` matrix.
+    pub o: Range<usize>,
+    /// The `gate` matrix.
+    pub gate: Range<usize>,
+    /// The `up` matrix.
+    pub up: Range<usize>,
+    /// The `down` matrix.
+    pub down: Range<usize>,
+    /// The `norm1` matrix.
+    pub norm1: Range<usize>,
+    /// The `norm2` matrix.
+    pub norm2: Range<usize>,
 }
 
 /// The parts of the weights.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Ranges {
-    pub(crate) embeddings: Range<usize>,
+pub struct Ranges {
+    /// The tables of the frames' codes.
+    pub embeddings: Range<usize>,
     /// One per codebook, `1024 x hidden`.
-    pub(crate) heads: [Range<usize>; CODEBOOKS],
-    pub(crate) blocks: Vec<BlockRanges>,
-    pub(crate) memory_bank: Range<usize>,
-    pub(crate) memory_block: BlockRanges,
+    pub heads: [Range<usize>; CODEBOOKS],
+    /// The blocks in order.
+    pub blocks: Vec<BlockRanges>,
+    /// The first chunk's memory tokens.
+    pub memory_bank: Range<usize>,
+    /// The block that turns a state into memory tokens.
+    pub memory_block: BlockRanges,
 }
 
 impl Ranges {
     /// The layout of a model the loader has accepted, whose bounds keep these
     /// sizes far from overflowing.
-    pub(crate) fn new(config: &GeneratorConfig) -> Self {
+    #[must_use]
+    pub fn new(config: &GeneratorConfig) -> Self {
         let (hidden, ffn) = (config.hidden_size, config.feed_forward_size);
         let mut end = 0;
         let mut take = |len: usize| {
@@ -69,7 +83,7 @@ impl Ranges {
 
 #[cfg(test)]
 mod tests {
-    use hmmly_ml_audio::config::{
+    use crate::config::{
         ARCHITECTURE_ID, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE, Precision, SAMPLE_RATE,
     };
 
@@ -97,8 +111,7 @@ mod tests {
         let count = usize::try_from(config.parameter_count().unwrap()).unwrap();
         #[expect(clippy::cast_precision_loss, reason = "small positions")]
         let weights = (0..count).map(|i| i as f32).collect();
-        let model =
-            hmmly_ml_audio::artifact::MusicTransformer::from_weights("t", config, weights).unwrap();
+        let model = crate::artifact::MusicTransformer::from_weights("t", config, weights).unwrap();
         let (layout, ranges) = (model.layout(), Ranges::new(model.config()));
         let all = model.weights();
         assert_eq!(&all[ranges.embeddings.clone()], layout.embeddings);

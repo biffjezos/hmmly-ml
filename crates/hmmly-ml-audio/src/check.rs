@@ -16,6 +16,7 @@ use crate::config::{
 use crate::generate::{CpuEngine, Engine, max_history};
 use crate::model::{BOS, Frame};
 use crate::spectral::{self, Frames, Preprocessing};
+use crate::train::{Chunk, CpuTrainer, Example, TrainEngine, TrainError};
 
 /// The largest relative difference a card may show in full precision.
 pub const TOLERANCE: f32 = 1e-3;
@@ -284,6 +285,84 @@ where
     let expected = spectral::cpu::generate(&reference, 0.1, 0.8, &run)?;
     let played = engine.generate(&reference, 0.1, 0.8, &run).await?;
     Ok(trained.max(difference(&expected, &played, 1e-3)))
+}
+
+/// A full chunk of made-up codes after `history` earlier frames.
+#[must_use]
+pub fn example(chunk: usize, history: usize) -> Example {
+    let mut input = vec![[BOS; CODEBOOKS]];
+    input.extend((1..chunk).map(|i| frame(history + i)));
+    Example {
+        item_id: "check".to_owned(),
+        chunk_index: u32::from(history > 0),
+        input,
+        labels: (0..chunk).map(|i| frame(history + i + 1)).collect(),
+        // The last frame does not count, as at the end of a recording.
+        mask: (0..chunk).map(|i| i + 1 < chunk).collect(),
+    }
+}
+
+/// The chunk of `example` with its history and state.
+#[must_use]
+pub fn chunk_of(example: &Example, history: usize, state: Option<Vec<f32>>) -> Chunk<'_> {
+    let mut frames: Vec<Frame> = (0..history).map(frame).collect();
+    frames.extend_from_slice(&example.input);
+    Chunk {
+        frames,
+        history,
+        example,
+        state,
+    }
+}
+
+/// A step on a batch of one chunk: its loss and next state.
+///
+/// # Errors
+/// [`TrainError`] if the step failed.
+pub async fn one_step(
+    engine: &mut impl TrainEngine,
+    chunk: &Chunk<'_>,
+) -> Result<(f32, Vec<f32>), TrainError> {
+    let outcomes = engine.step_batch(std::slice::from_ref(chunk), 1e-4).await?;
+    outcomes
+        .into_iter()
+        .next()
+        .ok_or(TrainError::Data("an empty batch"))
+}
+
+/// Two training steps, the second with history and a state, and a loss
+/// without a step: losses, states, gradients (as the first moment) and
+/// weights of `device`, a trainer of `model`, against the CPU's.
+///
+/// # Errors
+/// If either of the two cannot train.
+pub async fn compare_training(
+    device: &mut impl TrainEngine,
+    model: MusicTransformer,
+    case: &Case,
+) -> Result<f32, Box<dyn std::error::Error>> {
+    let history = max_history(model.config());
+    let mut cpu = CpuTrainer::new(model, None)?;
+    let mut worst = 0.0f32;
+    let mut state = None;
+    for history in [0, history] {
+        let example = example(case.chunk, history);
+        let chunk = chunk_of(&example, history, state);
+        let (loss, next) = one_step(&mut cpu, &chunk).await?;
+        let (other, other_next) = one_step(device, &chunk).await?;
+        worst = worst.max(difference(&[loss], &[other], 1.0));
+        worst = worst.max(difference(&next, &other_next, 1.0));
+        let (model, optimizer) = cpu.snapshot().await?;
+        let (other_model, other_optimizer) = device.snapshot().await?;
+        worst = worst.max(difference(model.weights(), other_model.weights(), 1.0));
+        let floor = f32::MIN_POSITIVE;
+        worst = worst.max(difference(&optimizer.first, &other_optimizer.first, floor));
+        let (loss, _) = cpu.evaluate(&chunk).await?;
+        let (other, _) = device.evaluate(&chunk).await?;
+        worst = worst.max(difference(&[loss], &[other], 1.0));
+        state = Some(next);
+    }
+    Ok(worst)
 }
 
 #[cfg(test)]

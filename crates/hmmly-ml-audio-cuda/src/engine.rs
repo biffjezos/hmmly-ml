@@ -13,9 +13,9 @@ use hmmly_ml_audio::model::Frame;
 use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
 use crate::kernels::{Kernels, Real, Stored};
-use crate::layout::Ranges;
 use crate::precision::{Held, held, storage};
 use crate::shape::MAX_HEAD_DIM;
+use hmmly_ml_audio::layout::Ranges;
 
 /// A model on a CUDA device, ready to generate.
 pub struct CudaEngine<'a> {

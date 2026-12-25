@@ -76,6 +76,16 @@ pub(crate) const WORK_PER_DISPATCH: usize = 1 << 27;
 /// Elements one elementwise dispatch changes.
 pub(crate) const ELEMENTS_PER_DISPATCH: usize = 1 << 20;
 
+/// Refuses `len` values from the `at`th on of a buffer of `held`.
+fn within(held: usize, at: usize, len: usize) -> Result<(), ComputeError> {
+    if at.checked_add(len).is_none_or(|end| end > held) {
+        return Err(ComputeError::Unsupported(
+            "a buffer is too short".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// A device and its queue.
 #[derive(Clone)]
 pub(crate) struct Gpu {
@@ -83,7 +93,9 @@ pub(crate) struct Gpu {
     pub(crate) queue: wgpu::Queue,
 }
 
-/// A storage buffer and the number of values it holds.
+/// A storage buffer and the number of values it holds. A clone is the same
+/// buffer.
+#[derive(Clone)]
 pub(crate) struct Values {
     buffer: wgpu::Buffer,
     pub(crate) len: usize,
@@ -138,12 +150,19 @@ impl Gpu {
 
     /// Writes `values` to the start of `to`.
     pub(crate) fn write(&self, to: &Values, values: &[f32]) -> Result<(), ComputeError> {
-        if values.len() > to.len {
-            return Err(ComputeError::Unsupported(
-                "a buffer is too short".to_owned(),
-            ));
-        }
-        self.queue.write_buffer(&to.buffer, 0, &bytes_of(values));
+        self.write_at(to, 0, values)
+    }
+
+    /// Writes `values` to `to`, from its `at`th on.
+    pub(crate) fn write_at(
+        &self,
+        to: &Values,
+        at: usize,
+        values: &[f32],
+    ) -> Result<(), ComputeError> {
+        within(to.len, at, values.len())?;
+        self.queue
+            .write_buffer(&to.buffer, at as u64 * 4, &bytes_of(values));
         Ok(())
     }
 
@@ -155,17 +174,39 @@ impl Gpu {
         at: usize,
         len: usize,
     ) -> Result<(), ComputeError> {
-        if len > from.len || at.checked_add(len).is_none_or(|end| end > to.len) {
-            return Err(ComputeError::Unsupported(
-                "a buffer is too short".to_owned(),
-            ));
-        }
+        self.copy_range((from, 0), (to, at), len)
+    }
+
+    /// Copies `len` values from one place of a buffer to one of another.
+    pub(crate) fn copy_range(
+        &self,
+        (from, start): (&Values, usize),
+        (to, at): (&Values, usize),
+        len: usize,
+    ) -> Result<(), ComputeError> {
+        within(from.len, start, len)?;
+        within(to.len, at, len)?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        encoder.copy_buffer_to_buffer(&from.buffer, 0, &to.buffer, at as u64 * 4, len as u64 * 4);
+        encoder.copy_buffer_to_buffer(
+            &from.buffer,
+            start as u64 * 4,
+            &to.buffer,
+            at as u64 * 4,
+            len as u64 * 4,
+        );
         self.queue.submit([encoder.finish()]);
         Ok(())
+    }
+
+    /// Sets all of `values` to zero.
+    pub(crate) fn clear(&self, values: &Values) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.clear_buffer(&values.buffer, 0, None);
+        self.queue.submit([encoder.finish()]);
     }
 
     /// Runs `groups` workgroups of `pipeline` with the uniform `params` and
@@ -272,12 +313,27 @@ impl Gpu {
         &self,
         matmul: &wgpu::ComputePipeline,
         budget: usize,
+        buffers: [&Values; 3],
+        sizes: [usize; 3],
+    ) -> Result<(), ComputeError> {
+        self.product(matmul, budget, buffers, sizes, [false, false])
+    }
+
+    /// [`Self::matmul`], reading `x` as `[inner, rows]` or `w` as
+    /// `[inner, cols]` where `transposed` says so.
+    pub(crate) fn product(
+        &self,
+        matmul: &wgpu::ComputePipeline,
+        budget: usize,
         [x, w, y]: [&Values; 3],
         [rows, inner, cols]: [usize; 3],
+        [x_transposed, w_transposed]: [bool; 2],
     ) -> Result<(), ComputeError> {
+        let (x_row, x_inner) = if x_transposed { (1, rows) } else { (inner, 1) };
+        let (w_col, w_inner) = if w_transposed { (1, cols) } else { (inner, 1) };
         for [first, count] in pieces(rows, inner.saturating_mul(cols), budget) {
             let groups = shape::matmul([x.len, w.len, y.len], [first, count], inner, cols)?;
-            let p = params(&[first, count, inner, cols], 0.0)?;
+            let p = words(&[first, count, inner, cols, x_row, x_inner, w_col, w_inner])?;
             self.dispatch(matmul, &p, &[(1, x), (2, w), (3, y)], groups);
         }
         Ok(())

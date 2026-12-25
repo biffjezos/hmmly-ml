@@ -7,6 +7,7 @@
 mod backward;
 mod checkpoint;
 mod cpu;
+mod host;
 mod step;
 
 use std::collections::{HashMap, VecDeque};
@@ -22,6 +23,7 @@ use crate::model::{BOS, EOS, ForwardError, Frame};
 
 pub use checkpoint::{load_optimizer, save_optimizer};
 pub use cpu::CpuTrainer;
+pub use host::{check_chunk, embedding_gradient, resumed, row_weights, targets};
 pub use step::{LossScale, batch_weights, counted, update_factor};
 
 /// The largest norm of a step's gradient.

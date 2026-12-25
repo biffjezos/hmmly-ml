@@ -5,8 +5,8 @@
 //! the `first` parameter.
 
 /// `y[rows, cols] = x[rows, inner] * w[cols, inner]^T`, a 64 x 64 tile to a
-/// workgroup of `(8, 8)`. Parameters: first row, rows, inner, cols; then `x`,
-/// `w`, `y`.
+/// workgroup of `(8, 8)`. Parameters: first row, rows, inner, cols, then the
+/// strides of `x` (row, inner) and of `w` (column, inner); then `x`, `w`, `y`.
 pub const MATMUL: &str = include_str!("matmul.wgsl");
 /// Root mean square normalisation, one row to a thread, workgroup 64.
 /// Parameters: first row, rows, dim, epsilon (`f32` in the eighth word);
@@ -28,3 +28,40 @@ pub const ATTENTION: &str = include_str!("attention.wgsl");
 pub const SWIGLU: &str = include_str!("swiglu.wgsl");
 /// `x += y`, workgroup 64. Parameters: first, count; then `x`, `y`.
 pub const ADD: &str = include_str!("add.wgsl");
+/// The gradient at the input of [`RMS_NORM`], and in `per_row` each row's
+/// part of the gain's gradient, workgroup 64. Parameters: first row, rows,
+/// dim, epsilon (`f32` in the eighth word); then `dy`, `x`, `gain`, `dx`,
+/// `per_row`.
+pub const RMS_NORM_BWD: &str = include_str!("rms_norm_bwd.wgsl");
+/// `y[col]`, the sum of column `col` of `x[rows, cols]`, workgroup 64.
+/// Parameters: rows, cols; then `x`, `y`.
+pub const SUM_ROWS: &str = include_str!("sum_rows.wgsl");
+/// The gradients of [`SWIGLU`] at `gate` and `up`, workgroup 64. Parameters:
+/// first, count; then `dy`, `gate`, `up`, `d_gate`, `d_up`.
+pub const SWIGLU_BWD: &str = include_str!("swiglu_bwd.wgsl");
+/// Each row's weighted cross entropy against its target and the gradient at
+/// its logits, one row to a thread, workgroup 64. Parameters: first row,
+/// rows, vocabulary; then `logits`, `targets` and `weights` (`f32`, one per
+/// row), `d_logits`, `losses`.
+pub const CROSS_ENTROPY: &str = include_str!("cross_entropy.wgsl");
+/// The gradient at the queries of causal self-attention, one (head, row) to a
+/// thread, workgroup `(8, 4)`; each row's `(high, total, centre)` is left for
+/// [`ATTENTION_DKV`]. Parameters: first row, rows, heads, head width (at most
+/// 256); then queries, keys, values, the forward output, the gradient at it,
+/// `stats[rows, heads, 3]`, `dq`.
+pub const ATTENTION_DQ: &str = include_str!("attention_dq.wgsl");
+/// The gradients at the keys and values, one (head, key row) to a thread,
+/// workgroup `(8, 4)`, after [`ATTENTION_DQ`] has run for every row.
+/// Parameters: first key row, count, rows, heads, head width; then queries,
+/// keys, values, the gradient at the output, `stats`, `dk`, `dv`.
+pub const ATTENTION_DKV: &str = include_str!("attention_dkv.wgsl");
+/// One [`crate::AdamW`] step with the gradient times `clip`, workgroup 64.
+/// Parameters: first, count, then as `f32` rate, clip, the two bias
+/// corrections, beta1, beta2, epsilon and weight decay; then weights,
+/// gradient, first and second moment.
+pub const ADAMW: &str = include_str!("adamw.wgsl");
+/// `partial[offset + block]`, the sum of squares of the block of `stretch`
+/// elements of `x` that starts at `block * stretch`, one block to a thread,
+/// workgroup 64. Parameters: blocks, stretch, length of `x`, offset; then
+/// `x`, `partial`.
+pub const SQUARES: &str = include_str!("squares.wgsl");
