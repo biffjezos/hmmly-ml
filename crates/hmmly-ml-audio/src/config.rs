@@ -73,6 +73,26 @@ impl Precision {
     }
 }
 
+/// The sizes of a model, which its creator states. None has a default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shape {
+    /// Transformer layers.
+    pub layers: usize,
+    /// Residual width.
+    pub hidden_size: usize,
+    /// Attention heads.
+    pub attention_heads: usize,
+    /// Width of the feed-forward block.
+    pub feed_forward_size: usize,
+    /// Frames of context.
+    pub context_frames: usize,
+    /// Frames generated per chunk.
+    pub chunk_frames: usize,
+    /// Tokens of recurrent memory.
+    pub memory_tokens: usize,
+}
+
 /// A model's configuration as the artifact states it. Call
 /// [`GeneratorConfig::parameter_count`] before using any size from it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +145,30 @@ pub enum ConfigError {
 }
 
 impl GeneratorConfig {
+    /// A configuration of this shape for the one architecture and codec,
+    /// with its weights stored as `precision`. Not yet checked: see
+    /// [`GeneratorConfig::parameter_count`].
+    #[must_use]
+    pub fn new(shape: Shape, precision: Precision) -> Self {
+        Self {
+            architecture_id: ARCHITECTURE_ID.to_owned(),
+            codec_id: CODEC_ID.to_owned(),
+            codec_format_version: CODEC_FORMAT_VERSION,
+            sample_rate: SAMPLE_RATE,
+            codebook_count: CODEBOOKS,
+            codebook_size: CODEBOOK_SIZE,
+            code_frame_rate: FRAME_RATE,
+            layers: shape.layers,
+            hidden_size: shape.hidden_size,
+            attention_heads: shape.attention_heads,
+            feed_forward_size: shape.feed_forward_size,
+            context_frames: shape.context_frames,
+            chunk_frames: shape.chunk_frames,
+            memory_tokens: shape.memory_tokens,
+            precision,
+        }
+    }
+
     /// Checks every field and returns the number of parameters: embeddings
     /// and output heads, the blocks, the memory bank and the memory update
     /// block.
@@ -213,14 +257,7 @@ mod tests {
     use super::*;
 
     fn base() -> GeneratorConfig {
-        GeneratorConfig {
-            architecture_id: ARCHITECTURE_ID.to_owned(),
-            codec_id: CODEC_ID.to_owned(),
-            codec_format_version: CODEC_FORMAT_VERSION,
-            sample_rate: SAMPLE_RATE,
-            codebook_count: CODEBOOKS,
-            codebook_size: CODEBOOK_SIZE,
-            code_frame_rate: FRAME_RATE,
+        let shape = Shape {
             layers: 12,
             hidden_size: 768,
             attention_heads: 12,
@@ -228,8 +265,8 @@ mod tests {
             context_frames: 4500,
             chunk_frames: 300,
             memory_tokens: 256,
-            precision: Precision::Float32,
-        }
+        };
+        GeneratorConfig::new(shape, Precision::Float32)
     }
 
     #[test]

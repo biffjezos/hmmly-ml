@@ -27,7 +27,7 @@ const CHUNK_BYTES: usize = 64 * 1024;
 pub struct MusicTransformer {
     model_id: String,
     config: GeneratorConfig,
-    decode_scale: f32,
+    decode_scale: Option<f32>,
     initialization: Initialization,
     weights: Vec<f32>,
 }
@@ -60,7 +60,7 @@ impl MusicTransformer {
         Ok(Self {
             model_id: model_id.to_owned(),
             config,
-            decode_scale: DEFAULT_DECODE_SCALE,
+            decode_scale: None,
             initialization: Initialization {
                 scheme: "provided".to_owned(),
                 seed: 0,
@@ -77,7 +77,6 @@ impl MusicTransformer {
         let count = self.weights.len();
         let precision = self.config.precision;
         let (dtype, name) = (precision.dtype(), precision.tensor_name());
-        let bytes = count * size(dtype);
         let manifest = Manifest {
             format: "safetensors".to_owned(),
             format_version: FORMAT_VERSION,
@@ -90,18 +89,12 @@ impl MusicTransformer {
             tensor_dtype: name.to_owned(),
             tensor_shape: vec![count as u64],
             parameter_count: count as u64,
-            payload_bytes: bytes as u64,
+            payload_bytes: (count * size(dtype)) as u64,
             payload_sha256: digest(dtype, &self.weights),
             initialization: self.initialization.clone(),
-            decode_scale: Some(self.decode_scale),
+            decode_scale: self.decode_scale,
         };
-        let manifest =
-            serde_json::to_string(&manifest).map_err(|e| ArtifactError::Header(e.to_string()))?;
-        let header = serde_json::json!({
-            "__metadata__": {"fahrstuhl_manifest": manifest},
-            TENSOR_NAME: {"dtype": name, "shape": [count], "data_offsets": [0, bytes]},
-        });
-        write_header(&mut sink, &header)?;
+        write_manifest(&mut sink, &manifest)?;
         write_values(&mut sink, dtype, &self.weights)?;
         Ok(())
     }
@@ -114,7 +107,7 @@ impl MusicTransformer {
         if !(scale.is_finite() && scale > 0.0) {
             return Err(ArtifactError::Manifest("decode_scale"));
         }
-        self.decode_scale = scale;
+        self.decode_scale = Some(scale);
         Ok(())
     }
 
@@ -148,10 +141,18 @@ impl MusicTransformer {
         &self.config
     }
 
-    /// The scale to decode audio segments with.
+    /// The scale to decode audio segments with: the one set on the model or
+    /// read from its file, else [`DEFAULT_DECODE_SCALE`].
     #[must_use]
     pub fn decode_scale(&self) -> f32 {
-        self.decode_scale
+        self.decode_scale.unwrap_or(DEFAULT_DECODE_SCALE)
+    }
+
+    /// Whether the model has a decode scale of its own, which training gives
+    /// it and a new model lacks. A saved file states one only then.
+    #[must_use]
+    pub fn is_trained(&self) -> bool {
+        self.decode_scale.is_some()
     }
 
     /// All parameters as one slice, in the layout of the specification.
@@ -229,6 +230,7 @@ struct Manifest {
     payload_bytes: u64,
     payload_sha256: String,
     initialization: Initialization,
+    #[serde(skip_serializing_if = "Option::is_none")]
     decode_scale: Option<f32>,
 }
 
@@ -282,27 +284,121 @@ pub(crate) fn digest(dtype: DType, values: &[f32]) -> String {
     hex(&hash.finalize())
 }
 
+/// What a model file says about the model in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ModelInfo {
+    /// A music Transformer.
+    Transformer {
+        /// The identifier the file carries.
+        model_id: String,
+        /// The checked configuration.
+        config: GeneratorConfig,
+        /// The number of weights.
+        parameter_count: u64,
+        /// Whether the file states a decode scale, which only training
+        /// gives a model.
+        trained: bool,
+    },
+}
+
+/// Checks a model file as completely as [`load`] does, without keeping its
+/// weights, and describes it.
+///
+/// # Errors
+/// [`ArtifactError`] for anything but a complete, consistent file.
+pub fn inspect(mut source: impl Read) -> Result<ModelInfo, ArtifactError> {
+    let (manifest, count) = read_manifest(&mut source)?;
+    let dtype = manifest.config.precision.dtype();
+    read_payload(
+        &mut source,
+        dtype,
+        count,
+        &manifest.payload_sha256,
+        |_, _| Ok(()),
+    )?;
+    end(&mut source)?;
+    Ok(ModelInfo::Transformer {
+        model_id: manifest.model_id,
+        parameter_count: manifest.parameter_count,
+        trained: manifest.decode_scale.is_some(),
+        config: manifest.config,
+    })
+}
+
+/// Copies a model file from `source` to `sink` under the identifier
+/// `model_id`, checking it on the way. The weights are unchanged.
+///
+/// # Errors
+/// [`ArtifactError`] if the identifier or the file is refused or writing
+/// fails. What has reached `sink` by then is not a model file to keep.
+pub fn rename(
+    mut source: impl Read,
+    mut sink: impl Write,
+    model_id: &str,
+) -> Result<(), ArtifactError> {
+    if !valid_id(model_id) {
+        return Err(ArtifactError::Manifest("model_id"));
+    }
+    let (mut manifest, count) = read_manifest(&mut source)?;
+    model_id.clone_into(&mut manifest.model_id);
+    write_manifest(&mut sink, &manifest)?;
+    let dtype = manifest.config.precision.dtype();
+    read_payload(
+        &mut source,
+        dtype,
+        count,
+        &manifest.payload_sha256,
+        |bytes, _| Ok(sink.write_all(bytes)?),
+    )?;
+    end(&mut source)
+}
+
 /// Loads a model from `source`, which must end where the weights end.
 ///
 /// # Errors
 /// [`ArtifactError`] for anything but a complete, consistent file.
 pub fn load(mut source: impl Read) -> Result<MusicTransformer, ArtifactError> {
-    let header = read_header(&mut source)?;
-    let manifest: Manifest = serde_json::from_str(&header.metadata.fahrstuhl_manifest)
-        .map_err(|e| ArtifactError::Header(e.to_string()))?;
-    let count = check(&manifest, &header.flat_parameters_v1)?;
+    let (manifest, count) = read_manifest(&mut source)?;
     let dtype = manifest.config.precision.dtype();
     let weights = read_weights(&mut source, dtype, count, &manifest.payload_sha256)?;
-    if source.read(&mut [0; 1])? != 0 {
-        return Err(ArtifactError::Trailing);
-    }
+    end(&mut source)?;
     Ok(MusicTransformer {
         model_id: manifest.model_id,
         config: manifest.config,
-        decode_scale: manifest.decode_scale.unwrap_or(DEFAULT_DECODE_SCALE),
+        decode_scale: manifest.decode_scale,
         initialization: manifest.initialization,
         weights,
     })
+}
+
+/// The file's header and manifest, checked, and the parameter count.
+fn read_manifest(source: &mut impl Read) -> Result<(Manifest, usize), ArtifactError> {
+    let header = read_header(source)?;
+    let manifest: Manifest = serde_json::from_str(&header.metadata.fahrstuhl_manifest)
+        .map_err(|e| ArtifactError::Header(e.to_string()))?;
+    let count = check(&manifest, &header.flat_parameters_v1)?;
+    Ok((manifest, count))
+}
+
+/// The header of a file with `manifest`, which has been checked.
+fn write_manifest(sink: &mut impl Write, manifest: &Manifest) -> Result<(), ArtifactError> {
+    let text = serde_json::to_string(manifest).map_err(|e| ArtifactError::Header(e.to_string()))?;
+    let header = serde_json::json!({
+        "__metadata__": {"fahrstuhl_manifest": text},
+        TENSOR_NAME: {
+            "dtype": manifest.tensor_dtype,
+            "shape": manifest.tensor_shape,
+            "data_offsets": [0, manifest.payload_bytes],
+        },
+    });
+    write_header(sink, &header)
+}
+
+fn end(source: &mut impl Read) -> Result<(), ArtifactError> {
+    if source.read(&mut [0; 1])? != 0 {
+        return Err(ArtifactError::Trailing);
+    }
+    Ok(())
 }
 
 fn read_header(source: &mut impl Read) -> Result<Header, ArtifactError> {
@@ -377,6 +473,39 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Reads `count` weights, checking that each is finite and that they have
+/// the hash `sha256`, and hands them to `each` in pieces, as bytes and as
+/// values.
+fn read_payload(
+    source: &mut impl Read,
+    dtype: DType,
+    count: usize,
+    sha256: &str,
+    mut each: impl FnMut(&[u8], &[f32]) -> Result<(), ArtifactError>,
+) -> Result<(), ArtifactError> {
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; CHUNK_BYTES];
+    let mut values = Vec::with_capacity(CHUNK_BYTES / size(dtype));
+    let mut left = count;
+    while left > 0 {
+        let take = left.min(CHUNK_BYTES / size(dtype));
+        let chunk = &mut buffer[..take * size(dtype)];
+        source.read_exact(chunk)?;
+        hash.update(&*chunk);
+        values.clear();
+        values.extend(chunk.chunks_exact(size(dtype)).map(|v| decode(dtype, v)));
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(ArtifactError::NotFinite);
+        }
+        each(chunk, &values)?;
+        left -= take;
+    }
+    if hex(&hash.finalize()) != sha256 {
+        return Err(ArtifactError::Hash);
+    }
+    Ok(())
+}
+
 pub(crate) fn read_weights(
     source: &mut impl Read,
     dtype: DType,
@@ -387,24 +516,10 @@ pub(crate) fn read_weights(
     weights
         .try_reserve_exact(count)
         .map_err(|_| ArtifactError::Memory)?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; CHUNK_BYTES];
-    while weights.len() < count {
-        let take = (count - weights.len()).min(CHUNK_BYTES / size(dtype)) * size(dtype);
-        let chunk = &mut buffer[..take];
-        source.read_exact(chunk)?;
-        hash.update(&*chunk);
-        for value in chunk.chunks_exact(size(dtype)) {
-            let value = decode(dtype, value);
-            if !value.is_finite() {
-                return Err(ArtifactError::NotFinite);
-            }
-            weights.push(value);
-        }
-    }
-    if hex(&hash.finalize()) != sha256 {
-        return Err(ArtifactError::Hash);
-    }
+    read_payload(source, dtype, count, sha256, |_, values| {
+        weights.extend_from_slice(values);
+        Ok(())
+    })?;
     Ok(weights)
 }
 
@@ -457,6 +572,97 @@ mod tests {
         );
         file.push(0);
         assert!(matches!(load(&file[..]), Err(ArtifactError::Trailing)));
+    }
+
+    /// A file as fahrstuhlmusik's writer made it before this crate took the
+    /// format over: its header as written (safetensors 0.8), for a model
+    /// whose 65800 bytes of weights are all zero.
+    const APP_HEADER: &[u8] = include_bytes!("../fixtures/app-transformer.header");
+
+    #[test]
+    fn a_file_the_app_wrote_still_loads_as_a_new_model() {
+        let mut file = APP_HEADER.to_vec();
+        file.resize(file.len() + 65_800, 0);
+        let model = load(&file[..]).unwrap();
+        assert_eq!(model.model_id(), "fixture");
+        assert_eq!(model.weights().len(), 16_450);
+        assert!(!model.is_trained());
+        assert!(matches!(
+            inspect(&file[..]).unwrap(),
+            ModelInfo::Transformer {
+                parameter_count: 16_450,
+                trained: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn inspecting_checks_the_whole_file_and_keeps_no_weights() {
+        let file = smallest();
+        let info = inspect(&file[..]).unwrap();
+        let model = load(&file[..]).unwrap();
+        assert_eq!(
+            info,
+            ModelInfo::Transformer {
+                model_id: "test".to_owned(),
+                config: model.config().clone(),
+                parameter_count: 16_450,
+                trained: true,
+            }
+        );
+        let mut damaged = file.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(matches!(inspect(&damaged[..]), Err(ArtifactError::Hash)));
+        assert!(matches!(
+            inspect(&file[..file.len() - 1]),
+            Err(ArtifactError::Io(_))
+        ));
+        let mut longer = file;
+        longer.push(0);
+        assert!(matches!(inspect(&longer[..]), Err(ArtifactError::Trailing)));
+    }
+
+    #[test]
+    fn only_a_model_given_a_scale_is_trained() {
+        let config = load(&smallest()[..]).unwrap().config().clone();
+        let mut model = MusicTransformer::initialize("new", config, 1).unwrap();
+        let mut file = Vec::new();
+        model.save(&mut file).unwrap();
+        assert!(!String::from_utf8_lossy(&file[..2048]).contains("decode_scale"));
+        let loaded = load(&file[..]).unwrap();
+        assert!(!loaded.is_trained());
+        assert_eq!(
+            loaded.decode_scale().to_bits(),
+            DEFAULT_DECODE_SCALE.to_bits()
+        );
+
+        model.set_decode_scale(0.5).unwrap();
+        file.clear();
+        model.save(&mut file).unwrap();
+        assert!(matches!(
+            inspect(&file[..]).unwrap(),
+            ModelInfo::Transformer { trained: true, .. }
+        ));
+    }
+
+    #[test]
+    fn renaming_changes_the_name_and_nothing_else() {
+        let file = smallest();
+        let mut renamed = Vec::new();
+        rename(&file[..], &mut renamed, "other").unwrap();
+        let (before, after) = (load(&file[..]).unwrap(), load(&renamed[..]).unwrap());
+        assert_eq!(after.model_id(), "other");
+        assert_eq!(after.config(), before.config());
+        assert_eq!(after.weights(), before.weights());
+        assert_eq!(after.is_trained(), before.is_trained());
+        assert!(rename(&file[..], &mut Vec::new(), "../other").is_err());
+        let mut damaged = file;
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            rename(&damaged[..], &mut Vec::new(), "other"),
+            Err(ArtifactError::Hash)
+        ));
     }
 
     #[test]
