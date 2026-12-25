@@ -130,7 +130,7 @@ impl MusicTransformer {
         &self,
         options: GenerateOptions,
         cancel: &AtomicBool,
-        on_chunk: impl FnMut(&[Frame]) -> ControlFlow<()>,
+        on_chunk: impl AsyncFnMut(&[Frame]) -> ControlFlow<()>,
     ) -> Result<(), GenerateError> {
         let mut engine = CpuEngine::new(self);
         generate(&mut engine, options, cancel, on_chunk).await
@@ -140,7 +140,8 @@ impl MusicTransformer {
 /// Generates a song on `engine` and hands it to `on_chunk` in pieces of
 /// `chunk_frames` frames (the last one may be shorter). Returns when the
 /// length is reached, `on_chunk` breaks, or `cancel` is set; a chunk cut off
-/// by `cancel` is not handed out.
+/// by `cancel` is not handed out. `on_chunk` is asynchronous so that a browser
+/// can decode or play a chunk before the next one is made.
 ///
 /// # Errors
 /// [`GenerateError`] if an option is out of range or a pass fails.
@@ -148,7 +149,7 @@ pub async fn generate(
     engine: &mut impl Engine,
     options: GenerateOptions,
     cancel: &AtomicBool,
-    on_chunk: impl FnMut(&[Frame]) -> ControlFlow<()>,
+    on_chunk: impl AsyncFnMut(&[Frame]) -> ControlFlow<()>,
 ) -> Result<(), GenerateError> {
     if options.seconds > MAX_SECONDS {
         return Err(GenerateError::Option("seconds"));
@@ -186,7 +187,7 @@ async fn song(
     mut left: Option<usize>,
     options: GenerateOptions,
     cancel: &AtomicBool,
-    mut on_chunk: impl FnMut(&[Frame]) -> ControlFlow<()>,
+    mut on_chunk: impl AsyncFnMut(&[Frame]) -> ControlFlow<()>,
 ) -> Result<(), GenerateError> {
     let config = engine.model().config().clone();
     let (d, memory) = (config.hidden_size, config.memory_tokens);
@@ -224,7 +225,7 @@ async fn song(
         history.extend_from_slice(&chunk);
         history.drain(..history.len().saturating_sub(max_history));
         left = left.map(|n| n - count);
-        if on_chunk(&chunk).is_break() {
+        if on_chunk(&chunk).await.is_break() {
             break;
         }
     }
@@ -288,14 +289,16 @@ mod tests {
     fn frame_by_frame_agrees_with_the_whole_chunk_pass() {
         let model = tiny();
         let mut chunks = Vec::new();
-        block_on(model.generate(GREEDY, &AtomicBool::new(false), |chunk| {
-            chunks.push(chunk.to_vec());
-            if chunks.len() < 2 {
-                ControlFlow::Continue(())
-            } else {
-                ControlFlow::Break(())
-            }
-        }))
+        block_on(
+            model.generate(GREEDY, &AtomicBool::new(false), async |chunk| {
+                chunks.push(chunk.to_vec());
+                if chunks.len() < 2 {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            }),
+        )
         .unwrap();
 
         // Context 4 and chunks of 2 leave one frame of history.
@@ -326,7 +329,7 @@ mod tests {
             Some(3),
             GREEDY,
             &AtomicBool::new(false),
-            |chunk| {
+            async |chunk| {
                 lengths.push(chunk.len());
                 ControlFlow::Continue(())
             },
@@ -340,7 +343,7 @@ mod tests {
         let model = tiny();
         let cancel = AtomicBool::new(false);
         let mut chunks = 0;
-        block_on(model.generate(GREEDY, &cancel, |_| {
+        block_on(model.generate(GREEDY, &cancel, async |_| {
             chunks += 1;
             cancel.store(true, Ordering::Relaxed);
             ControlFlow::Continue(())
@@ -355,9 +358,9 @@ mod tests {
         let refused = |change: fn(&mut GenerateOptions)| {
             let mut options = GREEDY;
             change(&mut options);
-            let run = block_on(
-                model.generate(options, &AtomicBool::new(true), |_| ControlFlow::Break(())),
-            );
+            let run = block_on(model.generate(options, &AtomicBool::new(true), async |_| {
+                ControlFlow::Break(())
+            }));
             match run {
                 Err(GenerateError::Option(what)) => what,
                 other => panic!("{other:?}"),
