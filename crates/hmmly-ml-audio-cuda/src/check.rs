@@ -259,7 +259,7 @@ async fn speed(
     };
     let started = Instant::now();
     let mut frames = 0;
-    generate(&mut engine, options, cancel, |chunk| {
+    generate(&mut engine, options, cancel, async |chunk| {
         frames += chunk.len();
         log(&format!(
             "  {frames} frames after {:.1} s",
