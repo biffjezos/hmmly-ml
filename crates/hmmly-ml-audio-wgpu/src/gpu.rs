@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use hmmly_compute::ComputeError;
+use hmmly_compute_wgpu::WgpuDevice;
 
 fn failed(what: &str, error: impl std::fmt::Display) -> ComputeError {
     ComputeError::Launch(format!("{what}: {error}"))
@@ -72,6 +73,14 @@ pub(crate) struct Values {
 }
 
 impl Gpu {
+    /// The device and queue of `device`.
+    pub(crate) fn new(device: &WgpuDevice) -> Self {
+        Self {
+            device: device.device().clone(),
+            queue: device.queue().clone(),
+        }
+    }
+
     fn buffer(&self, bytes: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,

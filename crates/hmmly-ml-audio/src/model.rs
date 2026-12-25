@@ -349,7 +349,7 @@ pub(crate) fn rotate(
     head_dim: usize,
     past: usize,
 ) -> Result<Vec<f32>, ForwardError> {
-    let mut pairs = interleave(projected, head_dim);
+    let mut pairs = interleave(projected, head_dim, 1);
     let rows = pairs.len() / (heads * head_dim);
     rope_apply_at(&mut pairs, rows, heads, head_dim, ROPE_THETA, past, false)?;
     Ok(pairs)
@@ -403,14 +403,20 @@ fn embed(x: &mut Vec<f32>, frames: &[Frame], tables: &[f32], d: usize) {
     }
 }
 
-/// Reorders each head from `[first half, second half]` to neighbouring pairs,
-/// the order [`rope_apply_at`] rotates. Queries and keys are reordered alike, so
-/// their dot products do not change.
-fn interleave(x: &[f32], head_dim: usize) -> Vec<f32> {
-    x.chunks_exact(head_dim)
+/// Reorders each head of `x` from `[first half, second half]` to neighbouring
+/// pairs, the order [`rope_apply_at`] rotates. A head has `head_dim` elements
+/// of `width` values each: 1 for a row of outputs, the input size for the rows
+/// of a projection's matrix, which puts its outputs in that order. Queries and
+/// keys are reordered alike, so their dot products do not change.
+#[must_use]
+pub fn interleave(x: &[f32], head_dim: usize, width: usize) -> Vec<f32> {
+    x.chunks_exact(head_dim * width)
         .flat_map(|head| {
-            let (first, second) = head.split_at(head_dim / 2);
-            first.iter().zip(second).flat_map(|(&a, &b)| [a, b])
+            let (first, second) = head.split_at(head_dim / 2 * width);
+            first
+                .chunks_exact(width)
+                .zip(second.chunks_exact(width))
+                .flat_map(|(a, b)| a.iter().chain(b).copied())
         })
         .collect()
 }
@@ -528,6 +534,14 @@ mod tests {
     #[test]
     fn heads_are_reordered_into_pairs() {
         let x = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        assert_eq!(interleave(&x, 4), [1.0, 3.0, 2.0, 4.0, 5.0, 7.0, 6.0, 8.0]);
+        assert_eq!(
+            interleave(&x, 4, 1),
+            [1.0, 3.0, 2.0, 4.0, 5.0, 7.0, 6.0, 8.0]
+        );
+        // Elements of two values stay whole.
+        assert_eq!(
+            interleave(&x, 4, 2),
+            [1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0]
+        );
     }
 }

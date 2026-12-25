@@ -73,11 +73,7 @@ impl SpectralEngine {
     /// # Errors
     /// If the device refuses them.
     pub async fn new(device: &WgpuDevice) -> Result<Self, WgpuSpectralError> {
-        Self::on(Gpu {
-            device: device.device().clone(),
-            queue: device.queue().clone(),
-        })
-        .await
+        Self::on(Gpu::new(device)).await
     }
 
     pub(crate) async fn on(gpu: Gpu) -> Result<Self, WgpuSpectralError> {

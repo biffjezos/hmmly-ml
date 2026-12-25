@@ -8,7 +8,7 @@ use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_audio::artifact::MusicTransformer;
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS};
 use hmmly_ml_audio::generate::{Engine, GenerateError, chunk_positions};
-use hmmly_ml_audio::model::{Block, EPS, Frame, ROPE_THETA};
+use hmmly_ml_audio::model::{Block, EPS, Frame, ROPE_THETA, interleave};
 use hmmly_ml_llm_ops::{rope_apply_at, wgsl};
 
 use crate::gpu::{self, Gpu, Values, params};
@@ -66,27 +66,12 @@ struct Weights {
     norm2: Values,
 }
 
-/// The rows of `matrix`, `[heads * head_dim, inner]`, so that each head of
-/// its product comes out in the neighbouring pairs the rotation takes, as the
-/// reference reorders it. Queries and keys are reordered alike, so their dot
-/// products do not change.
-fn paired_rows(matrix: &[f32], head_dim: usize, inner: usize) -> Vec<f32> {
-    matrix
-        .chunks_exact(head_dim * inner)
-        .flat_map(|head| {
-            let (first, second) = head.split_at(head_dim / 2 * inner);
-            first
-                .chunks_exact(inner)
-                .zip(second.chunks_exact(inner))
-                .flat_map(|(a, b)| a.iter().chain(b).copied())
-        })
-        .collect()
-}
-
 impl Weights {
     fn new(gpu: &Gpu, block: &Block<'_>, sizes: Sizes) -> Result<Self, ComputeError> {
         let head_dim = sizes.hidden / sizes.heads;
-        let paired = |matrix| gpu.upload(&paired_rows(matrix, head_dim, sizes.hidden));
+        let paired = |matrix| gpu.upload(&interleave(matrix, head_dim, sizes.hidden));
+        // The matrices' rows are reordered, so that the queries and keys come
+        // out as the reference reorders them.
         Ok(Self {
             q: paired(block.q)?,
             k: paired(block.k)?,
@@ -282,8 +267,7 @@ impl Core {
 
     /// `x += y` over the first `len` values.
     fn add(&self, x: &Values, y: &Values, len: usize) -> Result<(), ComputeError> {
-        for first in (0..len).step_by(ELEMENTS_PER_DISPATCH) {
-            let count = ELEMENTS_PER_DISPATCH.min(len - first);
+        for [first, count] in pieces(len, 1, ELEMENTS_PER_DISPATCH) {
             let groups = shape::elementwise(&[x.len, y.len], [first, count])?;
             let p = params(&[first, count], 0.0)?;
             self.gpu
@@ -296,8 +280,7 @@ impl Core {
         let Work {
             gate, up, gated, ..
         } = &self.work;
-        for first in (0..len).step_by(ELEMENTS_PER_DISPATCH) {
-            let count = ELEMENTS_PER_DISPATCH.min(len - first);
+        for [first, count] in pieces(len, 1, ELEMENTS_PER_DISPATCH) {
             let groups = shape::elementwise(&[gate.len, up.len, gated.len], [first, count])?;
             let p = params(&[first, count], 0.0)?;
             let storage = [(1, gate), (2, up), (3, gated)];
@@ -394,11 +377,7 @@ impl<'a> WgpuEngine<'a> {
         device: &WgpuDevice,
         model: &'a MusicTransformer,
     ) -> Result<Self, ComputeError> {
-        let gpu = Gpu {
-            device: device.device().clone(),
-            queue: device.queue().clone(),
-        };
-        Self::on(gpu, model).await
+        Self::on(Gpu::new(device), model).await
     }
 
     pub(crate) async fn on(gpu: Gpu, model: &'a MusicTransformer) -> Result<Self, ComputeError> {
