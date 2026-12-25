@@ -9,7 +9,14 @@ fn widened(bits: u32) -> f32 {
 }
 
 // The bits of the value of the format next to `magnitude` towards zero.
+// An infinity stays one and no number stays none, as in `round_stochastic`.
 fn truncated(magnitude: u32) -> u32 {
+    if (magnitude > 0x7f800000u) {
+        return INFINITE | 0x200u;
+    }
+    if (magnitude == 0x7f800000u) {
+        return INFINITE;
+    }
     if (magnitude >= 0x47800000u) {
         return INFINITE - 1u;
     }

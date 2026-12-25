@@ -23,7 +23,9 @@ use hmmly_ml_llm_ops::{
     wgsl,
 };
 
-use crate::gpu::{self, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, padded, params, pieces, words};
+use crate::gpu::{
+    self, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, padded, params, per_word, pieces, words,
+};
 use crate::memory::{STRETCH, training_bytes};
 use crate::shape;
 use crate::transformer::{Cache, Pass, Sizes, Weights};
@@ -234,7 +236,7 @@ fn param(
 }
 
 /// The ranges of a block's matrices, in the order of [`Weights::fields`].
-fn fields(r: &BlockRanges) -> [&Range<usize>; 9] {
+pub(crate) fn fields(r: &BlockRanges) -> [&Range<usize>; 9] {
     [
         &r.q, &r.k, &r.v, &r.o, &r.gate, &r.up, &r.down, &r.norm1, &r.norm2,
     ]
@@ -764,12 +766,11 @@ impl Core {
             } else {
                 (&self.whole, g.len)
             };
-            let per_word = g.len.div_ceil(w.words.len);
             for [first, count] in pieces(w.words.len, 1, ELEMENTS_PER_DISPATCH) {
                 let groups = shape::adamw(
                     [w.words.len, m.words.len, v.words.len],
                     [g.len, rows.len],
-                    [w.len, per_word, width],
+                    [w.len, per_word(w.dtype), width],
                     [first, count],
                 )?;
                 let mut p = words(&[first, count, param.range.start, width])?;
@@ -1001,6 +1002,19 @@ mod tests {
         trainer.core.pass.budget = 1 << 14;
         let found = block_on(compare_training(&mut trainer, model, case)).unwrap();
         assert!(found <= TOLERANCE, "{found}");
+    }
+
+    /// A rate that is no number must show in the weights, not round to the
+    /// largest one of the format.
+    #[test]
+    fn a_weight_that_is_no_number_stays_one() {
+        for (precision, ..) in HALVES {
+            let model = model(&CASES[0], precision).unwrap();
+            let mut trainer = block_on(WgpuTrainer::on(gpu(), model, None)).unwrap();
+            block_on(trainer.core.update(1.0, f32::NAN)).unwrap();
+            let (found, _) = block_on(trainer.snapshot()).unwrap();
+            assert!(found.weights().iter().all(|w| !w.is_finite()));
+        }
     }
 
     #[test]

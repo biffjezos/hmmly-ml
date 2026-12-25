@@ -5,10 +5,12 @@
 //! and an `EnCodec` decoder. The estimates for CUDA are
 //! `hmmly_ml_audio::memory`'s.
 
-use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, ConfigError, GeneratorConfig};
+use hmmly_ml_audio::config::{CODEBOOK_SIZE, ConfigError, GeneratorConfig};
 use hmmly_ml_audio::generate::chunk_positions;
+use hmmly_ml_audio::layout::Ranges;
 
 use crate::gpu::words_of;
+use crate::train::fields;
 
 /// Elements one partial sum of squares covers.
 pub(crate) const STRETCH: usize = 4096;
@@ -21,41 +23,39 @@ struct Figures {
     memory: usize,
     layers: usize,
     heads: usize,
-    /// The lengths of one block's matrices.
-    block: [usize; 9],
+    /// Where every matrix of the model lies.
+    ranges: Ranges,
 }
 
 impl Figures {
     fn new(config: &GeneratorConfig) -> Result<Self, ConfigError> {
         // Checks the bounds that keep the products below small.
         config.parameter_count()?;
-        let (hidden, ffn) = (config.hidden_size, config.feed_forward_size);
         let positions = chunk_positions(config);
-        let square = hidden * hidden;
-        let deep = ffn * hidden;
         Ok(Self {
-            hidden,
+            hidden: config.hidden_size,
             positions,
             rows: positions.max(config.memory_tokens),
             memory: config.memory_tokens,
             layers: config.layers,
             heads: config.attention_heads,
-            block: [
-                square, square, square, square, deep, deep, deep, hidden, hidden,
-            ],
+            ranges: Ranges::new(config),
         })
     }
 
-    /// Every matrix of the model.
-    fn matrices(&self) -> Vec<usize> {
-        let table = CODEBOOK_SIZE * self.hidden;
-        let mut matrices = vec![CODEBOOKS * table];
-        matrices.extend([table; CODEBOOKS]);
-        for _ in 0..=self.layers {
-            matrices.extend(self.block);
-        }
-        matrices.push(self.memory * self.hidden);
-        matrices
+    /// The lengths of the output heads and of every block's matrices.
+    fn transformer(&self) -> impl Iterator<Item = usize> {
+        let blocks = self.ranges.blocks.iter().chain([&self.ranges.memory_block]);
+        let heads = self.ranges.heads.iter().map(ExactSizeIterator::len);
+        heads.chain(blocks.flat_map(|block| fields(block).map(ExactSizeIterator::len)))
+    }
+
+    /// The lengths of every matrix of the model.
+    fn matrices(&self) -> impl Iterator<Item = usize> {
+        [&self.ranges.embeddings, &self.ranges.memory_bank]
+            .into_iter()
+            .map(ExactSizeIterator::len)
+            .chain(self.transformer())
     }
 
     /// The values of the rows a pass computes, turns included.
@@ -72,10 +72,7 @@ impl Figures {
 pub fn generation_bytes(config: &GeneratorConfig) -> Result<u64, ConfigError> {
     let f = Figures::new(config)?;
     let dtype = config.precision.dtype();
-    let table = CODEBOOK_SIZE * f.hidden;
-    let weights: usize = (f.block.iter().map(|&len| words_of(len, dtype))).sum::<usize>()
-        * (f.layers + 1)
-        + CODEBOOKS * words_of(table, dtype);
+    let weights: usize = f.transformer().map(|len| words_of(len, dtype)).sum();
     let caches = 2 * f.hidden * (f.layers * f.positions + f.memory);
     let values = weights + f.pass(config.feed_forward_size) + caches + f.hidden + CODEBOOK_SIZE;
     Ok(values as u64 * 4)
@@ -90,12 +87,11 @@ pub fn training_bytes(config: &GeneratorConfig) -> Result<u64, ConfigError> {
     let dtype = config.precision.dtype();
     let ffn = config.feed_forward_size;
     let frames = f.positions - f.memory;
-    let matrices = f.matrices();
     // Each matrix: weights and two moments as stored, its gradient in f32 and
     // the partial sums of its square.
-    let model: usize = matrices
-        .iter()
-        .map(|&len| 3 * words_of(len, dtype) + len + len.div_ceil(STRETCH))
+    let model: usize = f
+        .matrices()
+        .map(|len| 3 * words_of(len, dtype) + len + len.div_ceil(STRETCH))
         .sum();
     let cache_and_inputs = f.rows * f.hidden * (2 + f.layers);
     let backward = f.rows * (9 * f.hidden + 3 * ffn + 3 * f.heads);

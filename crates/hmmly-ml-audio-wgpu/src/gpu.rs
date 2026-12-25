@@ -98,9 +98,14 @@ pub(crate) struct Stored {
     pub(crate) dtype: DType,
 }
 
+/// The values of `dtype` one word holds.
+pub(crate) fn per_word(dtype: DType) -> usize {
+    4 / size(dtype)
+}
+
 /// The words that hold `len` values of `dtype`.
 pub(crate) fn words_of(len: usize, dtype: DType) -> usize {
-    len.div_ceil(4 / size(dtype))
+    len.div_ceil(per_word(dtype))
 }
 
 /// A device and its queue.
