@@ -173,6 +173,58 @@ impl SqliteStore {
     fn artifact_path(&self, hash: &str) -> PathBuf {
         content_path(&self.artifact_root, hash)
     }
+
+    /// Removes `version` of artifact `id`, or every version of it, and the
+    /// content files nothing else refers to.
+    fn remove(&self, id: &ArtifactId, version: Option<u32>) -> Result<()> {
+        const NAMED: &str = "WHERE id = ?1 AND (?2 IS NULL OR version = ?2)";
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let hashes = {
+            let mut statement = tx
+                .prepare(&format!("SELECT DISTINCT hash FROM artifacts {NAMED}"))
+                .map_err(storage)?;
+            statement
+                .query_map(params![id.as_str(), version], |row| row.get::<_, String>(0))
+                .map_err(storage)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(storage)?
+        };
+        if hashes.is_empty() {
+            return Err(SessionError::NotFound);
+        }
+        tx.execute(
+            &format!("DELETE FROM artifacts {NAMED}"),
+            params![id.as_str(), version],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        // The rows are gone for good before any file is. A second
+        // transaction keeps commits out while the references are counted; a
+        // crash in between leaves a file without a row, never the reverse.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        for hash in hashes {
+            let shared: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM artifacts WHERE hash = ?1)",
+                    [&hash],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            if !shared && well_formed(&hash) {
+                match fs::remove_file(self.artifact_path(&hash)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(storage(error)),
+                }
+            }
+        }
+        tx.commit().map_err(storage)
+    }
 }
 
 fn lock(conn: &Mutex<Connection>) -> std::sync::MutexGuard<'_, Connection> {
@@ -706,49 +758,11 @@ impl ArtifactStore for SqliteStore {
     }
 
     fn delete(&self, id: &ArtifactId) -> Result<()> {
-        let mut conn = self.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        let hashes = {
-            let mut statement = tx
-                .prepare("SELECT DISTINCT hash FROM artifacts WHERE id = ?1")
-                .map_err(storage)?;
-            statement
-                .query_map([id.as_str()], |row| row.get::<_, String>(0))
-                .map_err(storage)?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(storage)?
-        };
-        if hashes.is_empty() {
-            return Err(SessionError::NotFound);
-        }
-        tx.execute("DELETE FROM artifacts WHERE id = ?1", [id.as_str()])
-            .map_err(storage)?;
-        tx.commit().map_err(storage)?;
-        // The rows are gone for good before any file is. A second
-        // transaction keeps commits out while the references are counted; a
-        // crash in between leaves a file without a row, never the reverse.
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        for hash in hashes {
-            let shared: bool = tx
-                .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM artifacts WHERE hash = ?1)",
-                    [&hash],
-                    |row| row.get(0),
-                )
-                .map_err(storage)?;
-            if !shared && well_formed(&hash) {
-                match fs::remove_file(self.artifact_path(&hash)) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(storage(error)),
-                }
-            }
-        }
-        tx.commit().map_err(storage)
+        self.remove(id, None)
+    }
+
+    fn delete_version(&self, id: &ArtifactId, version: u32) -> Result<()> {
+        self.remove(id, Some(version))
     }
 
     fn open(&self, id: &ArtifactId, version: u32) -> Result<ArtifactContent> {
@@ -1303,6 +1317,43 @@ mod tests {
         assert_eq!(artifact_files(&root), 1);
         // A deleted id and version can be written again.
         put(&store, &mine, 1, b"new").unwrap();
+    }
+
+    #[test]
+    fn deleting_one_version_leaves_the_others() {
+        let dir = TempDir::new();
+        let store = open(&dir, LIMITS);
+        let root = dir.path().join("art");
+        let [mine, theirs] = ["a:model", "b:model"].map(|id| ArtifactId::parse(id).unwrap());
+        put(&store, &mine, 1, b"old").unwrap();
+        put(&store, &mine, 2, b"shared").unwrap();
+        put(&store, &mine, 3, b"old").unwrap();
+        put(&store, &theirs, 2, b"shared").unwrap();
+
+        // The whole id and that version, nothing near them.
+        let prefix = ArtifactId::parse("a:mod").unwrap();
+        assert_eq!(
+            store.delete_version(&prefix, 1),
+            Err(SessionError::NotFound)
+        );
+        assert_eq!(store.delete_version(&mine, 4), Err(SessionError::NotFound));
+
+        let mut before = store.open(&mine, 2).unwrap().reader;
+        store.delete_version(&mine, 2).unwrap();
+        assert_eq!(store.delete_version(&mine, 2), Err(SessionError::NotFound));
+        assert_eq!(get(&store, &theirs, 2).unwrap(), b"shared");
+        let mut bytes = Vec::new();
+        before.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"shared");
+        assert_eq!(store.latest(&mine).unwrap().reference.version, 3);
+
+        // Versions 1 and 3 share their bytes: the file goes with the last.
+        store.delete_version(&mine, 1).unwrap();
+        assert_eq!(artifact_files(&root), 2);
+        assert_eq!(get(&store, &mine, 3).unwrap(), b"old");
+        store.delete_version(&mine, 3).unwrap();
+        assert_eq!(artifact_files(&root), 1);
+        assert_eq!(store.latest(&mine), Err(SessionError::NotFound));
     }
 
     #[test]

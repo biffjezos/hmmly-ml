@@ -10,7 +10,8 @@
 //!   no anonymous mode and no default authenticator; [`router`] cannot be
 //!   built without one. Only `GET /health` is public, and it says nothing
 //!   but `ok`. [`require_bearer`] puts the same check on an application's
-//!   own routes.
+//!   own routes. [`read_router`] and [`artifact_router`] are the parts of
+//!   [`router`] for an application that does the rest itself.
 //! - **Ids are scoped per owner.** A user's session, job and artifact ids
 //!   are stored under a prefix derived from their authenticated subject
 //!   (see [`scope`]), so two users can use the same ids without meeting, no
@@ -322,6 +323,32 @@ pub fn read_router(services: Services, config: Config) -> Result<Router, ConfigE
         .with_state(state))
 }
 
+/// The artifact routes that take no upload, each for a user and scoped to
+/// the subject. [`router`] adds the uploads and the workers' routes.
+fn artifact_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/artifacts", get(list_artifacts))
+        .route(
+            "/v1/artifacts/{id}",
+            get(latest_artifact).delete(delete_artifact),
+        )
+        .route("/v1/artifacts/{id}/{version}", get(get_artifact))
+}
+
+/// The part of [`router`] that lists, reads and deletes a user's artifacts,
+/// for an application that writes them itself, after checking them:
+/// `GET /v1/artifacts`, `GET /v1/artifacts/{id}`,
+/// `GET /v1/artifacts/{id}/{version}` and `DELETE /v1/artifacts/{id}`,
+/// authenticated and scoped as there. Fails if the configuration is not
+/// valid.
+pub fn artifact_router(services: Services, config: Config) -> Result<Router, ConfigError> {
+    let state = state(services, config)?;
+    let protected = require_bearer(artifact_routes(), state.services.auth.clone());
+    Ok(protected
+        .layer(middleware::from_fn(safety_headers))
+        .with_state(state))
+}
+
 /// Builds the router. Fails if the configuration is not valid.
 pub fn router(services: Services, config: Config) -> Result<Router, ConfigError> {
     let state = state(services, config)?;
@@ -331,15 +358,8 @@ pub fn router(services: Services, config: Config) -> Result<Router, ConfigError>
         .route("/v1/worker/jobs/{job}/lease", post(worker_lease))
         .route("/v1/worker/jobs/{job}/actions", post(worker_action))
         .route("/v1/worker/jobs/{job}/progress", post(worker_progress))
-        .route("/v1/artifacts", get(list_artifacts))
-        .route(
-            "/v1/artifacts/{id}",
-            get(latest_artifact).delete(delete_artifact),
-        )
-        .route(
-            "/v1/artifacts/{id}/{version}",
-            put(put_artifact).get(get_artifact),
-        )
+        .merge(artifact_routes())
+        .route("/v1/artifacts/{id}/{version}", put(put_artifact))
         .route(
             "/v1/worker/jobs/{job}/artifacts/{id}/{version}",
             put(worker_put_artifact).get(worker_get_artifact),
@@ -1011,6 +1031,12 @@ mod tests {
                 .ok_or(SessionError::NotFound)
         }
 
+        fn delete_version(&self, id: &ArtifactId, version: u32) -> Result<(), SessionError> {
+            let key = (id.as_str().to_owned(), version);
+            let removed = self.items.lock().unwrap().remove(&key);
+            removed.map(|_| ()).ok_or(SessionError::NotFound)
+        }
+
         fn delete(&self, id: &ArtifactId) -> Result<(), SessionError> {
             let mut items = self.items.lock().unwrap();
             let before = items.len();
@@ -1488,6 +1514,88 @@ mod tests {
                 .unwrap();
             let reply = app.clone().oneshot(request).await.unwrap();
             assert_eq!(reply.status(), status, "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_artifact_router_serves_the_owners_files_and_takes_none() {
+        let artifacts = Arc::new(TestArtifacts {
+            limit: 64,
+            items: Items::default(),
+        });
+        // The application writes to the store itself.
+        let id = ArtifactId::parse(&scope("alice", "model")).unwrap();
+        let mut writer = artifacts.begin(&id, 1).unwrap();
+        writer.write(b"weights").unwrap();
+        writer.commit().unwrap();
+        let services = Services {
+            sessions: Arc::new(MemoryStore::new(8).unwrap()),
+            artifacts,
+            auth: Arc::new(FakeAuth(HashMap::from([
+                ("alice-token", principal("alice", PrincipalKind::User)),
+                ("bob-token", principal("bob", PrincipalKind::User)),
+                ("w1-token", principal("w1", PrincipalKind::Service)),
+            ]))),
+            clock: Arc::new(FakeClock(AtomicU64::new(0))),
+        };
+        let config = Config {
+            max_body_bytes: 1024,
+            max_events_per_request: 10,
+        };
+        let h = Harness {
+            router: artifact_router(services, config).unwrap(),
+            clock: Arc::new(FakeClock(AtomicU64::new(0))),
+        };
+        let version = "/v1/artifacts/model/1";
+        for (method, uri, token, status) in [
+            ("GET", "/v1/artifacts", "alice-token", StatusCode::OK),
+            ("GET", "/v1/artifacts/model", "alice-token", StatusCode::OK),
+            ("GET", version, "alice-token", StatusCode::OK),
+            ("GET", version, "bob-token", StatusCode::NOT_FOUND),
+            ("GET", version, "w1-token", StatusCode::FORBIDDEN),
+            ("GET", version, "", StatusCode::UNAUTHORIZED),
+            (
+                "DELETE",
+                "/v1/artifacts/model",
+                "bob-token",
+                StatusCode::NOT_FOUND,
+            ),
+            // No upload, and nothing of jobs, sessions or workers.
+            (
+                "PUT",
+                version,
+                "alice-token",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                "DELETE",
+                version,
+                "alice-token",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            ("GET", "/v1/jobs/j1", "alice-token", StatusCode::NOT_FOUND),
+            (
+                "GET",
+                "/v1/sessions/s1/events",
+                "alice-token",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "GET",
+                "/v1/worker/jobs/j1/artifacts/model/1",
+                "w1-token",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "DELETE",
+                "/v1/artifacts/model",
+                "alice-token",
+                StatusCode::NO_CONTENT,
+            ),
+            ("GET", version, "alice-token", StatusCode::NOT_FOUND),
+        ] {
+            let reply = call(&h, method, uri, token, None).await;
+            assert_eq!(reply.status, status, "{method} {uri} {token}");
         }
     }
 
