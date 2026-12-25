@@ -20,6 +20,7 @@ mod optim;
 mod rng;
 mod rope;
 mod softmax;
+pub mod wgsl;
 
 pub use activation::{
     Activation, ActivationError, ActivationGrad, rmsnorm_bwd, rmsnorm_fwd, sigmoid,

@@ -9,18 +9,16 @@ use std::time::Instant;
 use hmmly_audio::Planar;
 use hmmly_compute::ComputeDevice;
 use hmmly_compute_cuda::{CudaRuntime, device_count};
-use hmmly_ml_audio::artifact::MusicTransformer;
 pub use hmmly_ml_audio::check::CaseReport;
-use hmmly_ml_audio::check::{SPECTRAL, TOLERANCE, compare_spectral, difference, judge};
-use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder, SAMPLES_PER_FRAME, SEGMENT_FRAMES};
-use hmmly_ml_audio::config::{
-    ARCHITECTURE_ID, CODEBOOK_SIZE, CODEBOOKS, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE,
-    GeneratorConfig, Precision, SAMPLE_RATE,
+use hmmly_ml_audio::check::{
+    CASES, Case, SPECTRAL, TOLERANCE, compare_inference, compare_spectral, difference, frame,
+    judge, model,
 };
-use hmmly_ml_audio::generate::{CpuEngine, Engine, GenerateOptions, generate, max_history};
+use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder, SAMPLES_PER_FRAME, SEGMENT_FRAMES};
+use hmmly_ml_audio::config::{CODEBOOKS, FRAME_RATE, Precision};
+use hmmly_ml_audio::generate::{GenerateOptions, generate, max_history};
 use hmmly_ml_audio::model::{BOS, Frame};
 use hmmly_ml_audio::train::{Chunk, CpuTrainer, Example, TrainEngine, TrainError};
-use hmmly_ml_llm_ops::Rng;
 
 use crate::{
     CudaEncodecDecoder, CudaEncodecEncoder, CudaEngine, CudaTrainer, Matmul, SpectralEngine,
@@ -120,44 +118,6 @@ impl Report {
     }
 }
 
-/// The models compared: a small one, sizes that are no multiple of a tile,
-/// and one whose attention crosses several blocks of keys.
-const CASES: [Case; 3] = [
-    Case {
-        name: "small",
-        training: "training, small",
-        layers: 2,
-        hidden: 64,
-        heads: 4,
-        ffn: 128,
-        context: 64,
-        chunk: 16,
-        memory: 8,
-    },
-    Case {
-        name: "odd sizes",
-        training: "training, odd sizes",
-        layers: 2,
-        hidden: 120,
-        heads: 5,
-        ffn: 200,
-        context: 50,
-        chunk: 7,
-        memory: 3,
-    },
-    Case {
-        name: "long context",
-        training: "training, long context",
-        layers: 2,
-        hidden: 128,
-        heads: 2,
-        ffn: 256,
-        context: 600,
-        chunk: 20,
-        memory: 40,
-    },
-];
-
 /// For each choice of matrix products: every case's inference and training,
 /// and `EnCodec`'s encoder and decoder.
 const COMPARISONS: usize = 2 * CASES.len() + 2;
@@ -200,104 +160,6 @@ fn half_runs(
 /// four digits.
 const COARSE_TOLERANCE: f32 = 3e-2;
 
-struct Case {
-    name: &'static str,
-    /// The name of its training comparison.
-    training: &'static str,
-    layers: usize,
-    hidden: usize,
-    heads: usize,
-    ffn: usize,
-    context: usize,
-    chunk: usize,
-    memory: usize,
-}
-
-fn model(
-    case: &Case,
-    precision: Precision,
-) -> Result<MusicTransformer, Box<dyn std::error::Error>> {
-    let config = GeneratorConfig {
-        architecture_id: ARCHITECTURE_ID.to_owned(),
-        codec_id: CODEC_ID.to_owned(),
-        codec_format_version: CODEC_FORMAT_VERSION,
-        sample_rate: SAMPLE_RATE,
-        codebook_count: CODEBOOKS,
-        codebook_size: CODEBOOK_SIZE,
-        code_frame_rate: FRAME_RATE,
-        layers: case.layers,
-        hidden_size: case.hidden,
-        attention_heads: case.heads,
-        feed_forward_size: case.ffn,
-        context_frames: case.context,
-        chunk_frames: case.chunk,
-        memory_tokens: case.memory,
-        precision,
-    };
-    let (d, f) = (case.hidden, case.ffn);
-    let mut rng = Rng::seed_from_u64(1);
-    let mut weights = Vec::new();
-    let mut random = |weights: &mut Vec<f32>, len: usize| {
-        let spread = 2.0 / u16::try_from(d).map_or(1.0, |d| f32::from(d).sqrt());
-        weights.extend((0..len).map(|_| (rng.next_f32() - 0.5) * spread));
-    };
-    let block = |weights: &mut Vec<f32>, random: &mut dyn FnMut(&mut Vec<f32>, usize)| {
-        random(weights, 4 * d * d + 3 * d * f);
-        weights.extend(std::iter::repeat_n(1.0, 2 * d));
-    };
-    random(&mut weights, 2 * CODEBOOKS * CODEBOOK_SIZE * d);
-    for _ in 0..case.layers {
-        block(&mut weights, &mut random);
-    }
-    random(&mut weights, case.memory * d);
-    block(&mut weights, &mut random);
-    Ok(MusicTransformer::from_weights(
-        "gpu-check",
-        config,
-        weights,
-    )?)
-}
-
-/// Two chunks, the second with a state, then a few single frames with scores.
-async fn compare(
-    runtime: &CudaRuntime,
-    case: &Case,
-    precision: Precision,
-    matmul: Matmul,
-) -> Result<f32, Box<dyn std::error::Error>> {
-    let model = model(case, precision)?;
-    let mut cpu = CpuEngine::new(&model);
-    let mut gpu = CudaEngine::with_matmul(runtime, &model, matmul)?;
-    let mut frames: Vec<Frame> = (0..max_history(model.config())).map(frame).collect();
-    frames.push([BOS; CODEBOOKS]);
-
-    let state: Vec<f32> = (0..case.memory * case.hidden)
-        .map(|i| if i % 3 == 0 { 1.5 } else { -0.5 })
-        .collect();
-    let mut worst = 0.0f32;
-    for state in [None, Some(state.as_slice())] {
-        let mut a = cpu.start(state, &frames).await?;
-        let mut b = gpu.start(state, &frames).await?;
-        worst = worst.max(difference(&a, &b, 1.0));
-        for step in 0..case.chunk {
-            let last = |rows: &[f32]| rows[rows.len() - case.hidden..].to_vec();
-            let row = last(&a);
-            for (x, y) in cpu.logits(&row).await?.iter().zip(&gpu.logits(&row).await?) {
-                worst = worst.max(difference(x, y, 1.0));
-            }
-            a = cpu.step(frame(step)).await?;
-            b = gpu.step(frame(step)).await?;
-            worst = worst.max(difference(&a, &b, 1.0));
-        }
-    }
-    Ok(worst)
-}
-
-/// A made-up frame of codes.
-fn frame(i: usize) -> Frame {
-    std::array::from_fn(|book| u16::try_from((i * 31 + book * 257) % 1024).unwrap_or(0))
-}
-
 /// A full chunk of made-up codes after `history` earlier frames.
 fn example(chunk: usize, history: usize) -> Example {
     let mut input = vec![[BOS; CODEBOOKS]];
@@ -333,6 +195,18 @@ async fn one_step(
         .into_iter()
         .next()
         .ok_or(TrainError::Data("an empty batch"))
+}
+
+/// The engine on the card against the CPU reference.
+async fn compare(
+    runtime: &CudaRuntime,
+    case: &Case,
+    precision: Precision,
+    matmul: Matmul,
+) -> Result<f32, Box<dyn std::error::Error>> {
+    let model = model(case, precision)?;
+    let mut gpu = CudaEngine::with_matmul(runtime, &model, matmul)?;
+    compare_inference(&mut gpu, case).await
 }
 
 /// Two training steps, the second with history and a state, and a loss

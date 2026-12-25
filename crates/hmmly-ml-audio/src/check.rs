@@ -6,6 +6,13 @@ use std::sync::atomic::AtomicBool;
 
 use hmmly_ml_llm_ops::Rng;
 
+use crate::artifact::MusicTransformer;
+use crate::config::{
+    ARCHITECTURE_ID, CODEBOOK_SIZE, CODEBOOKS, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE,
+    GeneratorConfig, Precision, SAMPLE_RATE,
+};
+use crate::generate::{CpuEngine, Engine, max_history};
+use crate::model::{BOS, Frame};
 use crate::spectral::{self, Frames, Preprocessing};
 
 /// The largest relative difference a card may show in full precision.
@@ -25,6 +32,158 @@ pub struct CaseReport {
     pub difference: f32,
     /// Whether the difference is within the tolerance.
     pub passed: bool,
+}
+
+/// The models compared: a small one, sizes that are no multiple of a tile,
+/// and one whose attention crosses several blocks of keys.
+pub const CASES: [Case; 3] = [
+    Case {
+        name: "small",
+        training: "training, small",
+        layers: 2,
+        hidden: 64,
+        heads: 4,
+        ffn: 128,
+        context: 64,
+        chunk: 16,
+        memory: 8,
+    },
+    Case {
+        name: "odd sizes",
+        training: "training, odd sizes",
+        layers: 2,
+        hidden: 120,
+        heads: 5,
+        ffn: 200,
+        context: 50,
+        chunk: 7,
+        memory: 3,
+    },
+    Case {
+        name: "long context",
+        training: "training, long context",
+        layers: 2,
+        hidden: 128,
+        heads: 2,
+        ffn: 256,
+        context: 600,
+        chunk: 20,
+        memory: 40,
+    },
+];
+
+/// The sizes of a model of random weights to compare with.
+pub struct Case {
+    /// Its comparison's name.
+    pub name: &'static str,
+    /// The name of its training comparison.
+    pub training: &'static str,
+    /// Transformer layers.
+    pub layers: usize,
+    /// Hidden size.
+    pub hidden: usize,
+    /// Attention heads.
+    pub heads: usize,
+    /// Feed-forward size.
+    pub ffn: usize,
+    /// Context frames.
+    pub context: usize,
+    /// Frames of a chunk.
+    pub chunk: usize,
+    /// Memory tokens.
+    pub memory: usize,
+}
+
+/// The model of `case`, its weights random and the same every time.
+///
+/// # Errors
+/// If the sizes are refused.
+pub fn model(
+    case: &Case,
+    precision: Precision,
+) -> Result<MusicTransformer, Box<dyn std::error::Error>> {
+    let config = GeneratorConfig {
+        architecture_id: ARCHITECTURE_ID.to_owned(),
+        codec_id: CODEC_ID.to_owned(),
+        codec_format_version: CODEC_FORMAT_VERSION,
+        sample_rate: SAMPLE_RATE,
+        codebook_count: CODEBOOKS,
+        codebook_size: CODEBOOK_SIZE,
+        code_frame_rate: FRAME_RATE,
+        layers: case.layers,
+        hidden_size: case.hidden,
+        attention_heads: case.heads,
+        feed_forward_size: case.ffn,
+        context_frames: case.context,
+        chunk_frames: case.chunk,
+        memory_tokens: case.memory,
+        precision,
+    };
+    let (d, f) = (case.hidden, case.ffn);
+    let mut rng = Rng::seed_from_u64(1);
+    let mut weights = Vec::new();
+    let mut random = |weights: &mut Vec<f32>, len: usize| {
+        let spread = 2.0 / u16::try_from(d).map_or(1.0, |d| f32::from(d).sqrt());
+        weights.extend((0..len).map(|_| (rng.next_f32() - 0.5) * spread));
+    };
+    let block = |weights: &mut Vec<f32>, random: &mut dyn FnMut(&mut Vec<f32>, usize)| {
+        random(weights, 4 * d * d + 3 * d * f);
+        weights.extend(std::iter::repeat_n(1.0, 2 * d));
+    };
+    random(&mut weights, 2 * CODEBOOKS * CODEBOOK_SIZE * d);
+    for _ in 0..case.layers {
+        block(&mut weights, &mut random);
+    }
+    random(&mut weights, case.memory * d);
+    block(&mut weights, &mut random);
+    Ok(MusicTransformer::from_weights(
+        "gpu-check",
+        config,
+        weights,
+    )?)
+}
+
+/// A made-up frame of codes.
+#[must_use]
+pub fn frame(i: usize) -> Frame {
+    std::array::from_fn(|book| u16::try_from((i * 31 + book * 257) % 1024).unwrap_or(0))
+}
+
+/// Generation on `engine` against the CPU reference, with the engine's own
+/// model: two chunks, the second with a state, then single frames with their
+/// scores. The largest difference.
+///
+/// # Errors
+/// Whatever either side refuses.
+pub async fn compare_inference(
+    gpu: &mut impl Engine,
+    case: &Case,
+) -> Result<f32, Box<dyn std::error::Error>> {
+    let model = gpu.model().clone();
+    let mut cpu = CpuEngine::new(&model);
+    let mut frames: Vec<Frame> = (0..max_history(model.config())).map(frame).collect();
+    frames.push([BOS; CODEBOOKS]);
+
+    let state: Vec<f32> = (0..case.memory * case.hidden)
+        .map(|i| if i % 3 == 0 { 1.5 } else { -0.5 })
+        .collect();
+    let mut worst = 0.0f32;
+    for state in [None, Some(state.as_slice())] {
+        let mut a = cpu.start(state, &frames).await?;
+        let mut b = gpu.start(state, &frames).await?;
+        worst = worst.max(difference(&a, &b, 1.0));
+        for step in 0..case.chunk {
+            let last = |rows: &[f32]| rows[rows.len() - case.hidden..].to_vec();
+            let row = last(&a);
+            for (x, y) in cpu.logits(&row).await?.iter().zip(&gpu.logits(&row).await?) {
+                worst = worst.max(difference(x, y, 1.0));
+            }
+            a = cpu.step(frame(step)).await?;
+            b = gpu.step(frame(step)).await?;
+            worst = worst.max(difference(&a, &b, 1.0));
+        }
+    }
+    Ok(worst)
 }
 
 /// Judges one comparison against `tolerance` and logs the verdict.

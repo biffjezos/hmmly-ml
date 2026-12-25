@@ -522,6 +522,7 @@ dependencies = [
  "hmmly-compute",
  "hmmly-compute-wgpu",
  "hmmly-ml-audio",
+ "hmmly-ml-llm-ops",
  "naga",
  "pollster",
  "thiserror",

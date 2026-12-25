@@ -16,6 +16,48 @@ fn bytes_of(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+/// The bytes of a kernel's parameters: up to seven integers, and a float in
+/// the eighth word.
+pub(crate) fn params(ints: &[usize], float: f32) -> Result<Vec<u8>, ComputeError> {
+    let mut bytes = words(ints)?;
+    bytes.resize(28.max(bytes.len()), 0);
+    bytes.extend_from_slice(&float.to_le_bytes());
+    Ok(padded(bytes))
+}
+
+/// Integers as a kernel's parameters.
+pub(crate) fn words(ints: &[usize]) -> Result<Vec<u8>, ComputeError> {
+    let mut bytes = Vec::with_capacity(48);
+    for &value in ints {
+        let value = u32::try_from(value)
+            .map_err(|_| ComputeError::Unsupported("a size is too large".to_owned()))?;
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+/// A uniform struct's size is a multiple of 16.
+pub(crate) fn padded(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes.resize(bytes.len().next_multiple_of(16), 0);
+    bytes
+}
+
+/// A compute pipeline for `entry` of `source`.
+pub(crate) fn pipeline(device: &wgpu::Device, source: &str, entry: &str) -> wgpu::ComputePipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(entry),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: None,
+        module: &module,
+        entry_point: Some(entry),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    })
+}
+
 /// A device and its queue.
 #[derive(Clone)]
 pub(crate) struct Gpu {
@@ -39,23 +81,65 @@ impl Gpu {
         })
     }
 
-    /// A storage buffer of `len` zeros.
-    pub(crate) fn zeros(&self, len: usize) -> Values {
+    /// A storage buffer of `len` zeros, which the device must be able to
+    /// bind whole.
+    pub(crate) fn zeros(&self, len: usize) -> Result<Values, ComputeError> {
+        let limits = self.device.limits();
+        let bytes = len as u64 * 4;
+        if len == 0
+            || bytes > limits.max_storage_buffer_binding_size
+            || bytes > limits.max_buffer_size
+        {
+            return Err(ComputeError::Unsupported(format!(
+                "the device cannot hold a buffer of {bytes} bytes"
+            )));
+        }
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
-        Values {
-            buffer: self.buffer(len as u64 * 4, usage),
+        Ok(Values {
+            buffer: self.buffer(bytes, usage),
             len,
-        }
+        })
     }
 
-    /// A storage buffer holding `values`, which may not be empty.
-    pub(crate) fn upload(&self, values: &[f32]) -> Values {
-        let buffer = self.zeros(values.len());
-        self.queue
-            .write_buffer(&buffer.buffer, 0, &bytes_of(values));
-        buffer
+    /// A storage buffer holding `values`.
+    pub(crate) fn upload(&self, values: &[f32]) -> Result<Values, ComputeError> {
+        let buffer = self.zeros(values.len())?;
+        self.write(&buffer, values)?;
+        Ok(buffer)
+    }
+
+    /// Writes `values` to the start of `to`.
+    pub(crate) fn write(&self, to: &Values, values: &[f32]) -> Result<(), ComputeError> {
+        if values.len() > to.len {
+            return Err(ComputeError::Unsupported(
+                "a buffer is too short".to_owned(),
+            ));
+        }
+        self.queue.write_buffer(&to.buffer, 0, &bytes_of(values));
+        Ok(())
+    }
+
+    /// Copies the first `len` values of `from` to `to`, from its `at`th on.
+    pub(crate) fn copy(
+        &self,
+        from: &Values,
+        to: &Values,
+        at: usize,
+        len: usize,
+    ) -> Result<(), ComputeError> {
+        if len > from.len || at.checked_add(len).is_none_or(|end| end > to.len) {
+            return Err(ComputeError::Unsupported(
+                "a buffer is too short".to_owned(),
+            ));
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_buffer_to_buffer(&from.buffer, 0, &to.buffer, at as u64 * 4, len as u64 * 4);
+        self.queue.submit([encoder.finish()]);
+        Ok(())
     }
 
     /// Runs `groups` workgroups of `pipeline` with the uniform `params` and
@@ -65,7 +149,7 @@ impl Gpu {
         pipeline: &wgpu::ComputePipeline,
         params: &[u8],
         storage: &[(u32, &Values)],
-        groups: u32,
+        [x, y]: [u32; 2],
     ) {
         let uniform = self.buffer(
             params.len() as u64,
@@ -96,14 +180,28 @@ impl Gpu {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
+            pass.dispatch_workgroups(x, y, 1);
         }
         self.queue.submit([encoder.finish()]);
     }
 
     /// The values of `values`, once the device has computed them.
     pub(crate) async fn download(&self, values: &Values) -> Result<Vec<f32>, ComputeError> {
-        let bytes = values.len as u64 * 4;
+        self.download_first(values, values.len).await
+    }
+
+    /// The first `len` of `values`.
+    pub(crate) async fn download_first(
+        &self,
+        values: &Values,
+        len: usize,
+    ) -> Result<Vec<f32>, ComputeError> {
+        if len == 0 || len > values.len {
+            return Err(ComputeError::Unsupported(
+                "a buffer is too short".to_owned(),
+            ));
+        }
+        let bytes = len as u64 * 4;
         let staging = self.buffer(
             bytes,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
