@@ -7,9 +7,9 @@ use hmmly_ml_llm_ops::AdamW;
 use hmmly_ml_llm_ops::number::{DType, size};
 use serde::Deserialize;
 
-use crate::artifact::{
-    ArtifactError, MusicTransformer, digest, read_header_bytes, read_weights, write_header,
-    write_values,
+use crate::artifact::MusicTransformer;
+use crate::stream::{
+    ArtifactError, digest, read_header_bytes, read_weights, write_header, write_values,
 };
 
 #[derive(Deserialize)]

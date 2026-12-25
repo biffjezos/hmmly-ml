@@ -790,7 +790,8 @@ pub(crate) fn launch(
         block_dim: block,
         shared_mem_bytes: 0,
     };
-    // SAFETY: the indexing contract of `music_transformer.cu` and `encodec.cu` is
+    // SAFETY: the indexing contract of `music_transformer.cu`, `encodec.cu` and
+    // `spectral.cu` is
     // that a kernel reads and writes only inside the sizes its `shape`
     // function names: matrices of [rows x inner] and [cols x inner],
     // [rows x width] and [len] buffers, keys and values of positions up to

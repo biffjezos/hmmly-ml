@@ -6,11 +6,11 @@ use std::io::{Read, Write};
 use serde::{Deserialize, Serialize};
 
 use super::{MAX_BINS, MAX_TRANSITIONS, Model};
-use crate::artifact::{
+use crate::config::Precision;
+use crate::stream::{
     ArtifactError, Tensor, end, read_header_bytes, read_values, valid_id, write_header,
     write_values,
 };
-use crate::config::Precision;
 
 /// Names a Spectral model file's manifest in its safetensors metadata.
 pub(crate) const MANIFEST_KEY: &str = "fahrstuhl_spectral";

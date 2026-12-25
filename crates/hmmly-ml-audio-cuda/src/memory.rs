@@ -1,0 +1,82 @@
+//! Estimates of the card memory a music Transformer needs, for a caller to
+//! refuse a model that cannot fit before starting on it.
+
+use hmmly_ml_audio::config::{ConfigError, GeneratorConfig};
+use hmmly_ml_llm_ops::number::size;
+
+/// The estimated GPU memory in bytes for one training step: weights, gradient
+/// and two optimizer moments, activations, attention and a fixed allowance
+/// for the CUDA runtime.
+///
+/// # Errors
+/// If the configuration is refused.
+pub fn training_bytes(config: &GeneratorConfig) -> Result<u64, ConfigError> {
+    let (weights, tokens) = (weight_bytes(config)?, tokens(config));
+    let (d, f) = (config.hidden_size as u64, config.feed_forward_size as u64);
+    let activations = tokens * (6 * d + 3 * f) * 4 * 2 + config.layers as u64 * tokens * d * 4;
+    Ok(weights * 4 + activations + attention_bytes(config) * 2 + 1_200_000_000)
+}
+
+/// The estimated GPU memory in bytes for generation, including the `EnCodec`
+/// decoder.
+///
+/// # Errors
+/// If the configuration is refused.
+pub fn generation_bytes(config: &GeneratorConfig) -> Result<u64, ConfigError> {
+    let cache = config.layers as u64
+        * 2
+        * tokens(config)
+        * config.hidden_size as u64
+        * size(config.precision.dtype()) as u64;
+    Ok(weight_bytes(config)? + cache + attention_bytes(config) + 800_000_000)
+}
+
+fn weight_bytes(config: &GeneratorConfig) -> Result<u64, ConfigError> {
+    // `parameter_count` checks the bounds that keep these products small.
+    Ok(config.parameter_count()? * size(config.precision.dtype()) as u64)
+}
+
+fn tokens(config: &GeneratorConfig) -> u64 {
+    (config.context_frames + config.memory_tokens) as u64
+}
+
+/// Attention workspace for the worst case of a full score matrix.
+fn attention_bytes(config: &GeneratorConfig) -> u64 {
+    tokens(config).pow(2) * config.attention_heads as u64 * 4
+}
+
+#[cfg(test)]
+mod tests {
+    use hmmly_ml_audio::config::{Precision, Shape};
+
+    use super::*;
+
+    /// The figures fahrstuhlmusik showed for its example model.
+    #[test]
+    fn the_estimates_are_the_ones_the_app_made() {
+        let shape = Shape {
+            layers: 12,
+            hidden_size: 768,
+            attention_heads: 12,
+            feed_forward_size: 3072,
+            context_frames: 4500,
+            chunk_frames: 300,
+            memory_tokens: 256,
+        };
+        let config = GeneratorConfig::new(shape, Precision::Float32);
+        assert_eq!(weight_bytes(&config), Ok(516_765_696));
+        let attention = 4756 * 4756 * 12 * 4;
+        assert_eq!(
+            generation_bytes(&config),
+            Ok(516_765_696 + 350_650_368 + attention + 800_000_000)
+        );
+        assert_eq!(
+            training_bytes(&config),
+            Ok(516_765_696 * 4
+                + 4756 * (6 * 768 + 3 * 3072) * 8
+                + 12 * 4756 * 768 * 4
+                + attention * 2
+                + 1_200_000_000)
+        );
+    }
+}

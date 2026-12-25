@@ -350,6 +350,91 @@ fn per_element(items: usize) -> Result<Grid, BadShape> {
     })
 }
 
+/// One thread per value: `out` and `old_mean` are `[bins]`, `frames` is
+/// `[count, bins]`.
+pub(crate) fn spectral_mean(
+    [out, frames, old_mean]: [usize; 3],
+    count: usize,
+    bins: usize,
+    learned: usize,
+) -> Result<(Grid, [i32; 3]), BadShape> {
+    holds(out, &[bins])?;
+    holds(old_mean, &[bins])?;
+    holds(frames, &[count, bins])?;
+    if learned
+        .checked_add(count)
+        .is_none_or(|total| total > MAX_INT)
+    {
+        return Err(BadShape("too many frames"));
+    }
+    let learned = i32::try_from(learned).map_err(|_| BadShape("a size is too large"))?;
+    Ok((per_element(bins)?, [int(count)?, int(bins)?, learned]))
+}
+
+/// One thread per pair: `out` is `[pairs, bins]`, `frames` is `[count, bins]`.
+/// A pair past the last frame is skipped by the kernel, so every first frame
+/// it starts from must be an `int`.
+pub(crate) fn spectral_transitions(
+    [out, frames]: [usize; 2],
+    count: usize,
+    bins: usize,
+    stride: usize,
+    pairs: usize,
+) -> Result<(Grid, [i32; 4]), BadShape> {
+    holds(out, &[pairs, bins])?;
+    holds(frames, &[count, bins])?;
+    int(pairs
+        .checked_mul(stride)
+        .ok_or(BadShape("a size overflows"))?)?;
+    let args = [int(count)?, int(bins)?, int(stride)?, int(pairs)?];
+    Ok((per_element(pairs)?, args))
+}
+
+/// One thread per coefficient: `out` is `[frames, bins]`, `mean` is `[bins]`
+/// and `transitions` is `[rows, bins]`, read only if there are rows.
+pub(crate) fn spectral_spectra(
+    [out, mean, transitions]: [usize; 3],
+    frames: usize,
+    bins: usize,
+    rows: usize,
+) -> Result<(Grid, [i32; 3]), BadShape> {
+    let count = holds(out, &[frames, bins])?;
+    holds(mean, &[bins])?;
+    holds(transitions, &[rows, bins])?;
+    let rows = if rows == 0 { 0 } else { int(rows)? };
+    Ok((per_element(count)?, [int(bins)?, int(frames)?, rows]))
+}
+
+/// One thread per sample of `[start, start + count)` of `audio`, which holds
+/// every frame's window; `spectra` is `[frames, bins]`.
+pub(crate) fn spectral_synthesis(
+    [audio, spectra]: [usize; 2],
+    [frames, bins, nfft, hop]: [usize; 4],
+    start: usize,
+    count: usize,
+) -> Result<(Grid, [i32; 6]), BadShape> {
+    holds(spectra, &[frames, bins])?;
+    let total = frames
+        .checked_mul(hop)
+        .and_then(|n| n.checked_add(nfft))
+        .ok_or(BadShape("a size overflows"))?;
+    holds(audio, &[total])?;
+    int(total)?;
+    if start.checked_add(count).is_none_or(|end| end > total) {
+        return Err(BadShape("samples past the end"));
+    }
+    let start = i32::try_from(start).map_err(|_| BadShape("a size is too large"))?;
+    let args = [
+        int(bins)?,
+        int(frames)?,
+        int(nfft)?,
+        int(hop)?,
+        start,
+        int(count)?,
+    ];
+    Ok((per_element(count)?, args))
+}
+
 /// `full` is the untrimmed length of the output.
 pub(crate) fn overlap(
     [parts, bias, y]: [usize; 3],
@@ -509,5 +594,21 @@ mod tests {
         assert!(lstm_step([24, 16, 8, 2, 6], 2, 3, 2).is_ok());
         assert!(lstm_step([24, 16, 8, 2, 6], 2, 3, 3).is_err());
         assert_eq!(lstm_step([24, 15, 8, 2, 6], 2, 3, 0), Err(SHORT));
+    }
+
+    #[test]
+    fn spectral_launches_refuse_short_buffers_and_out_of_range_samples() {
+        assert!(spectral_mean([129, 258, 129], 2, 129, 0).is_ok());
+        assert!(spectral_mean([129, 257, 129], 2, 129, 0).is_err());
+        assert!(spectral_mean([129, 258, 129], 2, 129, MAX_INT).is_err());
+        assert!(spectral_transitions([129, 258], 2, 129, 1, 1).is_ok());
+        assert!(spectral_transitions([128, 258], 2, 129, 1, 1).is_err());
+        assert!(spectral_spectra([1032, 129, 1], 8, 129, 0).is_ok());
+        assert!(spectral_spectra([1032, 129, 128], 8, 129, 1).is_err());
+        let sizes = [8, 129, 256, 64];
+        assert!(spectral_synthesis([768, 1032], sizes, 0, 768).is_ok());
+        assert!(spectral_synthesis([767, 1032], sizes, 0, 767).is_err());
+        assert!(spectral_synthesis([768, 1032], sizes, 700, 69).is_err());
+        assert!(spectral_synthesis([768, 1031], sizes, 0, 768).is_err());
     }
 }

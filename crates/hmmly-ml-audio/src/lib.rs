@@ -14,6 +14,7 @@ pub mod generate;
 mod init;
 pub mod model;
 pub mod spectral;
+mod stream;
 pub mod train;
 
 #[cfg(test)]
