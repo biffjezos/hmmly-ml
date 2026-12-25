@@ -11,8 +11,6 @@ pub(crate) use file::{MANIFEST_KEY, load_after_header};
 
 use std::sync::atomic::AtomicBool;
 
-use hmmly_compute::ComputeError;
-
 use serde::{Deserialize, Serialize};
 
 /// The one sample rate, of the frames and of the audio made from them.
@@ -31,13 +29,13 @@ const SAMPLED_PAIRS: usize = 4096;
 
 /// Why a GPU did not do what was asked with the Spectral model.
 #[derive(Debug, thiserror::Error)]
-pub enum DeviceSpectralError {
+pub enum DeviceSpectralError<E> {
     /// The model or the request is refused, or was cancelled.
     #[error(transparent)]
     Spectral(#[from] SpectralError),
     /// The device or its toolkit refused. Nothing falls back to the CPU.
     #[error(transparent)]
-    Device(#[from] ComputeError),
+    Device(E),
 }
 
 /// Training and generation on a GPU. Its methods are asynchronous because a

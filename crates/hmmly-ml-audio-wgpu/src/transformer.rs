@@ -356,7 +356,7 @@ impl<'a> WgpuEngine<'a> {
     pub(crate) async fn on(gpu: Gpu, model: &'a MusicTransformer) -> Result<Self, ComputeError> {
         let core = gpu
             .clone()
-            .guarded(async move { Core::new(gpu, model) })
+            .guarded(|error| error, async move { Core::new(gpu, model) })
             .await?;
         Ok(Self { model, core })
     }
@@ -375,7 +375,7 @@ impl Engine for WgpuEngine<'_> {
         let core = &mut self.core;
         let model = self.model;
         let gpu = core.gpu.clone();
-        gpu.guarded(async {
+        gpu.guarded(Failure::from, async {
             let layout = model.layout();
             let mut input = match state {
                 None => layout.memory_bank.to_vec(),
@@ -399,7 +399,7 @@ impl Engine for WgpuEngine<'_> {
         let mut input = Vec::new();
         self.model.embed(&mut input, &[frame]);
         let gpu = self.core.gpu.clone();
-        gpu.guarded(self.core.run(&input))
+        gpu.guarded(Failure::from, self.core.run(&input))
             .await
             .map_err(|failure| failure.0)
     }
@@ -409,7 +409,7 @@ impl Engine for WgpuEngine<'_> {
             return Err(GenerateError::Engine("the row has the wrong length".into()));
         }
         let gpu = self.core.gpu.clone();
-        gpu.guarded(self.core.logits(row))
+        gpu.guarded(Failure::from, self.core.logits(row))
             .await
             .map_err(|failure| failure.0)
     }

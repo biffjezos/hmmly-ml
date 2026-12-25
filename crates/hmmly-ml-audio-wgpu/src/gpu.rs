@@ -301,8 +301,9 @@ impl Gpu {
 
     /// Runs `work` and turns a validation or memory error of the device into
     /// an error, instead of wgpu's panic.
-    pub(crate) async fn guarded<T, E: From<ComputeError>>(
+    pub(crate) async fn guarded<T, E>(
         &self,
+        device: impl FnOnce(ComputeError) -> E,
         work: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -311,7 +312,7 @@ impl Gpu {
         let invalid = validation.pop().await;
         let exhausted = memory.pop().await;
         if let Some(error) = invalid.or(exhausted) {
-            return Err(failed("the device refused", error).into());
+            return Err(device(failed("the device refused", error)));
         }
         result
     }

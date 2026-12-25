@@ -491,7 +491,6 @@ name = "hmmly-ml-audio"
 version = "0.1.0"
 dependencies = [
  "hmmly-audio",
- "hmmly-compute",
  "hmmly-compute-cpu",
  "hmmly-ml-llm-ops",
  "pollster",

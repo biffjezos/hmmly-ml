@@ -27,8 +27,8 @@ const SOURCES: KernelSources = KernelSources {
 /// Samples synthesized by one launch, between looks at the cancel flag.
 const SAMPLES_PER_LAUNCH: usize = 1 << 16;
 
-fn driver(error: DriverError) -> ComputeError {
-    ComputeError::Launch(format!("CUDA: {error}"))
+fn driver(error: DriverError) -> DeviceSpectralError<ComputeError> {
+    DeviceSpectralError::Device(ComputeError::Launch(format!("CUDA: {error}")))
 }
 
 /// Training and generation of the Spectral model on one card. Its methods
@@ -47,8 +47,11 @@ impl SpectralEngine {
     ///
     /// # Errors
     /// If they do not compile or load.
-    pub fn new(runtime: &CudaRuntime) -> Result<Self, DeviceSpectralError> {
-        let module = runtime.compile_kernels(&SOURCES)?.module;
+    pub fn new(runtime: &CudaRuntime) -> Result<Self, DeviceSpectralError<ComputeError>> {
+        let module = runtime
+            .compile_kernels(&SOURCES)
+            .map_err(DeviceSpectralError::Device)?
+            .module;
         let load = |name| {
             module
                 .load_function(name)
@@ -56,18 +59,22 @@ impl SpectralEngine {
         };
         Ok(Self {
             stream: runtime.default_stream(),
-            mean: load("spectral_mean")?,
-            transitions: load("spectral_transitions")?,
-            spectra: load("spectral_spectra")?,
-            synthesis: load("spectral_synthesis")?,
+            mean: load("spectral_mean").map_err(DeviceSpectralError::Device)?,
+            transitions: load("spectral_transitions").map_err(DeviceSpectralError::Device)?,
+            spectra: load("spectral_spectra").map_err(DeviceSpectralError::Device)?,
+            synthesis: load("spectral_synthesis").map_err(DeviceSpectralError::Device)?,
         })
     }
 }
 
 impl Engine for SpectralEngine {
-    type Error = DeviceSpectralError;
+    type Error = DeviceSpectralError<ComputeError>;
 
-    async fn train(&self, model: &mut Model, frames: &Frames) -> Result<(), DeviceSpectralError> {
+    async fn train(
+        &self,
+        model: &mut Model,
+        frames: &Frames,
+    ) -> Result<(), DeviceSpectralError<ComputeError>> {
         let sampling = model.prepare(frames)?;
         let (bins, count) = (frames.bins(), frames.count());
         let batch = self.stream.clone_htod(frames.values()).map_err(driver)?;
@@ -76,13 +83,14 @@ impl Engine for SpectralEngine {
         let learned = model.frames_learned();
         let (grid, [frame_count, width, before]) =
             shape::spectral_mean([mean.len(), batch.len(), old.len()], count, bins, learned)
-                .map_err(refused)?;
+                .map_err(refused)
+                .map_err(DeviceSpectralError::Device)?;
         let mut call = self.stream.launch_builder(&self.mean);
         call.arg(&mut mean);
         call.arg(&batch);
         call.arg(&old);
         call.arg(&frame_count).arg(&width).arg(&before);
-        launch(&mut call, grid)?;
+        launch(&mut call, grid).map_err(DeviceSpectralError::Device)?;
 
         let mut pairs = Vec::new();
         if sampling.pairs > 0 {
@@ -97,13 +105,14 @@ impl Engine for SpectralEngine {
                 sampling.stride,
                 sampling.pairs,
             )
-            .map_err(refused)?;
+            .map_err(refused)
+            .map_err(DeviceSpectralError::Device)?;
             let mut call = self.stream.launch_builder(&self.transitions);
             call.arg(&mut out);
             call.arg(&batch);
             call.arg(&frame_count).arg(&width);
             call.arg(&stride).arg(&pair_count);
-            launch(&mut call, grid)?;
+            launch(&mut call, grid).map_err(DeviceSpectralError::Device)?;
             pairs = self.stream.clone_dtoh(&out).map_err(driver)?;
         }
         let mean = self.stream.clone_dtoh(&mean).map_err(driver)?;
@@ -117,7 +126,7 @@ impl Engine for SpectralEngine {
         seconds: f32,
         temperature: f32,
         cancel: &AtomicBool,
-    ) -> Result<Vec<f32>, DeviceSpectralError> {
+    ) -> Result<Vec<f32>, DeviceSpectralError<ComputeError>> {
         let synthesis = model.synthesis(seconds)?;
         let cancelled = || cancel.load(Ordering::Relaxed);
         if cancelled() {
@@ -144,14 +153,15 @@ impl Engine for SpectralEngine {
             bins,
             rows,
         )
-        .map_err(refused)?;
+        .map_err(refused)
+        .map_err(DeviceSpectralError::Device)?;
         let mut call = self.stream.launch_builder(&self.spectra);
         call.arg(&mut spectra);
         call.arg(&mean);
         call.arg(&transitions);
         call.arg(&width).arg(&frames).arg(&row_count);
         call.arg(&temperature);
-        launch(&mut call, grid)?;
+        launch(&mut call, grid).map_err(DeviceSpectralError::Device)?;
 
         let mut audio = self
             .stream
@@ -168,16 +178,17 @@ impl Engine for SpectralEngine {
                 start,
                 count,
             )
-            .map_err(refused)?;
+            .map_err(refused)
+            .map_err(DeviceSpectralError::Device)?;
             let mut call = self.stream.launch_builder(&self.synthesis);
             call.arg(&mut audio);
             call.arg(&spectra);
             call.arg(&width).arg(&frames).arg(&nfft).arg(&hop);
             call.arg(&first).arg(&samples);
-            launch(&mut call, grid)?;
+            launch(&mut call, grid).map_err(DeviceSpectralError::Device)?;
             // Wait, so that a cancel is seen between launches.
             self.stream.synchronize().map_err(driver)?;
         }
-        Ok(self.stream.clone_dtoh(&audio).map_err(driver)?)
+        self.stream.clone_dtoh(&audio).map_err(driver)
     }
 }

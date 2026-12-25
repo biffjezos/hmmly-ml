@@ -505,21 +505,24 @@ impl<'a> WgpuEncodecEncoder<'a> {
     pub async fn new(
         device: &WgpuDevice,
         encoder: &'a EncodecEncoder,
-    ) -> Result<Self, DeviceCodecError> {
+    ) -> Result<Self, DeviceCodecError<ComputeError>> {
         Self::on(Gpu::new(device), encoder).await
     }
 
     pub(crate) async fn on(
         gpu: Gpu,
         encoder: &'a EncodecEncoder,
-    ) -> Result<Self, DeviceCodecError> {
+    ) -> Result<Self, DeviceCodecError<ComputeError>> {
         gpu.clone()
-            .guarded(async move {
+            .guarded(DeviceCodecError::Device, async move {
                 let device = Device::new(gpu);
-                let net = encoder.net().try_map(
-                    |layer| device.convolution(layer),
-                    |layer| device.lstm_layer(layer),
-                )?;
+                let net = encoder
+                    .net()
+                    .try_map(
+                        |layer| device.convolution(layer),
+                        |layer| device.lstm_layer(layer),
+                    )
+                    .map_err(DeviceCodecError::Device)?;
                 Ok(Self {
                     host: encoder,
                     device,
@@ -533,20 +536,32 @@ impl<'a> WgpuEncodecEncoder<'a> {
     ///
     /// # Errors
     /// [`DeviceCodecError`].
-    pub async fn encode_segment(&self, audio: &Planar) -> Result<Vec<Frame>, DeviceCodecError> {
+    pub async fn encode_segment(
+        &self,
+        audio: &Planar,
+    ) -> Result<Vec<Frame>, DeviceCodecError<ComputeError>> {
         Ok(self.host.codes(&self.embedding(audio).await?)?)
     }
 
     /// The network's output, before quantisation.
-    pub(crate) async fn embedding(&self, audio: &Planar) -> Result<Signal, DeviceCodecError> {
+    pub(crate) async fn embedding(
+        &self,
+        audio: &Planar,
+    ) -> Result<Signal, DeviceCodecError<ComputeError>> {
         let signal = EncodecEncoder::signal(audio)?;
         let device = &self.device;
         device
             .gpu
-            .guarded(async {
-                let input = device.upload(&signal)?;
-                let output = self.net.forward(device, &input)?;
-                Ok(device.download(&output).await?)
+            .guarded(DeviceCodecError::Device, async {
+                let input = device.upload(&signal).map_err(DeviceCodecError::Device)?;
+                let output = self
+                    .net
+                    .forward(device, &input)
+                    .map_err(DeviceCodecError::Device)?;
+                device
+                    .download(&output)
+                    .await
+                    .map_err(DeviceCodecError::Device)
             })
             .await
     }
@@ -567,22 +582,25 @@ impl<'a> WgpuEncodecDecoder<'a> {
     pub async fn new(
         device: &WgpuDevice,
         decoder: &'a EncodecDecoder,
-    ) -> Result<Self, DeviceCodecError> {
+    ) -> Result<Self, DeviceCodecError<ComputeError>> {
         Self::on(Gpu::new(device), decoder).await
     }
 
     pub(crate) async fn on(
         gpu: Gpu,
         decoder: &'a EncodecDecoder,
-    ) -> Result<Self, DeviceCodecError> {
+    ) -> Result<Self, DeviceCodecError<ComputeError>> {
         gpu.clone()
-            .guarded(async move {
+            .guarded(DeviceCodecError::Device, async move {
                 let device = Device::new(gpu);
-                let net = decoder.net().try_map(
-                    |layer| device.convolution(layer),
-                    |layer| device.transposed(layer, layer.inputs()),
-                    |layer| device.lstm_layer(layer),
-                )?;
+                let net = decoder
+                    .net()
+                    .try_map(
+                        |layer| device.convolution(layer),
+                        |layer| device.transposed(layer, layer.inputs()),
+                        |layer| device.lstm_layer(layer),
+                    )
+                    .map_err(DeviceCodecError::Device)?;
                 Ok(Self {
                     host: decoder,
                     device,
@@ -599,15 +617,23 @@ impl<'a> WgpuEncodecDecoder<'a> {
     pub async fn decode_segment(
         &self,
         frames: &[Frame],
-    ) -> Result<[Vec<f32>; 2], DeviceCodecError> {
+    ) -> Result<[Vec<f32>; 2], DeviceCodecError<ComputeError>> {
         let embedded = self.host.embed(frames)?;
         let device = &self.device;
         device
             .gpu
-            .guarded(async {
-                let input = device.upload(&embedded)?;
-                let output = self.net.forward(device, &input)?;
-                Ok(channels(device.download(&output).await?)?)
+            .guarded(DeviceCodecError::Device, async {
+                let input = device.upload(&embedded).map_err(DeviceCodecError::Device)?;
+                let output = self
+                    .net
+                    .forward(device, &input)
+                    .map_err(DeviceCodecError::Device)?;
+                Ok(channels(
+                    device
+                        .download(&output)
+                        .await
+                        .map_err(DeviceCodecError::Device)?,
+                )?)
             })
             .await
     }
@@ -621,7 +647,7 @@ impl<'a> WgpuEncodecDecoder<'a> {
         frames: &[Frame],
         scale: f32,
         cancel: &AtomicBool,
-    ) -> Result<Planar, DeviceCodecError> {
+    ) -> Result<Planar, DeviceCodecError<ComputeError>> {
         join(frames, scale, cancel, async |frames| {
             self.decode_segment(frames).await
         })

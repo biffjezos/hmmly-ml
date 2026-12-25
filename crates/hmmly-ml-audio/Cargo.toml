@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 hmmly-audio.workspace = true
-hmmly-compute.workspace = true
 hmmly-compute-cpu = { path = "../hmmly-compute-cpu" }
 hmmly-ml-llm-ops = { path = "../hmmly-ml-llm-ops" }
 serde.workspace = true
