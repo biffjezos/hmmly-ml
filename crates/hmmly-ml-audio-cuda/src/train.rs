@@ -10,8 +10,8 @@ use hmmly_ml_audio::artifact::MusicTransformer;
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, GeneratorConfig};
 use hmmly_ml_audio::model::next_state;
 use hmmly_ml_audio::train::{
-    Chunk, LossScale, TrainEngine, TrainError, batch_weights, check_chunk, counted,
-    embedding_gradient, resumed, row_weights, targets, update_factor,
+    Cards, Chunk, LossScale, Replicated, TrainEngine, TrainError, check_chunk, counted,
+    embedding_gradient, resumed, row_weights, step_cards, targets,
 };
 use hmmly_ml_ops::{AdamW, bias_corrections, stored_second};
 
@@ -776,64 +776,51 @@ fn on_each<C: Send, T: Send>(
     })
 }
 
-/// One step: chunk `i` on card `i`, then the same update on every card.
-fn step_on<R: Real>(
-    cores: &mut [Core<'_, R>],
-    chunks: &[Chunk<'_>],
-    weights: &[f32],
-    scale: &mut LossScale,
-    broken: &mut bool,
-    learning_rate: f32,
-) -> Result<Vec<(f32, Vec<f32>)>, TrainError> {
-    if chunks.len() > cores.len() {
-        return Err(TrainError::Data("more chunks than cards"));
-    }
-    for (core, chunk) in cores.iter().zip(chunks) {
-        check_chunk(chunk, core.model.config())?;
-    }
-    scale.step(|scale| {
-        let outcomes = on_each(&mut cores[..chunks.len()], |index, core| {
-            core.gradient(&chunks[index], weights[index], scale)
-        })?;
-        if cores.len() > 1 {
-            share_gradients(cores, chunks.len())?;
-        }
-        let norm = cores
-            .first_mut()
-            .ok_or_else(|| TrainError::Other("no card was chosen".to_owned()))?
-            .norm()?;
-        let losses = outcomes.iter().map(|&(loss, _)| loss);
-        let Some(factor) = update_factor(losses, norm, scale)? else {
-            return Ok(None);
-        };
-        let updated = on_each(cores, |_, core| core.update(factor, learning_rate));
-        *broken = updated.is_err();
-        updated?;
-        Ok(Some(outcomes))
-    })
-}
+/// The cards of a trainer, as the shared step drives them.
+struct Replicas<'c, 'a, R>(&'c mut [Core<'a, R>]);
 
-/// Sums the gradients of the first `used` cards on the host and gives every
-/// card the sum.
-fn share_gradients<R: Real>(cores: &mut [Core<'_, R>], used: usize) -> Result<(), TrainError> {
-    let mut sum: Vec<f32> = Vec::new();
-    for core in &cores[..used] {
-        let gradient = core.read(&core.gradient)?;
-        if sum.is_empty() {
-            sum = gradient;
-        } else {
-            for (sum, value) in sum.iter_mut().zip(gradient) {
-                *sum += value;
-            }
+impl<R: Real> Cards for Replicas<'_, '_, R> {
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn model_config(&self) -> &GeneratorConfig {
+        self.0[0].model.config()
+    }
+
+    async fn gradients(
+        &mut self,
+        chunks: &[Chunk<'_>],
+        weights: &[f32],
+        scale: f32,
+    ) -> Result<Vec<(f32, Vec<f32>)>, TrainError> {
+        on_each(&mut self.0[..chunks.len()], |index, core| {
+            core.gradient(&chunks[index], weights[index], scale)
+        })
+    }
+
+    async fn read_gradient(&mut self, card: usize) -> Result<Vec<f32>, TrainError> {
+        self.0[card].read(&self.0[card].gradient)
+    }
+
+    async fn write_gradient(&mut self, sum: &[f32]) -> Result<(), TrainError> {
+        for core in &mut *self.0 {
+            let stored = R::store(core.pass.dtype, sum);
+            core.runtime
+                .write(&stored, &mut core.gradient.as_view_mut())
+                .map_err(device)?;
         }
+        Ok(())
     }
-    for core in cores {
-        let stored = R::store(core.pass.dtype, &sum);
-        core.runtime
-            .write(&stored, &mut core.gradient.as_view_mut())
-            .map_err(device)?;
+
+    async fn norm(&mut self) -> Result<f32, TrainError> {
+        self.0[0].norm()
     }
-    Ok(())
+
+    async fn update(&mut self, factor: f32, learning_rate: f32) -> Result<(), TrainError> {
+        on_each(self.0, |_, core| core.update(factor, learning_rate))?;
+        Ok(())
+    }
 }
 
 fn same_state<R: Real>(cores: &[Core<'_, R>]) -> Result<bool, TrainError> {
@@ -913,10 +900,9 @@ impl TrainEngine for CudaTrainer<'_> {
         learning_rate: f32,
     ) -> Result<Vec<(f32, Vec<f32>)>, TrainError> {
         self.whole()?;
-        let weights = batch_weights(chunks)?;
         let (scale, broken) = (&mut self.scale, &mut self.broken);
         held!(&mut self.held, cores => {
-            step_on(cores, chunks, &weights, scale, broken, learning_rate)
+            step_cards(&mut Replicas(cores), chunks, scale, broken, learning_rate).await
         })
     }
 
@@ -936,6 +922,12 @@ impl TrainEngine for CudaTrainer<'_> {
 
     fn config(&self) -> GeneratorConfig {
         held!(&self.held, cores => cores[0].config())
+    }
+}
+
+impl Replicated for CudaTrainer<'_> {
+    async fn replicas_match(&mut self) -> Result<bool, TrainError> {
+        Self::replicas_match(self)
     }
 }
 

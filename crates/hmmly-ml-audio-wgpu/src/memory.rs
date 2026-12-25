@@ -132,7 +132,7 @@ mod tests {
                 drop(engine);
                 let device = gpu();
                 let made = device.made.clone();
-                let trainer = block_on(WgpuTrainer::on(device, model, None)).unwrap();
+                let trainer = block_on(WgpuTrainer::on(vec![device], model, None)).unwrap();
                 assert_eq!(
                     made.load(Ordering::Relaxed),
                     training_bytes(&config).unwrap(),

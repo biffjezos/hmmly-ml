@@ -366,9 +366,14 @@ impl Gpu {
         // Natively this runs the callback. A browser refuses to wait: its
         // event loop runs the callback while the future is pending.
         #[cfg(not(target_arch = "wasm32"))]
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| failed("waiting for the device", error))?;
+        {
+            // So that other devices get their work before this one is
+            // waited for.
+            yield_once().await;
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|error| failed("waiting for the device", error))?;
+        }
         mapped
             .await
             .map_err(|error| failed("reading back", error))?;
@@ -453,6 +458,50 @@ impl Gpu {
         }
         result
     }
+}
+
+/// Pending once, then ready.
+#[cfg(not(target_arch = "wasm32"))]
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|context| {
+        if std::mem::replace(&mut yielded, true) {
+            return Poll::Ready(());
+        }
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+/// Runs `futures` at once, on the caller's thread, and returns their results
+/// in order. Each is run to its end, whatever the others return.
+pub(crate) async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    let mut running: Vec<_> = futures
+        .into_iter()
+        .map(|future| (Box::pin(future), None))
+        .collect();
+    std::future::poll_fn(|context| {
+        let mut pending = false;
+        for (future, output) in &mut running {
+            if output.is_none() {
+                match future.as_mut().poll(context) {
+                    Poll::Ready(value) => *output = Some(value),
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    running
+        .into_iter()
+        .filter_map(|(_, output)| output)
+        .collect()
 }
 
 type Outcome = Result<(), wgpu::BufferAsyncError>;

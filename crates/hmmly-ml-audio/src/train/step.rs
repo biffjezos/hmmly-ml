@@ -43,12 +43,12 @@ impl LossScale {
     /// # Errors
     /// [`TrainError::Diverged`] if the gradient is not finite unscaled, or
     /// what `attempt` fails with.
-    pub fn step<T>(
+    pub async fn step<T>(
         &mut self,
-        mut attempt: impl FnMut(f32) -> Result<Option<T>, TrainError>,
+        mut attempt: impl AsyncFnMut(f32) -> Result<Option<T>, TrainError>,
     ) -> Result<T, TrainError> {
         loop {
-            if let Some(done) = attempt(self.scale)? {
+            if let Some(done) = attempt(self.scale).await? {
                 self.clean += 1;
                 if self.clean >= GROW_AFTER && self.scale < self.most {
                     self.scale *= 2.0;
@@ -113,7 +113,7 @@ mod tests {
     /// Runs one step that overflows above `limit`, and returns the scale it
     /// went through with.
     fn run(scale: &mut LossScale, limit: f32) -> Result<f32, TrainError> {
-        scale.step(|s| Ok((s <= limit).then_some(s)))
+        pollster::block_on(scale.step(async |s| Ok((s <= limit).then_some(s))))
     }
 
     #[test]

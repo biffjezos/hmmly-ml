@@ -2,7 +2,7 @@
 
 use hmmly_compute::{
     AdapterKind, BackendCaps, ComputeBackend, DeviceFeature, DeviceInfo, DeviceLimits,
-    DeviceReport, ReasonCode, Role,
+    DeviceReport, ReasonCode, Role, common_dtypes,
 };
 
 use crate::{default_adapter, dtypes_for, instance, refusal_reason};
@@ -25,18 +25,39 @@ impl From<&wgpu::Adapter> for Found {
     }
 }
 
-/// Every hardware adapter of the graphics API that
-/// [`crate::WgpuDevice::request`] uses. Ordinal 0 is the adapter it opens; the
-/// others cannot be opened and are listed without formats. A browser shows
-/// only its one adapter. Software adapters are not listed.
+/// Every hardware adapter of the graphics API of the default adapter, in the
+/// order of the ordinals [`crate::WgpuDevice::request`] takes: ordinal 0 is
+/// the default, high-performance one. A browser shows only its one adapter.
+/// Software adapters are not listed.
 pub async fn detect() -> BackendCaps {
     let instance = instance();
     let opened = match default_adapter(&instance).await {
-        Ok(adapter) => Found::from(&adapter),
+        Ok(adapter) => adapter,
         Err(error) => return unusable(ReasonCode::NoAdapter, error.to_string()),
     };
     let all = instance.enumerate_adapters(wgpu::Backends::all()).await;
-    report(&opened, all.iter().map(Found::from).collect())
+    report(&Found::from(&opened), all.iter().map(Found::from).collect())
+}
+
+/// The adapters by ordinal: `opened`, the default one, then the other
+/// hardware adapters of its graphics API.
+pub(crate) fn listed<T>(
+    opened: T,
+    mut all: Vec<T>,
+    info: impl Fn(&T) -> wgpu::AdapterInfo,
+) -> Vec<T> {
+    let first = info(&opened);
+    // One graphics API, so that a card is not listed once for each.
+    all.retain(|found| {
+        let found = info(found);
+        found.backend == first.backend && refusal_reason(&found).is_none()
+    });
+    // Two equal cards are two entries: only one stands for the opened one.
+    if let Some(at) = all.iter().position(|found| info(found) == first) {
+        all.remove(at);
+    }
+    all.insert(0, opened);
+    all
 }
 
 fn unusable(code: ReasonCode, text: String) -> BackendCaps {
@@ -50,7 +71,7 @@ fn unusable(code: ReasonCode, text: String) -> BackendCaps {
 }
 
 /// The report for the adapter that would be opened among `all` there are.
-fn report(opened: &Found, mut all: Vec<Found>) -> BackendCaps {
+fn report(opened: &Found, all: Vec<Found>) -> BackendCaps {
     if let Some(reason) = refusal_reason(&opened.info) {
         let code = if opened.info.device_type == wgpu::DeviceType::Cpu {
             ReasonCode::SoftwareAdapter
@@ -59,22 +80,11 @@ fn report(opened: &Found, mut all: Vec<Found>) -> BackendCaps {
         };
         return unusable(code, reason);
     }
-    // One graphics API, so that a card is not listed once for each.
-    all.retain(|found| {
-        found.info.backend == opened.info.backend && refusal_reason(&found.info).is_none()
-    });
-    // Two equal cards are two entries: only the first stands for the opened one.
-    if let Some(at) = all.iter().position(|found| found.info == opened.info) {
-        all.remove(at);
-    }
-    let dtypes = dtypes_for(opened.features);
-    let mut devices = vec![device(0, opened)];
-    devices[0].dtypes.clone_from(&dtypes);
-    devices.extend(
-        (1..)
-            .zip(&all)
-            .map(|(ordinal, found)| device(ordinal, found)),
-    );
+    let devices: Vec<DeviceReport> = (0..)
+        .zip(&listed(opened.clone(), all, |found| found.info.clone()))
+        .map(|(ordinal, found)| device(ordinal, found))
+        .collect();
+    let dtypes = common_dtypes(&devices);
     BackendCaps {
         backend: ComputeBackend::Wgpu,
         train: Role::supported(dtypes.clone()),
@@ -84,7 +94,7 @@ fn report(opened: &Found, mut all: Vec<Found>) -> BackendCaps {
     }
 }
 
-/// The entry of one adapter, without formats.
+/// The entry of one adapter.
 fn device(ordinal: u32, found: &Found) -> DeviceReport {
     let mut features = Vec::new();
     if found.features.contains(wgpu::Features::SHADER_F16) {
@@ -117,7 +127,7 @@ fn device(ordinal: u32, found: &Found) -> DeviceReport {
             max_workgroup_storage_bytes: found.limits.max_compute_workgroup_storage_size,
         }),
         features,
-        dtypes: Vec::new(),
+        dtypes: dtypes_for(found.features),
         compute_class: None,
     }
 }
@@ -141,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn the_opened_adapter_comes_first_and_only_it_has_formats() {
+    fn the_opened_adapter_comes_first_and_each_has_its_formats() {
         let discrete = wgpu::DeviceType::DiscreteGpu;
         let card = found("card", discrete, wgpu::Backend::Vulkan);
         let all = vec![
@@ -156,15 +166,12 @@ mod tests {
             found("raster", wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan),
         ];
         let caps = report(&card, all);
-        let listed: Vec<(u32, &str, bool)> = caps
+        let listed: Vec<(u32, &str, usize)> = caps
             .devices
             .iter()
-            .map(|d| (d.info.ordinal, d.info.name.as_str(), d.dtypes.is_empty()))
+            .map(|d| (d.info.ordinal, d.info.name.as_str(), d.dtypes.len()))
             .collect();
-        assert_eq!(
-            listed,
-            [(0, "card", false), (1, "built in", true), (2, "card", true)]
-        );
+        assert_eq!(listed, [(0, "card", 2), (1, "built in", 2), (2, "card", 2)]);
         assert_eq!(caps.train, Role::supported([DType::F32, DType::F16]));
         assert_eq!(caps.devices[0].features, [DeviceFeature::ShaderF16]);
     }

@@ -61,28 +61,30 @@ impl TrainEngine for CpuTrainer {
     ) -> Result<Vec<(f32, Vec<f32>)>, TrainError> {
         let weights = batch_weights(chunks)?;
         // Computed in fp32, so there is nothing to scale or run again.
-        LossScale::new(false).step(|scale| {
-            self.gradient.fill(0.0);
-            let mut outcomes = Vec::with_capacity(chunks.len());
-            for (chunk, &weight) in chunks.iter().zip(&weights) {
-                let sequence = sequence(chunk, weight);
-                let Outcome { loss, state } =
-                    run(&self.model, &sequence, Some(&mut self.gradient))?;
-                outcomes.push((loss, state));
-            }
-            let losses = outcomes.iter().map(|&(loss, _)| loss);
-            let Some(factor) = update_factor(losses, grad_norm(&self.gradient), scale)? else {
-                return Ok(None);
-            };
-            for g in &mut self.gradient {
-                *g *= factor;
-            }
-            self.optimizer
-                .update(self.model.weights_mut(), &self.gradient, learning_rate)?;
-            let dtype = self.model.config().precision.dtype();
-            self.optimizer.round_to(dtype, self.model.weights_mut());
-            Ok(Some(outcomes))
-        })
+        LossScale::new(false)
+            .step(async |scale| {
+                self.gradient.fill(0.0);
+                let mut outcomes = Vec::with_capacity(chunks.len());
+                for (chunk, &weight) in chunks.iter().zip(&weights) {
+                    let sequence = sequence(chunk, weight);
+                    let Outcome { loss, state } =
+                        run(&self.model, &sequence, Some(&mut self.gradient))?;
+                    outcomes.push((loss, state));
+                }
+                let losses = outcomes.iter().map(|&(loss, _)| loss);
+                let Some(factor) = update_factor(losses, grad_norm(&self.gradient), scale)? else {
+                    return Ok(None);
+                };
+                for g in &mut self.gradient {
+                    *g *= factor;
+                }
+                self.optimizer
+                    .update(self.model.weights_mut(), &self.gradient, learning_rate)?;
+                let dtype = self.model.config().precision.dtype();
+                self.optimizer.round_to(dtype, self.model.weights_mut());
+                Ok(Some(outcomes))
+            })
+            .await
     }
 
     async fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {

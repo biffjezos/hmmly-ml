@@ -5,10 +5,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hmmly_compute::ComputeDevice;
-use hmmly_compute_wgpu::WgpuDevice;
+use hmmly_compute_wgpu::{WgpuDevice, detect};
 use hmmly_ml_audio::check::{
-    CASES, COARSE_TOLERANCE, CODEC, CaseReport, HALVES, SPECTRAL, TOLERANCE, codec_audio,
-    codec_frames, compare_inference, compare_spectral, compare_training, difference, judge, model,
+    CASES, COARSE_TOLERANCE, CODEC, CaseReport, HALVES, REPLICAS, SPECTRAL, TOLERANCE, codec_audio,
+    codec_frames, compare_inference, compare_replicas, compare_spectral, compare_training,
+    difference, judge, model,
 };
 use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder, SegmentDecoder};
 use hmmly_ml_audio::config::Precision;
@@ -16,8 +17,9 @@ use hmmly_ml_audio::config::Precision;
 use crate::{SpectralEngine, WgpuEncodecDecoder, WgpuEncodecEncoder, WgpuEngine, WgpuTrainer};
 
 /// Every Transformer case's generation and training, the first case's in each
-/// half format, `EnCodec`'s encoder and decoder, and the Spectral model.
-const COMPARISONS: usize = 2 * (CASES.len() + HALVES.len()) + CODEC.len() + 1;
+/// half format, `EnCodec`'s encoder and decoder, the Spectral model, and two
+/// replicas on one card.
+const COMPARISONS: usize = 2 * (CASES.len() + HALVES.len()) + CODEC.len() + 1 + REPLICAS.len();
 
 /// The check of one device.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -28,6 +30,9 @@ pub struct Report {
     pub api: String,
     /// The comparisons that ran.
     pub cases: Vec<CaseReport>,
+    /// The cards there are; with more than one, they are also compared
+    /// training together.
+    pub cards: usize,
     /// What stopped the check.
     pub error: Option<String>,
     /// Whether the check was cancelled before it finished.
@@ -40,12 +45,13 @@ impl Report {
     pub fn passed(&self) -> bool {
         !self.cancelled
             && self.error.is_none()
-            && self.cases.len() == COMPARISONS
+            && self.cases.len() == COMPARISONS + if self.cards > 1 { REPLICAS.len() } else { 0 }
             && self.cases.iter().all(|case| case.passed)
     }
 }
 
-/// Checks the device [`WgpuDevice::request`] gives, logging each line.
+/// Checks the device [`WgpuDevice::request`] gives first, then training on
+/// all cards together, logging each line.
 pub async fn check_all(cancel: &AtomicBool, log: &mut dyn FnMut(&str)) -> Report {
     let mut report = Report::default();
     if let Err(error) = check(&mut report, cancel, log).await {
@@ -87,7 +93,8 @@ async fn check(
             }
             let model = model(case, precision)?;
             let difference = if training {
-                let mut trainer = WgpuTrainer::new(&device, model.clone(), None).await?;
+                let mut trainer =
+                    WgpuTrainer::new(std::slice::from_ref(&device), model.clone(), None).await?;
                 compare_training(&mut trainer, model, case).await?
             } else {
                 let mut engine = WgpuEngine::new(&device, &model).await?;
@@ -111,7 +118,45 @@ async fn check(
     let difference = compare_spectral(&engine).await?;
     let case = judge(log, SPECTRAL, "kernel", difference, TOLERANCE);
     report.cases.push(case);
+    let found = detect().await.devices;
+    report.cards = found.len();
+    for (precision, name, _) in REPLICAS {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let twice = [WgpuDevice::request(0).await?, WgpuDevice::request(0).await?];
+        let difference = replicas(&twice, precision).await?;
+        report
+            .cases
+            .push(judge(log, name, "kernel", difference, TOLERANCE));
+    }
+    if found.len() < 2 {
+        return Ok(());
+    }
+    for (precision, _, name) in REPLICAS {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut cards = Vec::with_capacity(found.len());
+        for card in &found {
+            cards.push(WgpuDevice::request(card.info.ordinal).await?);
+        }
+        let difference = replicas(&cards, precision).await?;
+        report
+            .cases
+            .push(judge(log, name, "kernel", difference, TOLERANCE));
+    }
     Ok(())
+}
+
+/// [`compare_replicas`] on `cards`.
+async fn replicas(
+    cards: &[WgpuDevice],
+    precision: Precision,
+) -> Result<f32, Box<dyn std::error::Error>> {
+    let model = model(&CASES[0], precision)?;
+    let mut trainer = WgpuTrainer::new(cards, model.clone(), None).await?;
+    compare_replicas(&mut trainer, model, &CASES[0]).await
 }
 
 /// `EnCodec` with made-up weights of the real sizes: the encoder's output and

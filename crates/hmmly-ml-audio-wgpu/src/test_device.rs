@@ -42,7 +42,19 @@ impl Drop for Turn {
 /// Waits until no other test holds a device, so a test must drop one before
 /// it asks for the next.
 pub(crate) fn gpu() -> Gpu {
+    open(Arc::new(Turn::take()))
+}
+
+/// Two devices of that adapter, for a test that needs several cards.
+///
+/// # Panics
+/// As [`gpu`].
+pub(crate) fn two_gpus() -> Vec<Gpu> {
     let turn = Arc::new(Turn::take());
+    vec![open(turn.clone()), open(turn)]
+}
+
+fn open(turn: Arc<Turn>) -> Gpu {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .expect("a Vulkan, Metal or DX12 adapter; on Linux, install mesa-vulkan-drivers");

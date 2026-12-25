@@ -48,18 +48,6 @@ pub fn dtypes_for(features: wgpu::Features) -> Vec<DType> {
     dtypes
 }
 
-/// Refuses any adapter index but 0: this crate picks one adapter and never
-/// substitutes another for the one asked for.
-fn check_ordinal(ordinal: u32) -> Result<(), ComputeError> {
-    if ordinal == 0 {
-        Ok(())
-    } else {
-        Err(ComputeError::Unsupported(format!(
-            "wgpu adapter {ordinal} requested; only adapter 0 (the high-performance adapter) is supported"
-        )))
-    }
-}
-
 /// The features to enable on the device: f16 shaders when the adapter has
 /// them, so that a reported f16 dtype is one the device can compute with.
 #[must_use]
@@ -97,15 +85,24 @@ pub struct WgpuDevice {
 }
 
 impl WgpuDevice {
-    /// Requests the high-performance hardware adapter and a device with the
-    /// adapter's own limits. Only `ordinal` 0 is supported: any other value is
-    /// refused rather than answered with adapter 0. Fails if there is no
-    /// adapter or it is a software or unknown-type adapter.
+    /// Requests the hardware adapter `ordinal`, as [`detect`] numbers them (0
+    /// is the high-performance one), and a device with the adapter's own
+    /// limits. Fails if there is no such adapter or it is a software or
+    /// unknown-type adapter; no other adapter is substituted.
     pub async fn request(ordinal: u32) -> Result<Self, ComputeError> {
-        check_ordinal(ordinal)?;
-        let adapter = default_adapter(&instance())
+        let instance = instance();
+        let mut adapter = default_adapter(&instance)
             .await
             .map_err(|error| ComputeError::Initialization(format!("no wgpu adapter: {error}")))?;
+        if ordinal > 0 {
+            let all = instance.enumerate_adapters(wgpu::Backends::all()).await;
+            adapter = detect::listed(adapter, all, wgpu::Adapter::get_info)
+                .into_iter()
+                .nth(ordinal as usize)
+                .ok_or_else(|| {
+                    ComputeError::Unsupported(format!("there is no wgpu adapter {ordinal}"))
+                })?;
+        }
         let adapter_info = adapter.get_info();
         if let Some(reason) = refusal_reason(&adapter_info) {
             return Err(ComputeError::Unsupported(reason));
@@ -203,15 +200,6 @@ mod tests {
         ] {
             assert!(refusal_reason(&adapter(kind)).is_none(), "{kind:?}");
         }
-    }
-
-    #[test]
-    fn only_adapter_zero_is_accepted() {
-        assert!(check_ordinal(0).is_ok());
-        assert!(matches!(
-            check_ordinal(1),
-            Err(ComputeError::Unsupported(_))
-        ));
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! half format and rounded as the CPU rounds them; activations, gradients and
 //! the arithmetic are `f32`.
 
+use std::future::Future;
 use std::ops::Range;
 
 use hmmly_compute::{ComputeError, DType};
@@ -15,8 +16,8 @@ use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
 use hmmly_ml_audio::layout::{BlockRanges, Ranges};
 use hmmly_ml_audio::model::{EPS, deinterleave, interleave, next_state};
 use hmmly_ml_audio::train::{
-    Chunk, TrainEngine, TrainError, batch_weights, check_chunk, embedding_gradient, resumed,
-    row_weights, targets, update_factor,
+    Cards, Chunk, LossScale, Replicated, TrainEngine, TrainError, check_chunk, embedding_gradient,
+    resumed, row_weights, step_cards, targets,
 };
 use hmmly_ml_ops::{
     ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY, AdamW, bias_corrections, stored_second,
@@ -24,7 +25,8 @@ use hmmly_ml_ops::{
 };
 
 use crate::gpu::{
-    self, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, padded, params, per_word, pieces, words,
+    self, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, join_all, padded, params, per_word, pieces,
+    words,
 };
 use crate::memory::{STRETCH, training_bytes};
 use crate::shape;
@@ -830,51 +832,168 @@ impl Core {
     }
 }
 
-/// A model being trained on a wgpu device.
+/// A model being trained on wgpu devices.
+///
+/// It runs on the cards the caller chose, each holding the whole model and
+/// optimizer state. A step takes one chunk per card; their gradients are
+/// summed on the host and every card applies the same update.
 pub struct WgpuTrainer {
-    core: Core,
+    cores: Vec<Core>,
+    /// wgpu computes in fp32, so it stays 1.
+    scale: LossScale,
     /// Set while the weights are updated, and left set if that failed.
     broken: bool,
 }
 
+impl Core {
+    /// `work` with the device's errors caught.
+    async fn guarded<T>(
+        gpu: Gpu,
+        work: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, TrainError> {
+        gpu.guarded(Failure::from, work)
+            .await
+            .map_err(|failure: Failure| failure.0)
+    }
+
+    fn gpu(&self) -> Gpu {
+        self.pass.gpu.clone()
+    }
+
+    /// The weights and moments of every matrix, as bits.
+    async fn state_bits(&self) -> Result<Vec<u32>, ComputeError> {
+        let mut bits = Vec::new();
+        for Param { w, m, v, .. } in &self.params {
+            for stored in [w, m, v] {
+                let values = self.pass.gpu.download_stored(stored).await?;
+                bits.extend(values.into_iter().map(f32::to_bits));
+            }
+        }
+        Ok(bits)
+    }
+}
+
+/// The cards of a trainer, as the shared step drives them.
+struct Replicas<'c>(&'c mut [Core]);
+
+impl Cards for Replicas<'_> {
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    fn model_config(&self) -> &GeneratorConfig {
+        self.0[0].model.config()
+    }
+
+    async fn gradients(
+        &mut self,
+        chunks: &[Chunk<'_>],
+        weights: &[f32],
+        scale: f32,
+    ) -> Result<Vec<(f32, Vec<f32>)>, TrainError> {
+        let work = self
+            .0
+            .iter()
+            .zip(chunks)
+            .zip(weights)
+            .map(|((core, chunk), &weight)| {
+                Core::guarded(core.gpu(), core.gradient(chunk, weight * scale))
+            });
+        join_all(work).await.into_iter().collect()
+    }
+
+    async fn read_gradient(&mut self, card: usize) -> Result<Vec<f32>, TrainError> {
+        let core = &self.0[card];
+        Core::guarded(core.gpu(), async {
+            let mut gradient = Vec::with_capacity(core.model.weights().len());
+            for param in &core.params {
+                gradient.extend(core.pass.gpu.download(&param.g).await?);
+            }
+            Ok(gradient)
+        })
+        .await
+    }
+
+    async fn write_gradient(&mut self, sum: &[f32]) -> Result<(), TrainError> {
+        for core in &*self.0 {
+            Core::guarded(core.gpu(), async {
+                let mut rest = sum;
+                for param in &core.params {
+                    let (own, after) = rest
+                        .split_at_checked(param.g.len)
+                        .ok_or_else(|| failed("the gradients differ in size"))?;
+                    core.pass.gpu.write(&param.g, own)?;
+                    rest = after;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn norm(&mut self) -> Result<f32, TrainError> {
+        let core = &self.0[0];
+        Core::guarded(core.gpu(), async { Ok(core.norm().await?) }).await
+    }
+
+    async fn update(&mut self, factor: f32, learning_rate: f32) -> Result<(), TrainError> {
+        let work = self.0.iter_mut().map(|core| {
+            Core::guarded(core.gpu(), async move {
+                Ok(core.update(factor, learning_rate).await?)
+            })
+        });
+        join_all(work).await.into_iter().collect()
+    }
+}
+
 impl WgpuTrainer {
     /// Puts `model` and `optimizer`, the saved state of a run to resume, on
-    /// `device`, with the buffers of the longest chunk.
+    /// each of `cards`, with the buffers of the longest chunk.
     ///
     /// # Errors
-    /// [`TrainError`] if the state has another size, the attention heads are
-    /// wider than 256 or the device cannot hold what training needs; the
-    /// message then says how much that is. Nothing falls back to the CPU.
+    /// [`TrainError`] if no card is given, the state has another size, the
+    /// attention heads are wider than 256 or a device cannot hold what
+    /// training needs; the message then says how much that is. Nothing falls
+    /// back to the CPU.
     pub async fn new(
-        device: &WgpuDevice,
+        cards: &[WgpuDevice],
         model: MusicTransformer,
         optimizer: Option<AdamW>,
     ) -> Result<Self, TrainError> {
-        Self::on(Gpu::new(device), model, optimizer).await
+        Self::on(cards.iter().map(Gpu::new).collect(), model, optimizer).await
     }
 
     pub(crate) async fn on(
-        gpu: Gpu,
+        cards: Vec<Gpu>,
         model: MusicTransformer,
         optimizer: Option<AdamW>,
     ) -> Result<Self, TrainError> {
+        if cards.is_empty() {
+            return Err(failed("no card was chosen"));
+        }
         let optimizer = resumed(optimizer, model.weights().len())?;
         let needed = training_bytes(model.config()).map_err(failed)?;
-        let core = gpu
-            .clone()
-            .guarded(Failure::from, async move {
-                Ok(Core::new(gpu, model, optimizer)?)
-            })
+        let mut cores = Vec::with_capacity(cards.len());
+        // `repeat_n` moves the originals to the last card.
+        let copies = std::iter::repeat_n((model, optimizer), cards.len());
+        for (gpu, (model, optimizer)) in cards.into_iter().zip(copies) {
+            let core = Core::guarded(
+                gpu.clone(),
+                async move { Ok(Core::new(gpu, model, optimizer)?) },
+            )
             .await
-            .map_err(|failure| {
+            .map_err(|error| {
                 failed(format!(
-                    "{}; training this model holds {} MiB on the device",
-                    failure.0,
+                    "{error}; training this model holds {} MiB on each card",
                     needed >> 20
                 ))
             })?;
+            cores.push(core);
+        }
         Ok(Self {
-            core,
+            cores,
+            scale: LossScale::new(false),
             broken: false,
         })
     }
@@ -882,7 +1001,7 @@ impl WgpuTrainer {
     fn whole(&self) -> Result<(), TrainError> {
         if self.broken {
             return Err(TrainError::Other(
-                "an update failed; start again from a checkpoint".to_owned(),
+                "a card failed during an update; start again from a checkpoint".to_owned(),
             ));
         }
         Ok(())
@@ -894,13 +1013,32 @@ impl WgpuTrainer {
     /// [`TrainError`] if it cannot be read from the device.
     pub async fn into_model(mut self) -> Result<MusicTransformer, TrainError> {
         self.snapshot().await?;
-        Ok(self.core.model)
+        self.cores
+            .into_iter()
+            .next()
+            .map(|core| core.model)
+            .ok_or_else(|| failed("no card was chosen"))
+    }
+}
+
+impl Replicated for WgpuTrainer {
+    async fn replicas_match(&mut self) -> Result<bool, TrainError> {
+        let mut first = None;
+        for core in &self.cores {
+            let bits = Core::guarded(core.gpu(), async { Ok(core.state_bits().await?) }).await?;
+            match &first {
+                Some(first) if *first != bits => return Ok(false),
+                Some(_) => {}
+                None => first = Some(bits),
+            }
+        }
+        Ok(true)
     }
 }
 
 impl TrainEngine for WgpuTrainer {
     fn batch(&self) -> usize {
-        1
+        self.cores.len()
     }
 
     async fn step_batch(
@@ -909,42 +1047,26 @@ impl TrainEngine for WgpuTrainer {
         learning_rate: f32,
     ) -> Result<Vec<(f32, Vec<f32>)>, TrainError> {
         self.whole()?;
-        let weights = batch_weights(chunks)?;
-        let ([chunk], [weight]) = (chunks, weights.as_slice()) else {
-            return Err(TrainError::Data("more chunks than devices"));
-        };
-        check_chunk(chunk, self.core.model.config())?;
-        let gpu = self.core.pass.gpu.clone();
-        let (core, broken) = (&mut self.core, &mut self.broken);
-        let outcome = gpu
-            .guarded(Failure::from, async {
-                let (loss, state) = core.gradient(chunk, *weight).await?;
-                let norm = core.norm().await?;
-                let factor =
-                    update_factor([loss].into_iter(), norm, 1.0)?.ok_or(TrainError::Diverged)?;
-                *broken = true;
-                core.update(factor, learning_rate).await?;
-                Ok((loss, state))
-            })
-            .await
-            .map_err(|failure: Failure| failure.0)?;
-        self.broken = false;
-        Ok(vec![outcome])
+        step_cards(
+            &mut Replicas(&mut self.cores),
+            chunks,
+            &mut self.scale,
+            &mut self.broken,
+            learning_rate,
+        )
+        .await
     }
 
     async fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
         self.whole()?;
-        check_chunk(chunk, self.core.model.config())?;
-        let core = &self.core;
-        let gpu = core.pass.gpu.clone();
-        let (loss, state) = gpu
-            .guarded(Failure::from, async {
-                let rows = core.forward(chunk)?;
-                let loss = core.loss(chunk, rows, 1.0, false).await?;
-                Ok((loss, core.state(chunk, rows).await?))
-            })
-            .await
-            .map_err(|failure: Failure| failure.0)?;
+        let core = &self.cores[0];
+        check_chunk(chunk, core.model.config())?;
+        let (loss, state) = Core::guarded(core.gpu(), async {
+            let rows = core.forward(chunk)?;
+            let loss = core.loss(chunk, rows, 1.0, false).await?;
+            Ok((loss, core.state(chunk, rows).await?))
+        })
+        .await?;
         if !loss.is_finite() {
             return Err(TrainError::Diverged);
         }
@@ -953,40 +1075,38 @@ impl TrainEngine for WgpuTrainer {
 
     async fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
         self.whole()?;
-        let gpu = self.core.pass.gpu.clone();
-        let core = &mut self.core;
-        gpu.guarded(Failure::from, async { Ok(core.snapshot().await?) })
-            .await
-            .map_err(|failure: Failure| failure.0)?;
-        Ok((&self.core.model, &self.core.optimizer))
+        let gpu = self.cores[0].gpu();
+        let core = &mut self.cores[0];
+        Core::guarded(gpu, async { Ok(core.snapshot().await?) }).await?;
+        Ok((&self.cores[0].model, &self.cores[0].optimizer))
     }
 
     fn steps(&self) -> u64 {
-        self.core.optimizer.step
+        self.cores[0].optimizer.step
     }
 
     fn config(&self) -> GeneratorConfig {
-        self.core.model.config().clone()
+        self.cores[0].model.config().clone()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use hmmly_ml_audio::check::{
-        CASES, COARSE_TOLERANCE, HALVES, TOLERANCE, compare_training, model,
+        CASES, COARSE_TOLERANCE, HALVES, TOLERANCE, compare_replicas, compare_training, model,
     };
     use hmmly_ml_audio::config::Precision;
     use hmmly_ml_ops::Rng;
     use pollster::block_on;
 
     use super::*;
-    use crate::test_device::gpu;
+    use crate::test_device::{gpu, two_gpus};
 
     #[test]
     fn training_agrees_with_the_cpu() {
         for case in &CASES {
             let model = model(case, Precision::Float32).unwrap();
-            let mut trainer = block_on(WgpuTrainer::on(gpu(), model.clone(), None)).unwrap();
+            let mut trainer = block_on(WgpuTrainer::on(vec![gpu()], model.clone(), None)).unwrap();
             let found = block_on(compare_training(&mut trainer, model, case)).unwrap();
             assert!(found <= TOLERANCE, "{}: {found}", case.name);
         }
@@ -998,8 +1118,8 @@ mod tests {
     fn a_step_split_over_dispatches_agrees_with_the_cpu() {
         let case = &CASES[1];
         let model = model(case, Precision::Float32).unwrap();
-        let mut trainer = block_on(WgpuTrainer::on(gpu(), model.clone(), None)).unwrap();
-        trainer.core.pass.budget = 1 << 14;
+        let mut trainer = block_on(WgpuTrainer::on(vec![gpu()], model.clone(), None)).unwrap();
+        trainer.cores[0].pass.budget = 1 << 14;
         let found = block_on(compare_training(&mut trainer, model, case)).unwrap();
         assert!(found <= TOLERANCE, "{found}");
     }
@@ -1010,8 +1130,8 @@ mod tests {
     fn a_weight_that_is_no_number_stays_one() {
         for (precision, ..) in HALVES {
             let model = model(&CASES[0], precision).unwrap();
-            let mut trainer = block_on(WgpuTrainer::on(gpu(), model, None)).unwrap();
-            block_on(trainer.core.update(1.0, f32::NAN)).unwrap();
+            let mut trainer = block_on(WgpuTrainer::on(vec![gpu()], model, None)).unwrap();
+            block_on(trainer.cores[0].update(1.0, f32::NAN)).unwrap();
             let (found, _) = block_on(trainer.snapshot()).unwrap();
             assert!(found.weights().iter().all(|w| !w.is_finite()));
         }
@@ -1022,7 +1142,8 @@ mod tests {
         for case in &CASES[..2] {
             for (precision, _, name) in HALVES {
                 let model = model(case, precision).unwrap();
-                let mut trainer = block_on(WgpuTrainer::on(gpu(), model.clone(), None)).unwrap();
+                let mut trainer =
+                    block_on(WgpuTrainer::on(vec![gpu()], model.clone(), None)).unwrap();
                 let found = block_on(compare_training(&mut trainer, model, case)).unwrap();
                 assert!(found <= COARSE_TOLERANCE, "{}, {name}: {found}", case.name);
             }
@@ -1041,11 +1162,15 @@ mod tests {
             let count = model.weights().len();
             let mut state = AdamW::new(count).unwrap();
             state.step = 70_000;
-            let mut trainer =
-                block_on(WgpuTrainer::on(gpu(), model.clone(), Some(state.clone()))).unwrap();
+            let mut trainer = block_on(WgpuTrainer::on(
+                vec![gpu()],
+                model.clone(),
+                Some(state.clone()),
+            ))
+            .unwrap();
             let mut rng = Rng::seed_from_u64(7);
             let mut gradient = vec![0.0; count];
-            for param in &trainer.core.params {
+            for param in &trainer.cores[0].params {
                 let part = &mut gradient[param.range.clone()];
                 part.fill_with(|| rng.next_f32() - 0.5);
                 let head_dim = case.hidden / case.heads;
@@ -1054,12 +1179,12 @@ mod tests {
                 } else {
                     part.to_vec()
                 };
-                trainer.core.pass.gpu.write(&param.g, &held).unwrap();
+                trainer.cores[0].pass.gpu.write(&param.g, &held).unwrap();
             }
             let mut weights = model.weights().to_vec();
             state.update(&mut weights, &gradient, 1e-3).unwrap();
             state.round_to(dtype, &mut weights);
-            block_on(trainer.core.update(1.0, 1e-3)).unwrap();
+            block_on(trainer.cores[0].update(1.0, 1e-3)).unwrap();
             let (found, optimizer) = block_on(trainer.snapshot()).unwrap();
             assert_eq!(optimizer.step, 70_001);
             for (name, ours, theirs) in [
@@ -1075,5 +1200,14 @@ mod tests {
                 assert!(differing * 1000 <= count, "{name}: {differing} of {count}");
             }
         }
+    }
+
+    #[test]
+    fn two_cards_train_as_the_cpu_does_and_stay_alike() {
+        let case = &CASES[0];
+        let model = model(case, Precision::Float32).unwrap();
+        let mut trainer = block_on(WgpuTrainer::on(two_gpus(), model.clone(), None)).unwrap();
+        let found = block_on(compare_replicas(&mut trainer, model, case)).unwrap();
+        assert!(found <= TOLERANCE, "{found}");
     }
 }

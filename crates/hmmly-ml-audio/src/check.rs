@@ -16,7 +16,7 @@ use crate::config::{
 use crate::generate::{CpuEngine, Engine, max_history};
 use crate::model::{BOS, Frame};
 use crate::spectral::{self, Frames, Preprocessing};
-use crate::train::{Chunk, CpuTrainer, Example, TrainEngine, TrainError};
+use crate::train::{Chunk, CpuTrainer, Example, Replicated, TrainEngine, TrainError};
 
 /// The largest relative difference a card may show in full precision.
 pub const TOLERANCE: f32 = 1e-3;
@@ -373,6 +373,56 @@ pub async fn compare_training(
         worst = worst.max(difference(&[loss], &[other], 1.0));
         state = Some(next);
     }
+    Ok(worst)
+}
+
+/// The models two replicas are trained with, each with its comparison's name
+/// on one card and across the cards.
+pub const REPLICAS: [(Precision, &str, &str); 2] = [
+    (Precision::Float32, "two replicas", "all cards"),
+    (
+        Precision::Float16,
+        "two replicas, fp16 model",
+        "all cards, fp16 model",
+    ),
+];
+
+/// Three steps on a batch of two different chunks, on `device`'s cards and on
+/// the CPU: losses, states, weights and first moments, and that every card
+/// holds the same. `model` is the one `device` was made with. Differences
+/// between replicas count as infinite.
+///
+/// # Errors
+/// What a trainer fails with.
+pub async fn compare_replicas(
+    device: &mut impl Replicated,
+    model: MusicTransformer,
+    case: &Case,
+) -> Result<f32, Box<dyn std::error::Error>> {
+    let history = max_history(model.config());
+    let mut cpu = CpuTrainer::new(model, None)?;
+    let examples = [example(case.chunk, 0), example(case.chunk, history)];
+    let chunks = [
+        chunk_of(&examples[0], 0, None),
+        chunk_of(&examples[1], history, None),
+    ];
+    let mut worst = 0.0f32;
+    for _ in 0..3 {
+        let reference = cpu.step_batch(&chunks, 1e-4).await?;
+        let other = device.step_batch(&chunks, 1e-4).await?;
+        for ((loss, state), (other_loss, other_state)) in reference.iter().zip(&other) {
+            worst = worst.max(difference(&[*loss], &[*other_loss], 1.0));
+            worst = worst.max(difference(state, other_state, 1.0));
+        }
+        if !device.replicas_match().await? {
+            return Ok(f32::INFINITY);
+        }
+    }
+    let (model, optimizer) = cpu.snapshot().await?;
+    let (other_model, other_optimizer) = device.snapshot().await?;
+    worst = worst.max(difference(model.weights(), other_model.weights(), 1.0));
+    let floor = f32::MIN_POSITIVE;
+    worst = worst.max(difference(&optimizer.first, &other_optimizer.first, floor));
     Ok(worst)
 }
 
