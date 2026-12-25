@@ -8,6 +8,7 @@
 //! Audio decoding, resampling and conventional codecs are `hmmly-media`'s.
 
 pub mod artifact;
+pub mod check;
 pub mod codec;
 pub mod config;
 pub mod generate;
