@@ -669,6 +669,11 @@ pub trait ArtifactStore: Send + Sync {
     /// artifact shares; an unknown id is [`SessionError::NotFound`]. A
     /// reader opened before keeps its content.
     fn delete(&self, id: &ArtifactId) -> Result<()>;
+
+    /// Removes version `version` of exactly artifact `id`, as
+    /// [`ArtifactStore::delete`] removes all of them; a missing one is
+    /// [`SessionError::NotFound`].
+    fn delete_version(&self, id: &ArtifactId, version: u32) -> Result<()>;
 }
 
 /// One stored version of an artifact, as [`ArtifactStore::list`] and
