@@ -21,6 +21,17 @@ use crate::train::{Chunk, CpuTrainer, Example, TrainEngine, TrainError};
 /// The largest relative difference a card may show in full precision.
 pub const TOLERANCE: f32 = 1e-3;
 
+/// The same with a model held in a half format, or with TF32 and half matrix
+/// products, whose factors keep three or four digits.
+pub const COARSE_TOLERANCE: f32 = 3e-2;
+
+/// The half formats a model may be held in, each with the names of its two
+/// comparisons. Every device runs both, whichever it would pick.
+pub const HALVES: [(Precision, &str, &str); 2] = [
+    (Precision::Float16, "fp16 model", "training, fp16 model"),
+    (Precision::Bfloat16, "bf16 model", "training, bf16 model"),
+];
+
 /// The name of the Spectral model's comparison.
 pub const SPECTRAL: &str = "spectral";
 

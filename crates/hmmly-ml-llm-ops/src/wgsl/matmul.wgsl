@@ -17,7 +17,7 @@ struct Params {
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
-@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<u32>;
 @group(0) @binding(3) var<storage, read_write> y: array<f32>;
 
 const TILE: u32 = 64u;
@@ -59,7 +59,8 @@ fn main(
             var wv = 0.0;
             let wr = col_base + i;
             if (wr < p.cols && k < p.inner) {
-                wv = w[wr * p.w_col + k * p.w_inner];
+                let at = wr * p.w_col + k * p.w_inner;
+                wv = stored(w[at / PER_WORD], at);
             }
             tile_w[index] = wv;
         }

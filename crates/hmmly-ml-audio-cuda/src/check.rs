@@ -10,9 +10,9 @@ use hmmly_compute::ComputeDevice;
 use hmmly_compute_cuda::{CudaRuntime, device_count};
 pub use hmmly_ml_audio::check::CaseReport;
 use hmmly_ml_audio::check::{
-    CASES, CODEC, Case, SPECTRAL, TOLERANCE, chunk_of, codec_audio, codec_frames,
-    compare_inference, compare_spectral, compare_training, difference, example, judge, model,
-    one_step,
+    CASES, COARSE_TOLERANCE, CODEC, Case, HALVES, SPECTRAL, TOLERANCE, chunk_of, codec_audio,
+    codec_frames, compare_inference, compare_spectral, compare_training, difference, example,
+    judge, model, one_step,
 };
 use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder};
 use hmmly_ml_audio::config::{FRAME_RATE, Precision};
@@ -132,13 +132,6 @@ const REPLICAS: [(Precision, &str, &str); 2] = [
     ),
 ];
 
-/// The half formats a model may be held in, each with the names of its two
-/// comparisons. Every card runs both, whichever its class would pick.
-const HALVES: [(Precision, &str, &str); 2] = [
-    (Precision::Float16, "fp16 model", "training, fp16 model"),
-    (Precision::Bfloat16, "bf16 model", "training, bf16 model"),
-];
-
 /// The half models to compare and who computes their products: the own
 /// kernels, and cuBLAS in the same format where the card has it.
 fn half_runs(
@@ -154,10 +147,6 @@ fn half_runs(
             .map(move |matmul| (half, matmul))
     })
 }
-
-/// The same with TF32 and half matrix products, whose factors keep three or
-/// four digits.
-const COARSE_TOLERANCE: f32 = 3e-2;
 
 /// The engine on the card against the CPU reference.
 async fn compare(

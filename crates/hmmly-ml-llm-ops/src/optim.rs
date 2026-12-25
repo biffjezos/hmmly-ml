@@ -1,6 +1,8 @@
 //! Gradient clipping and `AdamW` (Loshchilov and Hutter 2019,
 //! arXiv:1711.05101), with the update of `torch.optim.AdamW`.
 
+use std::borrow::Cow;
+
 use hmmly_compute_cpu::{OpError, zeroed_f32};
 
 use crate::number::{DType, round_stochastic, unit};
@@ -44,6 +46,17 @@ pub fn clip_grad_norm(gradient: &mut [f32], max_norm: f32) -> f32 {
         }
     }
     norm
+}
+
+/// The second moment as half storage holds it: its square root, whose range
+/// half formats hold.
+#[must_use]
+pub fn stored_second(dtype: DType, second: &[f32]) -> Cow<'_, [f32]> {
+    if dtype == DType::F32 {
+        Cow::Borrowed(second)
+    } else {
+        Cow::Owned(second.iter().map(|v| v.sqrt()).collect())
+    }
 }
 
 /// The state of `AdamW` with `torch`'s default betas, epsilon and weight

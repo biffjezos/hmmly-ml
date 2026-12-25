@@ -17,5 +17,9 @@ pub(crate) fn gpu() -> Gpu {
         .expect("a Vulkan, Metal or DX12 adapter; on Linux, install mesa-vulkan-drivers");
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
         .expect("a device of the adapter");
-    Gpu { device, queue }
+    Gpu {
+        device,
+        queue,
+        made: std::sync::Arc::default(),
+    }
 }

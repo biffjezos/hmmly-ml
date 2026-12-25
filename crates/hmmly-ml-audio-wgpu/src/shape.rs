@@ -236,6 +236,30 @@ pub(crate) fn attention_dkv(
     two([heads.div_ceil(8), count.div_ceil(4)])
 }
 
+/// The words `[first, first + count)` of a matrix of `len` values, `per_word`
+/// to a word: `words` are the lengths of the buffers of packed values, `g` of
+/// the gradient, and `rows` of the table with one entry per row of `width`.
+pub(crate) fn adamw(
+    words: [usize; 3],
+    [g, rows]: [usize; 2],
+    [len, per_word, width]: [usize; 3],
+    [first, count]: [usize; 2],
+) -> Result<[u32; 2], ComputeError> {
+    if per_word == 0 || width == 0 || len == 0 {
+        return Err(refused("an empty matrix"));
+    }
+    if end(first, count)? > len.div_ceil(per_word) {
+        return Err(refused("words past the end"));
+    }
+    for held in words {
+        holds(held, &[len.div_ceil(per_word)])?;
+    }
+    holds(g, &[len])?;
+    holds(rows, &[len.div_ceil(width)])?;
+    int(len)?;
+    Ok([groups(count)?, 1])
+}
+
 /// Every buffer holds the elements `[first, first + count)`.
 pub(crate) fn elementwise(
     lens: &[usize],
@@ -342,6 +366,16 @@ mod tests {
     fn dq_to_dkv(mut lens: [usize; 7]) -> [usize; 7] {
         lens.swap(4, 5);
         lens
+    }
+
+    #[test]
+    fn an_update_of_an_odd_number_of_halves_is_bounded() {
+        assert!(adamw([3, 3, 3], [5, 1], [5, 2, 5], [0, 3]).is_ok());
+        assert!(adamw([3, 3, 3], [5, 1], [5, 2, 5], [1, 3]).is_err());
+        assert!(adamw([3, 2, 3], [5, 1], [5, 2, 5], [0, 3]).is_err());
+        assert!(adamw([3, 3, 3], [4, 1], [5, 2, 5], [0, 3]).is_err());
+        assert!(adamw([8, 8, 8], [8, 1], [8, 1, 4], [0, 8]).is_err());
+        assert!(adamw([8, 8, 8], [8, 2], [8, 1, 4], [0, 8]).is_ok());
     }
 
     #[test]

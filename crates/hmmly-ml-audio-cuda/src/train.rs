@@ -3,8 +3,6 @@
 //! computed again in its backward pass. The embedding gradient and the memory
 //! state are worked out on the host.
 
-use std::borrow::Cow;
-
 use cudarc::driver::CudaSlice;
 use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_cuda::CudaRuntime;
@@ -15,7 +13,7 @@ use hmmly_ml_audio::train::{
     Chunk, LossScale, TrainEngine, TrainError, batch_weights, check_chunk, counted,
     embedding_gradient, resumed, row_weights, targets, update_factor,
 };
-use hmmly_ml_llm_ops::{AdamW, bias_corrections};
+use hmmly_ml_llm_ops::{AdamW, bias_corrections, stored_second};
 
 use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
@@ -462,7 +460,7 @@ impl<'a, R: Real> Core<'a, R> {
                 runtime.upload(&R::store(dtype, model.weights()))?,
                 runtime.zeros(count)?,
                 runtime.upload(&R::store(dtype, &optimizer.first))?,
-                runtime.upload(&R::store(dtype, &roots(dtype, &optimizer.second)))?,
+                runtime.upload(&R::store(dtype, &stored_second(dtype, &optimizer.second)))?,
                 runtime.zeros(partial_sums(count))?,
             ))
         };
@@ -957,13 +955,4 @@ fn first<'b, 'a, R>(cores: &'b mut [Core<'a, R>]) -> Result<&'b mut Core<'a, R>,
     cores
         .first_mut()
         .ok_or_else(|| TrainError::Other("no card was chosen".to_owned()))
-}
-
-/// The second moment as half storage holds it: its square root.
-fn roots(dtype: DType, second: &[f32]) -> Cow<'_, [f32]> {
-    if dtype == DType::F32 {
-        Cow::Borrowed(second)
-    } else {
-        Cow::Owned(second.iter().map(|v| v.sqrt()).collect())
-    }
 }

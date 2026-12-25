@@ -3,6 +3,29 @@
 //! `main`, and binds its parameters at 0 and its buffers from 1 on. A caller
 //! checks every index before a dispatch, and may split one into several with
 //! the `first` parameter.
+//!
+//! [`MATMUL`]'s `w`, the gains of [`RMS_NORM`] and [`RMS_NORM_BWD`], what
+//! [`LOAD`] reads and what [`ADAMW`] updates are `array<u32>` in the format the
+//! source is completed for by [`with_format`]. The arithmetic is `f32`.
+
+use crate::number::DType;
+
+/// `kernel` reading and rounding its stored values as `dtype`.
+#[must_use]
+pub fn with_format(kernel: &str, dtype: DType) -> String {
+    let format = match dtype {
+        DType::F32 => include_str!("stored_f32.wgsl"),
+        DType::F16 => concat!(
+            include_str!("stored_f16.wgsl"),
+            include_str!("rounding.wgsl")
+        ),
+        DType::Bf16 => concat!(
+            include_str!("stored_bf16.wgsl"),
+            include_str!("rounding.wgsl")
+        ),
+    };
+    format!("{format}{kernel}")
+}
 
 macro_rules! max_head_dim {
     () => {
@@ -76,13 +99,19 @@ pub const ATTENTION_DQ: &str = attention!("attention_dq.wgsl");
 /// Parameters: first key row, count, rows, heads, head width; then queries,
 /// keys, values, the gradient at the output, `stats`, `dk`, `dv`.
 pub const ATTENTION_DKV: &str = attention!("attention_dkv.wgsl");
-/// One [`crate::AdamW`] step with the gradient times `clip`, workgroup 64.
-/// Parameters: first, count, then as `f32` rate, clip, the two bias
-/// corrections, beta1, beta2, epsilon and weight decay; then weights,
-/// gradient, first and second moment.
+/// One [`crate::AdamW`] step with the gradient times `clip` and the rounding of
+/// [`crate::AdamW::round_to`], one word to a thread, workgroup 64. Parameters:
+/// first word, words, place of element 0 in the file's order, row width, then
+/// as `f32` rate, clip, the two bias corrections, beta1, beta2, epsilon and
+/// weight decay, then the step's number and the elements; then weights,
+/// gradient, first and second moment (its square root in a half format) and
+/// the file's row for each row of the buffer.
 pub const ADAMW: &str = include_str!("adamw.wgsl");
 /// `partial[offset + block]`, the sum of squares of the block of `stretch`
 /// elements of `x` that starts at `block * stretch`, one block to a thread,
 /// workgroup 64. Parameters: blocks, stretch, length of `x`, offset; then
 /// `x`, `partial`.
 pub const SQUARES: &str = include_str!("squares.wgsl");
+/// The first stored values widened to `f32`, workgroup 64. Parameters: first,
+/// count; then the stored values, `out`.
+pub const LOAD: &str = include_str!("load.wgsl");
