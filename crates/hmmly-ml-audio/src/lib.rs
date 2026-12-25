@@ -13,6 +13,7 @@ pub mod codec;
 pub mod config;
 pub mod generate;
 mod init;
+pub mod layout;
 pub mod memory;
 pub mod model;
 pub mod spectral;

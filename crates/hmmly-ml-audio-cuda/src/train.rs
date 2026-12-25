@@ -8,20 +8,21 @@ use std::borrow::Cow;
 use cudarc::driver::CudaSlice;
 use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_cuda::CudaRuntime;
-use hmmly_ml_audio::artifact::{ArtifactError, MusicTransformer};
-use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
+use hmmly_ml_audio::artifact::MusicTransformer;
+use hmmly_ml_audio::config::{CODEBOOK_SIZE, GeneratorConfig};
 use hmmly_ml_audio::model::next_state;
 use hmmly_ml_audio::train::{
-    Chunk, LossScale, TrainEngine, TrainError, batch_weights, check_example, counted, update_factor,
+    Chunk, LossScale, TrainEngine, TrainError, batch_weights, check_chunk, counted,
+    embedding_gradient, resumed, row_weights, targets, update_factor,
 };
 use hmmly_ml_llm_ops::{AdamW, bias_corrections};
 
 use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
 use crate::kernels::{In, Kernels, Real, Step, Stored};
-use crate::layout::{BlockRanges, Ranges};
 use crate::precision::{Held, held, storage};
 use crate::shape::partial_sums;
+use hmmly_ml_audio::layout::{BlockRanges, Ranges};
 
 /// The buffers only the backward pass needs, sized like [`Work`]'s.
 struct Back<R> {
@@ -352,25 +353,6 @@ fn device(error: impl std::fmt::Display) -> TrainError {
     TrainError::Other(error.to_string())
 }
 
-/// Refuses a chunk the model or the buffers cannot take; the kernels index
-/// rows of scores by the labels.
-fn check(chunk: &Chunk<'_>, config: &GeneratorConfig, sizes: Sizes) -> Result<(), TrainError> {
-    check_example(chunk.example, config)?;
-    if chunk.history.checked_add(chunk.example.input.len()) != Some(chunk.frames.len())
-        || chunk.frames.len() > sizes.positions - sizes.memory
-    {
-        return Err(TrainError::Data("chunk length"));
-    }
-    if chunk
-        .state
-        .as_ref()
-        .is_some_and(|s| s.len() != sizes.memory * sizes.hidden)
-    {
-        return Err(TrainError::Data("state length"));
-    }
-    Ok(())
-}
-
 impl<'a> CudaTrainer<'a> {
     /// Puts `model` and `optimizer`, the saved state of a run to resume, on
     /// each of `cards`, with the buffers of the longest chunk.
@@ -450,13 +432,7 @@ impl<'a, R: Real> Core<'a, R> {
         dtype: DType,
     ) -> Result<Self, TrainError> {
         let count = model.weights().len();
-        let optimizer = match optimizer {
-            Some(state) if state.first.len() != count || state.second.len() != count => {
-                return Err(ArtifactError::Manifest("optimizer size").into());
-            }
-            Some(state) => state,
-            None => AdamW::new(count)?,
-        };
+        let optimizer = resumed(optimizer, count)?;
         let sizes = Sizes::of(&model).map_err(device)?;
         let rows = sizes.positions.max(sizes.memory);
         let build = || -> Result<_, ComputeError> {
@@ -564,17 +540,10 @@ impl<'a, R: Real> Core<'a, R> {
         if counted == 0 {
             return Ok(0.0);
         }
-        // Each codebook's mean over the counted rows, and their mean.
-        #[expect(clippy::cast_precision_loss, reason = "a chunk's few thousand frames")]
-        let share = 1.0 / (counted * CODEBOOKS) as f32;
         // The gradients are of the chunk's share of the batch's loss, scaled;
         // `update_factor` takes the scale out again.
         let factor = weight * scale;
-        let weights: Vec<f32> = example
-            .mask
-            .iter()
-            .map(|&m| if m { share * factor } else { 0.0 })
-            .collect();
+        let weights = row_weights(example, factor);
         let heads = &mut self.heads;
         self.runtime
             .write(&weights, &mut heads.weights.slice_mut(0..audio))?;
@@ -583,13 +552,7 @@ impl<'a, R: Real> Core<'a, R> {
         let scores = audio * CODEBOOK_SIZE;
         let mut loss = 0.0;
         for (book, range) in self.ranges.heads.iter().enumerate() {
-            // A row that does not count may hold any label.
-            let targets: Vec<f32> = example
-                .labels
-                .iter()
-                .zip(&example.mask)
-                .map(|(label, &m)| if m { f32::from(label[book]) } else { 0.0 })
-                .collect();
+            let targets = targets(example, book);
             self.runtime
                 .write(&targets, &mut heads.targets.slice_mut(0..audio))?;
             let head = self.weights.slice(range.clone());
@@ -678,18 +641,7 @@ impl<'a, R: Real> Core<'a, R> {
             dtype,
             self.runtime.read(&self.pass.back.dy.slice(tokens..wide))?,
         );
-        let mut tables = vec![0.0; self.ranges.embeddings.len()];
-        for (frame, row) in chunk.frames.iter().zip(dx.chunks_exact(hidden)) {
-            for (book, &id) in frame.iter().enumerate() {
-                let id = usize::from(id);
-                if id < CODEBOOK_SIZE {
-                    let to = &mut tables[(book * CODEBOOK_SIZE + id) * hidden..][..hidden];
-                    for (to, &from) in to.iter_mut().zip(row) {
-                        *to += from;
-                    }
-                }
-            }
-        }
+        let tables = embedding_gradient(&chunk.frames, &dx, hidden);
         self.runtime.write(
             &R::store(dtype, &tables),
             &mut self.gradient.slice_mut(self.ranges.embeddings.clone()),
@@ -839,7 +791,7 @@ fn step_on<R: Real>(
         return Err(TrainError::Data("more chunks than cards"));
     }
     for (core, chunk) in cores.iter().zip(chunks) {
-        check(chunk, core.model.config(), core.pass.sizes)?;
+        check_chunk(chunk, core.model.config())?;
     }
     scale.step(|scale| {
         let outcomes = on_each(&mut cores[..chunks.len()], |index, core| {
@@ -911,7 +863,7 @@ fn same_state<R: Real>(cores: &[Core<'_, R>]) -> Result<bool, TrainError> {
 
 impl<R: Real> Core<'_, R> {
     async fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
-        check(chunk, self.model.config(), self.pass.sizes)?;
+        check_chunk(chunk, self.model.config())?;
         let rows = self.forward(chunk).map_err(device)?;
         let weight = if counted(chunk) > 0 { 1.0 } else { 0.0 };
         let loss = self.loss(chunk, rows, weight, 1.0, false).map_err(device)?;

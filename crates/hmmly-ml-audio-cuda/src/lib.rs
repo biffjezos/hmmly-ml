@@ -23,7 +23,6 @@ mod codec_kernels;
 mod engine;
 mod forward;
 mod kernels;
-mod layout;
 mod precision;
 mod shape;
 mod spectral;

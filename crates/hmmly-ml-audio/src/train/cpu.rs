@@ -2,11 +2,11 @@
 
 use hmmly_ml_llm_ops::{AdamW, grad_norm};
 
-use crate::artifact::{ArtifactError, MusicTransformer};
+use crate::artifact::MusicTransformer;
 use crate::config::GeneratorConfig;
 
 use super::backward::{Outcome, Sequence, run};
-use super::{Chunk, LossScale, TrainEngine, TrainError, batch_weights, update_factor};
+use super::{Chunk, LossScale, TrainEngine, TrainError, batch_weights, resumed, update_factor};
 
 /// A model being trained on the CPU.
 #[derive(Debug)]
@@ -23,13 +23,7 @@ impl CpuTrainer {
     /// [`TrainError`] if the state has another size or memory is short.
     pub fn new(model: MusicTransformer, optimizer: Option<AdamW>) -> Result<Self, TrainError> {
         let count = model.weights().len();
-        let optimizer = match optimizer {
-            Some(state) if state.first.len() != count || state.second.len() != count => {
-                return Err(ArtifactError::Manifest("optimizer size").into());
-            }
-            Some(state) => state,
-            None => AdamW::new(count)?,
-        };
+        let optimizer = resumed(optimizer, count)?;
         Ok(Self {
             gradient: hmmly_compute_cpu::zeroed_f32(count)?,
             model,

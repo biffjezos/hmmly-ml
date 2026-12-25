@@ -3,13 +3,12 @@
 //! the same name indexes. Lengths count `f32` values.
 
 use hmmly_compute::ComputeError;
+use hmmly_ml_llm_ops::wgsl::MAX_HEAD_DIM;
 
 /// Threads of one workgroup, as the kernels declare.
 const BLOCK: usize = 64;
 /// Most workgroups one dispatch may have in a WebGPU default device.
 const MAX_GROUPS: usize = 65_535;
-/// Widest attention head the kernel holds.
-const MAX_HEAD_DIM: usize = 256;
 
 fn refused(why: &str) -> ComputeError {
     ComputeError::Unsupported(format!("dispatch refused: {why}"))
@@ -168,12 +167,72 @@ pub(crate) fn attention(
     let rows = end(first, count)?;
     let seen = end(past, rows)?;
     if head_dim == 0 || head_dim > MAX_HEAD_DIM {
-        return Err(refused("attention heads wider than 256"));
+        return Err(refused("attention heads too wide"));
     }
     holds(q, &[rows, heads, head_dim])?;
     holds(keys, &[seen, heads, head_dim])?;
     holds(values, &[seen, heads, head_dim])?;
     holds(out, &[rows, heads, head_dim])?;
+    two([heads.div_ceil(8), count.div_ceil(4)])
+}
+
+/// `dy`, `x`, `dx` and `per_row` are `[rows, dim]`, `gain` is `[dim]`.
+pub(crate) fn rms_norm_bwd(
+    [dy, x, gain, dx, per_row]: [usize; 5],
+    [first, count]: [usize; 2],
+    dim: usize,
+) -> Result<[u32; 2], ComputeError> {
+    let rows = end(first, count)?;
+    holds(dy, &[rows, dim])?;
+    holds(per_row, &[rows, dim])?;
+    rms_norm([x, gain, dx], [first, count], dim)
+}
+
+/// `logits` and `d_logits` are `[rows, vocab]`, the rest `[rows]`.
+pub(crate) fn cross_entropy(
+    [logits, targets, weights, d_logits, losses]: [usize; 5],
+    [first, count]: [usize; 2],
+    vocab: usize,
+) -> Result<[u32; 2], ComputeError> {
+    let rows = end(first, count)?;
+    holds(logits, &[rows, vocab])?;
+    holds(d_logits, &[rows, vocab])?;
+    elementwise(&[targets, weights, losses], [first, count])
+}
+
+/// The query rows `[first, first + count)`: `q`, `keys`, `values`, `out`,
+/// `d_out` and `dq` are `[rows, heads, head_dim]`, `stats` is
+/// `[rows, heads, 3]`.
+pub(crate) fn attention_dq(
+    [q, keys, values, out, d_out, stats, dq]: [usize; 7],
+    [first, count]: [usize; 2],
+    [heads, head_dim]: [usize; 2],
+) -> Result<[u32; 2], ComputeError> {
+    let rows = end(first, count)?;
+    holds(d_out, &[rows, heads, head_dim])?;
+    holds(dq, &[rows, heads, head_dim])?;
+    holds(stats, &[rows, heads, 3])?;
+    attention([q, keys, values, out], [first, count], 0, [heads, head_dim])
+}
+
+/// The key rows `[first, first + count)` of `rows`: every buffer but `stats`,
+/// `[rows, heads, 3]`, is `[rows, heads, head_dim]`.
+pub(crate) fn attention_dkv(
+    [q, keys, values, d_out, stats, dk, dv]: [usize; 7],
+    [first, count]: [usize; 2],
+    rows: usize,
+    [heads, head_dim]: [usize; 2],
+) -> Result<[u32; 2], ComputeError> {
+    if end(first, count)? > rows {
+        return Err(refused("key rows past the end"));
+    }
+    if head_dim == 0 || head_dim > MAX_HEAD_DIM {
+        return Err(refused("attention heads too wide"));
+    }
+    for len in [q, keys, values, d_out, dk, dv] {
+        holds(len, &[rows, heads, head_dim])?;
+    }
+    holds(stats, &[rows, heads, 3])?;
     two([heads.div_ceil(8), count.div_ceil(4)])
 }
 
@@ -249,6 +308,40 @@ mod tests {
         assert!(attention([600, 600, 600, 600], [0, 1], 0, [2, 300]).is_err());
         assert!(elementwise(&[4, 4], [2, 2]).is_ok());
         assert!(elementwise(&[4, 3], [2, 2]).is_err());
+    }
+
+    #[test]
+    fn every_training_kernel_refuses_a_short_buffer() {
+        assert!(rms_norm_bwd([8, 8, 4, 8, 8], [0, 2], 4).is_ok());
+        for short in 0..5 {
+            let mut lens = [8, 8, 4, 8, 8];
+            lens[short] -= 1;
+            assert!(rms_norm_bwd(lens, [0, 2], 4).is_err());
+        }
+        assert!(cross_entropy([6, 2, 2, 6, 2], [0, 2], 3).is_ok());
+        for short in 0..5 {
+            let mut lens = [6, 2, 2, 6, 2];
+            lens[short] -= 1;
+            assert!(cross_entropy(lens, [0, 2], 3).is_err());
+        }
+        let dq = [16, 16, 16, 16, 16, 12, 16];
+        assert!(attention_dq(dq, [0, 2], [2, 4]).is_ok());
+        assert!(attention_dkv(dq_to_dkv(dq), [0, 2], 2, [2, 4]).is_ok());
+        assert!(attention_dkv(dq_to_dkv(dq), [1, 2], 2, [2, 4]).is_err());
+        for short in 0..7 {
+            let mut lens = dq;
+            lens[short] -= 1;
+            assert!(attention_dq(lens, [0, 2], [2, 4]).is_err());
+            let mut lens = dq_to_dkv(dq);
+            lens[short] -= 1;
+            assert!(attention_dkv(lens, [0, 2], 2, [2, 4]).is_err());
+        }
+    }
+
+    /// The same lengths, with `stats` where the other function takes it.
+    fn dq_to_dkv(mut lens: [usize; 7]) -> [usize; 7] {
+        lens.swap(4, 5);
+        lens
     }
 
     #[test]

@@ -1,0 +1,945 @@
+//! Training the music Transformer on a wgpu device: the CPU trainer's loss
+//! and gradient, kernel for kernel. Only the blocks' inputs are kept; each
+//! block's activations are computed again in its backward pass. The embedding
+//! gradient and the memory state are worked out on the host. The model is
+//! trained in `f32`; a model stored in another precision is refused.
+
+use std::ops::Range;
+
+use hmmly_compute::ComputeError;
+use hmmly_compute_wgpu::WgpuDevice;
+use hmmly_ml_audio::artifact::MusicTransformer;
+use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig, Precision};
+use hmmly_ml_audio::layout::{BlockRanges, Ranges};
+use hmmly_ml_audio::memory::training_bytes;
+use hmmly_ml_audio::model::{EPS, deinterleave, interleave, next_state};
+use hmmly_ml_audio::train::{
+    Chunk, TrainEngine, TrainError, batch_weights, check_chunk, embedding_gradient, resumed,
+    row_weights, targets, update_factor,
+};
+use hmmly_ml_llm_ops::{
+    ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY, AdamW, bias_corrections, wgsl,
+};
+
+use crate::gpu::{self, ELEMENTS_PER_DISPATCH, Gpu, Values, padded, params, pieces, words};
+use crate::shape;
+use crate::transformer::{Cache, Pass, Sizes, Weights};
+
+/// Elements one partial sum of squares covers.
+const STRETCH: usize = 4096;
+
+struct Kernels {
+    rms_norm_bwd: wgpu::ComputePipeline,
+    sum_rows: wgpu::ComputePipeline,
+    swiglu_bwd: wgpu::ComputePipeline,
+    cross_entropy: wgpu::ComputePipeline,
+    attention_dq: wgpu::ComputePipeline,
+    attention_dkv: wgpu::ComputePipeline,
+    adamw: wgpu::ComputePipeline,
+    squares: wgpu::ComputePipeline,
+}
+
+impl Kernels {
+    fn new(gpu: &Gpu) -> Self {
+        let build = |source| gpu::pipeline(&gpu.device, source, "main");
+        Self {
+            rms_norm_bwd: build(wgsl::RMS_NORM_BWD),
+            sum_rows: build(wgsl::SUM_ROWS),
+            swiglu_bwd: build(wgsl::SWIGLU_BWD),
+            cross_entropy: build(wgsl::CROSS_ENTROPY),
+            attention_dq: build(wgsl::ATTENTION_DQ),
+            attention_dkv: build(wgsl::ATTENTION_DKV),
+            adamw: build(wgsl::ADAMW),
+            squares: build(wgsl::SQUARES),
+        }
+    }
+}
+
+/// One matrix of the model on the device with its gradient and moments.
+struct Param {
+    /// Its place in the file's order.
+    range: Range<usize>,
+    /// Whether its rows are held reordered, as queries and keys are.
+    paired: bool,
+    w: Values,
+    g: Values,
+    m: Values,
+    v: Values,
+}
+
+/// The buffers only the backward pass needs, for the longest pass.
+struct Back {
+    /// The gradient at a block's output, then at its input.
+    dy: Values,
+    /// The rows after the attention of the block being worked on.
+    x1: Values,
+    /// The gradient at those rows.
+    dx1: Values,
+    d_attended: Values,
+    dq: Values,
+    dk: Values,
+    dv: Values,
+    d_n: Values,
+    /// A product about to be added, or a kernel's per-row part.
+    term: Values,
+    d_gated: Values,
+    d_gate: Values,
+    d_up: Values,
+    /// What [`wgsl::ATTENTION_DQ`] leaves for the keys and values.
+    stats: Values,
+}
+
+impl Back {
+    fn new(gpu: &Gpu, sizes: Sizes) -> Result<Self, ComputeError> {
+        let wide = || gpu.zeros(sizes.rows * sizes.hidden);
+        let deep = || gpu.zeros(sizes.rows * sizes.ffn);
+        Ok(Self {
+            dy: wide()?,
+            x1: wide()?,
+            dx1: wide()?,
+            d_attended: wide()?,
+            dq: wide()?,
+            dk: wide()?,
+            dv: wide()?,
+            d_n: wide()?,
+            term: wide()?,
+            d_gated: deep()?,
+            d_gate: deep()?,
+            d_up: deep()?,
+            stats: gpu.zeros(sizes.rows * sizes.heads * 3)?,
+        })
+    }
+}
+
+/// What the output heads are computed with, for the longest chunk.
+struct Heads {
+    /// The last block's rows of the frames to predict.
+    outputs: Values,
+    /// The gradient at them.
+    d_outputs: Values,
+    term: Values,
+    logits: Values,
+    d_logits: Values,
+    targets: Values,
+    weights: Values,
+    losses: Values,
+}
+
+impl Heads {
+    fn new(gpu: &Gpu, sizes: Sizes, frames: usize) -> Result<Self, ComputeError> {
+        Ok(Self {
+            outputs: gpu.zeros(frames * sizes.hidden)?,
+            d_outputs: gpu.zeros(frames * sizes.hidden)?,
+            term: gpu.zeros(frames * sizes.hidden)?,
+            logits: gpu.zeros(frames * CODEBOOK_SIZE)?,
+            d_logits: gpu.zeros(frames * CODEBOOK_SIZE)?,
+            targets: gpu.zeros(frames)?,
+            weights: gpu.zeros(frames)?,
+            losses: gpu.zeros(frames)?,
+        })
+    }
+}
+
+/// Why the device did not do what was asked.
+fn failed(error: impl std::fmt::Display) -> TrainError {
+    TrainError::Other(error.to_string())
+}
+
+/// What `guarded` needs: a training error from a device error.
+struct Failure(TrainError);
+
+impl From<ComputeError> for Failure {
+    fn from(error: ComputeError) -> Self {
+        Self(failed(error))
+    }
+}
+
+impl From<TrainError> for Failure {
+    fn from(error: TrainError) -> Self {
+        Self(error)
+    }
+}
+
+/// The model, its optimizer and the buffers of a step on the device.
+struct Core {
+    pass: Pass,
+    kernels: Kernels,
+    /// The embeddings are current after every step, the rest after a snapshot.
+    model: MusicTransformer,
+    /// The step count is current, the moments after a snapshot.
+    optimizer: AdamW,
+    /// Every matrix of the model.
+    params: Vec<Param>,
+    /// The weights and gradients of the blocks and the memory block.
+    blocks: Vec<[Weights; 2]>,
+    memory_block: [Weights; 2],
+    /// The index of the first head in `params`; the bank follows the blocks.
+    heads_at: usize,
+    bank_at: usize,
+    /// Keys and values of the block being worked on.
+    cache: Cache,
+    /// The input of each block.
+    inputs: Vec<Values>,
+    back: Back,
+    heads: Heads,
+    /// Partial sums of the squared gradient.
+    sums: Values,
+}
+
+/// Uploads the matrix at `range` with its gradient and moments.
+fn param(
+    gpu: &Gpu,
+    model: &MusicTransformer,
+    optimizer: &AdamW,
+    range: Range<usize>,
+    w: Values,
+    g: Values,
+    paired: bool,
+) -> Result<Param, ComputeError> {
+    let config = model.config();
+    let head_dim = config.hidden_size / config.attention_heads;
+    let upload = |from: &[f32]| {
+        let part = &from[range.clone()];
+        if paired {
+            gpu.upload(&interleave(part, head_dim, config.hidden_size))
+        } else {
+            gpu.upload(part)
+        }
+    };
+    let (m, v) = (upload(&optimizer.first)?, upload(&optimizer.second)?);
+    Ok(Param {
+        range,
+        paired,
+        w,
+        g,
+        m,
+        v,
+    })
+}
+
+/// The ranges of a block's matrices, in the order of [`Weights::fields`].
+fn fields(r: &BlockRanges) -> [&Range<usize>; 9] {
+    [
+        &r.q, &r.k, &r.v, &r.o, &r.gate, &r.up, &r.down, &r.norm1, &r.norm2,
+    ]
+}
+
+impl Core {
+    fn new(gpu: Gpu, model: MusicTransformer, optimizer: AdamW) -> Result<Self, ComputeError> {
+        let pass = Pass::new(gpu, model.config())?;
+        let (sizes, gpu) = (pass.sizes, &pass.gpu);
+        let config = model.config();
+        let ranges = Ranges::new(config);
+        let layout = model.layout();
+        let mut params = Vec::new();
+        let mut add = |range: &Range<usize>, w: Values, g: Values, paired| {
+            params.push(param(gpu, &model, &optimizer, range.clone(), w, g, paired)?);
+            Ok::<_, ComputeError>(())
+        };
+        let zeros = |range: &Range<usize>| gpu.zeros(range.len());
+        add(
+            &ranges.embeddings,
+            gpu.upload(layout.embeddings)?,
+            zeros(&ranges.embeddings)?,
+            false,
+        )?;
+        let heads_at = 1;
+        for (range, head) in ranges
+            .heads
+            .iter()
+            .zip(layout.heads.chunks_exact(CODEBOOK_SIZE * sizes.hidden))
+        {
+            add(range, gpu.upload(head)?, zeros(range)?, false)?;
+        }
+        let mut block = |weights, r: &BlockRanges| -> Result<[Weights; 2], ComputeError> {
+            let w = Weights::new(gpu, weights, sizes)?;
+            let g = Weights::zeros(gpu, sizes)?;
+            for (index, ((range, w), g)) in fields(r)
+                .into_iter()
+                .zip(w.fields())
+                .zip(g.fields())
+                .enumerate()
+            {
+                add(range, w.clone(), g.clone(), index < 2)?;
+            }
+            Ok([w, g])
+        };
+        let blocks = layout
+            .blocks
+            .iter()
+            .zip(&ranges.blocks)
+            .map(|(weights, r)| block(weights, r))
+            .collect::<Result<Vec<_>, _>>()?;
+        let memory_block = block(&layout.memory_block, &ranges.memory_block)?;
+        let bank_at = params.len();
+        let range = &ranges.memory_bank;
+        params.push(param(
+            gpu,
+            &model,
+            &optimizer,
+            range.clone(),
+            gpu.upload(layout.memory_bank)?,
+            gpu.zeros(range.len())?,
+            false,
+        )?);
+        let partials = params.iter().map(|p| p.w.len.div_ceil(STRETCH)).sum();
+        let frames = sizes.positions - config.memory_tokens;
+        Ok(Self {
+            kernels: Kernels::new(gpu),
+            params,
+            blocks,
+            memory_block,
+            heads_at,
+            bank_at,
+            cache: Cache::new(gpu, sizes.rows * sizes.hidden)?,
+            inputs: (0..config.layers)
+                .map(|_| gpu.zeros(sizes.rows * sizes.hidden))
+                .collect::<Result<_, _>>()?,
+            back: Back::new(gpu, sizes)?,
+            heads: Heads::new(gpu, sizes, frames)?,
+            sums: gpu.zeros(partials)?,
+            optimizer,
+            model,
+            pass,
+        })
+    }
+
+    /// Runs the chunk to the outputs of the last block, in `work.x`. Returns
+    /// the number of rows.
+    fn forward(&self, chunk: &Chunk<'_>) -> Result<usize, ComputeError> {
+        let Sizes { hidden, .. } = self.pass.sizes;
+        let memory = self.model.config().memory_tokens;
+        let tokens = memory * hidden;
+        let (gpu, x) = (&self.pass.gpu, &self.pass.work.x);
+        let mut frames = Vec::new();
+        self.model.embed(&mut frames, &chunk.frames);
+        let rows = memory + chunk.frames.len();
+        if let Some(state) = chunk.state.as_deref() {
+            gpu.write(x, state)?;
+            self.pass
+                .block(&self.memory_block[0], &self.cache, memory, 0)?;
+        } else {
+            gpu.copy(&self.params[self.bank_at].w, x, 0, tokens)?;
+        }
+        gpu.write_at(x, tokens, &frames)?;
+        for ([w, _], input) in self.blocks.iter().zip(&self.inputs) {
+            gpu.copy(x, input, 0, rows * hidden)?;
+            self.pass.block(w, &self.cache, rows, 0)?;
+        }
+        Ok(rows)
+    }
+
+    /// The loss of the chunk's outputs. With `learn`, also leaves the gradient
+    /// at all `rows` outputs in `back.dy` and writes the heads' gradients.
+    async fn loss(
+        &self,
+        chunk: &Chunk<'_>,
+        rows: usize,
+        factor: f32,
+        learn: bool,
+    ) -> Result<f32, ComputeError> {
+        let Sizes { hidden, .. } = self.pass.sizes;
+        let (gpu, h) = (&self.pass.gpu, &self.heads);
+        let example = chunk.example;
+        let audio = example.labels.len();
+        let start = (rows - audio) * hidden;
+        gpu.write(&h.weights, &row_weights(example, factor))?;
+        gpu.copy_range((&self.pass.work.x, start), (&h.outputs, 0), audio * hidden)?;
+        if learn {
+            gpu.clear(&h.d_outputs);
+        }
+        let mut loss = 0.0;
+        for book in 0..CODEBOOKS {
+            let head = &self.params[self.heads_at + book];
+            gpu.write(&h.targets, &targets(example, book))?;
+            let forward = [audio, hidden, CODEBOOK_SIZE];
+            self.pass.matmul(&h.outputs, &head.w, &h.logits, forward)?;
+            self.cross_entropy(audio)?;
+            loss += gpu
+                .download_first(&h.losses, audio)
+                .await?
+                .iter()
+                .sum::<f32>();
+            if !learn {
+                continue;
+            }
+            let back = [CODEBOOK_SIZE, audio, hidden];
+            self.gradient_of(&h.d_logits, &h.outputs, &head.g, back)?;
+            let back = [audio, CODEBOOK_SIZE, hidden];
+            self.input_gradient(&h.d_logits, &head.w, &h.term, back)?;
+            self.pass.add(&h.d_outputs, &h.term, audio * hidden)?;
+        }
+        if learn {
+            gpu.clear(&self.back.dy);
+            gpu.copy(&h.d_outputs, &self.back.dy, start, audio * hidden)?;
+        }
+        Ok(if factor > 0.0 { loss / factor } else { 0.0 })
+    }
+
+    fn cross_entropy(&self, rows: usize) -> Result<(), ComputeError> {
+        let h = &self.heads;
+        for [first, count] in pieces(rows, 3 * CODEBOOK_SIZE, ELEMENTS_PER_DISPATCH) {
+            let lens = [
+                h.logits.len,
+                h.targets.len,
+                h.weights.len,
+                h.d_logits.len,
+                h.losses.len,
+            ];
+            let groups = shape::cross_entropy(lens, [first, count], CODEBOOK_SIZE)?;
+            let p = padded(words(&[first, count, CODEBOOK_SIZE])?);
+            let storage = [
+                (1, &h.logits),
+                (2, &h.targets),
+                (3, &h.weights),
+                (4, &h.d_logits),
+                (5, &h.losses),
+            ];
+            self.pass
+                .gpu
+                .dispatch(&self.kernels.cross_entropy, &p, &storage, groups);
+        }
+        Ok(())
+    }
+
+    /// The gradient `[out, ins]` of a layer's matrix: from the gradient
+    /// `dy[rows, out]` at its output and its input `x[rows, ins]`.
+    fn gradient_of(
+        &self,
+        dy: &Values,
+        x: &Values,
+        gradient: &Values,
+        [out, rows, ins]: [usize; 3],
+    ) -> Result<(), ComputeError> {
+        let pass = &self.pass;
+        pass.gpu.product(
+            &pass.kernels.matmul,
+            pass.budget,
+            [dy, x, gradient],
+            [out, rows, ins],
+            [true, true],
+        )
+    }
+
+    /// The gradient `dx[rows, ins]` at a layer's input: `dy[rows, out]` times
+    /// its matrix `w[out, ins]`.
+    fn input_gradient(
+        &self,
+        dy: &Values,
+        w: &Values,
+        dx: &Values,
+        [rows, out, ins]: [usize; 3],
+    ) -> Result<(), ComputeError> {
+        let pass = &self.pass;
+        pass.gpu.product(
+            &pass.kernels.matmul,
+            pass.budget,
+            [dy, w, dx],
+            [rows, out, ins],
+            [false, true],
+        )
+    }
+
+    fn rms_norm_bwd(
+        &self,
+        x: &Values,
+        gain: &Values,
+        dx: &Values,
+        rows: usize,
+    ) -> Result<(), ComputeError> {
+        let (dy, per_row) = (&self.back.d_n, &self.back.term);
+        let dim = self.pass.sizes.hidden;
+        for [first, count] in pieces(rows, dim, ELEMENTS_PER_DISPATCH) {
+            let lens = [dy.len, x.len, gain.len, dx.len, per_row.len];
+            let groups = shape::rms_norm_bwd(lens, [first, count], dim)?;
+            let p = params(&[first, count, dim], EPS)?;
+            let storage = [(1, dy), (2, x), (3, gain), (4, dx), (5, per_row)];
+            self.pass
+                .gpu
+                .dispatch(&self.kernels.rms_norm_bwd, &p, &storage, groups);
+        }
+        Ok(())
+    }
+
+    /// The gain's gradient: the sum over rows of what
+    /// [`Self::rms_norm_bwd`] left in `back.term`.
+    fn gain_gradient(&self, gradient: &Values, rows: usize) -> Result<(), ComputeError> {
+        let (x, cols) = (&self.back.term, self.pass.sizes.hidden);
+        let needs: [(usize, &[usize]); 2] = [(x.len, &[rows, cols]), (gradient.len, &[cols])];
+        let groups = shape::grid(&needs, [cols, 1])?;
+        let p = padded(words(&[rows, cols])?);
+        let storage = [(1, x), (2, gradient)];
+        self.pass
+            .gpu
+            .dispatch(&self.kernels.sum_rows, &p, &storage, groups);
+        Ok(())
+    }
+
+    fn swiglu_bwd(&self, len: usize) -> Result<(), ComputeError> {
+        let (b, s) = (&self.back, &self.pass.work);
+        for [first, count] in pieces(len, 1, ELEMENTS_PER_DISPATCH) {
+            let lens = [
+                b.d_gated.len,
+                s.gate.len,
+                s.up.len,
+                b.d_gate.len,
+                b.d_up.len,
+            ];
+            let groups = shape::elementwise(&lens, [first, count])?;
+            let p = padded(words(&[first, count])?);
+            let storage = [
+                (1, &b.d_gated),
+                (2, &s.gate),
+                (3, &s.up),
+                (4, &b.d_gate),
+                (5, &b.d_up),
+            ];
+            self.pass
+                .gpu
+                .dispatch(&self.kernels.swiglu_bwd, &p, &storage, groups);
+        }
+        Ok(())
+    }
+
+    /// The gradients at the queries, keys and values from `back.d_attended`,
+    /// in `back.dq`, `back.dk` and `back.dv`.
+    fn attention_bwd(&self, rows: usize) -> Result<(), ComputeError> {
+        let Sizes { hidden, heads, .. } = self.pass.sizes;
+        let head_dim = hidden / heads;
+        let (back, work, cache) = (&self.back, &self.pass.work, &self.cache);
+        let (q, out, d_out) = (&work.queries, &work.attended, &back.d_attended);
+        let cost = hidden.saturating_mul(4 * rows);
+        for [first, count] in pieces(rows, cost, self.pass.budget) {
+            let lens = [
+                q.len,
+                cache.keys.len,
+                cache.values.len,
+                out.len,
+                d_out.len,
+                back.stats.len,
+                back.dq.len,
+            ];
+            let groups = shape::attention_dq(lens, [first, count], [heads, head_dim])?;
+            let p = padded(words(&[first, count, heads, head_dim])?);
+            let storage = [
+                (1, q),
+                (2, &cache.keys),
+                (3, &cache.values),
+                (4, out),
+                (5, d_out),
+                (6, &back.stats),
+                (7, &back.dq),
+            ];
+            self.pass
+                .gpu
+                .dispatch(&self.kernels.attention_dq, &p, &storage, groups);
+        }
+        for [first, count] in pieces(rows, cost, self.pass.budget) {
+            let lens = [
+                q.len,
+                cache.keys.len,
+                cache.values.len,
+                d_out.len,
+                back.stats.len,
+                back.dk.len,
+                back.dv.len,
+            ];
+            let groups = shape::attention_dkv(lens, [first, count], rows, [heads, head_dim])?;
+            let p = padded(words(&[first, count, rows, heads, head_dim])?);
+            let storage = [
+                (1, q),
+                (2, &cache.keys),
+                (3, &cache.values),
+                (4, d_out),
+                (5, &back.stats),
+                (6, &back.dk),
+                (7, &back.dv),
+            ];
+            self.pass
+                .gpu
+                .dispatch(&self.kernels.attention_dkv, &p, &storage, groups);
+        }
+        Ok(())
+    }
+
+    /// Takes the gradient at the output of the block just run from `back.dy`,
+    /// leaves the gradient at its `input` there and writes the gradients of
+    /// its matrices to `g`.
+    fn backward_block(
+        &self,
+        [w, g]: &[Weights; 2],
+        input: &Values,
+        rows: usize,
+    ) -> Result<(), ComputeError> {
+        let Sizes { hidden, ffn, .. } = self.pass.sizes;
+        let (gpu, b, s) = (&self.pass.gpu, &self.back, &self.pass.work);
+        let (wide, deep) = (rows * hidden, rows * ffn);
+        let square = [rows, hidden, hidden];
+        let own = [hidden, rows, hidden];
+
+        // The feed-forward, from `dy` to `dx1`.
+        self.gradient_of(&b.dy, &s.gated, &g.down, [hidden, rows, ffn])?;
+        self.input_gradient(&b.dy, &w.down, &b.d_gated, [rows, hidden, ffn])?;
+        self.swiglu_bwd(deep)?;
+        self.gradient_of(&b.d_gate, &s.normed2, &g.gate, [ffn, rows, hidden])?;
+        self.gradient_of(&b.d_up, &s.normed2, &g.up, [ffn, rows, hidden])?;
+        self.input_gradient(&b.d_gate, &w.gate, &b.d_n, [rows, ffn, hidden])?;
+        self.input_gradient(&b.d_up, &w.up, &b.term, [rows, ffn, hidden])?;
+        self.pass.add(&b.d_n, &b.term, wide)?;
+        self.rms_norm_bwd(&b.x1, &w.norm2, &b.dx1, rows)?;
+        self.gain_gradient(&g.norm2, rows)?;
+        self.pass.add(&b.dx1, &b.dy, wide)?;
+
+        // The attention, from `dx1` to `dy`.
+        self.gradient_of(&b.dx1, &s.attended, &g.o, own)?;
+        self.input_gradient(&b.dx1, &w.o, &b.d_attended, square)?;
+        self.attention_bwd(rows)?;
+        self.pass.rotate(&b.dq, rows, 0, true)?;
+        self.pass.rotate(&b.dk, rows, 0, true)?;
+        self.gradient_of(&b.dv, &s.normed, &g.v, own)?;
+        self.gradient_of(&b.dq, &s.normed, &g.q, own)?;
+        self.gradient_of(&b.dk, &s.normed, &g.k, own)?;
+        self.input_gradient(&b.dv, &w.v, &b.d_n, square)?;
+        for (from, matrix) in [(&b.dq, &w.q), (&b.dk, &w.k)] {
+            self.input_gradient(from, matrix, &b.term, square)?;
+            self.pass.add(&b.d_n, &b.term, wide)?;
+        }
+        self.rms_norm_bwd(input, &w.norm1, &b.dy, rows)?;
+        self.gain_gradient(&g.norm1, rows)?;
+        gpu.copy(&b.dx1, &b.term, 0, wide)?;
+        self.pass.add(&b.dy, &b.term, wide)
+    }
+
+    /// Fills the gradients from the one at the last block's outputs, in
+    /// `back.dy`.
+    async fn backward(&self, chunk: &Chunk<'_>, rows: usize) -> Result<(), ComputeError> {
+        let Sizes { hidden, .. } = self.pass.sizes;
+        let memory = self.model.config().memory_tokens;
+        let (tokens, wide) = (memory * hidden, rows * hidden);
+        let (gpu, x) = (&self.pass.gpu, &self.pass.work.x);
+        for (weights, input) in self.blocks.iter().zip(&self.inputs).rev() {
+            // Run the block again for its activations.
+            gpu.copy(input, x, 0, wide)?;
+            self.pass.attend(&weights[0], &self.cache, rows, 0)?;
+            gpu.copy(x, &self.back.x1, 0, wide)?;
+            self.pass.feed_forward(&weights[0], rows)?;
+            self.backward_block(weights, input, rows)?;
+        }
+
+        // The frames' rows go to the embedding tables.
+        let dy = gpu.download_first(&self.back.dy, wide).await?;
+        let tables = embedding_gradient(&chunk.frames, &dy[tokens..], hidden);
+        gpu.write(&self.params[0].g, &tables)?;
+
+        // The memory rows go to the bank, or through the update block.
+        let Some(state) = chunk.state.as_deref() else {
+            return gpu.copy(&self.back.dy, &self.params[self.bank_at].g, 0, tokens);
+        };
+        let input = gpu.upload(state)?;
+        gpu.copy(&input, x, 0, tokens)?;
+        self.pass
+            .attend(&self.memory_block[0], &self.cache, memory, 0)?;
+        gpu.copy(x, &self.back.x1, 0, tokens)?;
+        self.pass.feed_forward(&self.memory_block[0], memory)?;
+        self.backward_block(&self.memory_block, &input, memory)
+    }
+
+    /// The next state: from the memory outputs and the chunk's but the first,
+    /// which is the start token's.
+    async fn state(&self, chunk: &Chunk<'_>, rows: usize) -> Result<Vec<f32>, Failure> {
+        let Sizes { hidden, .. } = self.pass.sizes;
+        let memory = self.model.config().memory_tokens;
+        let first = (rows - chunk.example.labels.len() + 1) * hidden;
+        let mut outputs = self
+            .pass
+            .gpu
+            .download_first(&self.pass.work.x, rows * hidden)
+            .await?;
+        let frames = outputs.split_off(first);
+        outputs.truncate(memory * hidden);
+        next_state(outputs, &frames, hidden).map_err(|error| Failure(error.into()))
+    }
+
+    /// Fills the gradients with the chunk's and returns its loss and next
+    /// state.
+    async fn gradient(&self, chunk: &Chunk<'_>, weight: f32) -> Result<(f32, Vec<f32>), Failure> {
+        for param in &self.params {
+            self.pass.gpu.clear(&param.g);
+        }
+        let rows = self.forward(chunk)?;
+        let loss = self.loss(chunk, rows, weight, true).await?;
+        let state = self.state(chunk, rows).await?;
+        self.backward(chunk, rows).await?;
+        Ok((loss, state))
+    }
+
+    /// The norm of the gradients.
+    async fn norm(&self) -> Result<f32, ComputeError> {
+        let gpu = &self.pass.gpu;
+        let mut offset = 0;
+        for param in &self.params {
+            let len = param.g.len;
+            let blocks = len.div_ceil(STRETCH);
+            let needs: [(usize, &[usize]); 2] =
+                [(param.g.len, &[len]), (self.sums.len, &[offset + blocks])];
+            let groups = shape::grid(&needs, [blocks, 1])?;
+            let p = padded(words(&[blocks, STRETCH, len, offset])?);
+            let storage = [(1, &param.g), (2, &self.sums)];
+            gpu.dispatch(&self.kernels.squares, &p, &storage, groups);
+            offset += blocks;
+        }
+        let sums = gpu.download(&self.sums).await?;
+        let squares: f64 = sums.iter().map(|&v| f64::from(v)).sum();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a norm in the gradient's type"
+        )]
+        let norm = squares.sqrt() as f32;
+        Ok(norm)
+    }
+
+    /// Updates the weights with the gradients times `factor`.
+    async fn update(&mut self, factor: f32, learning_rate: f32) -> Result<(), ComputeError> {
+        let step = self.optimizer.step.saturating_add(1);
+        let [correct1, correct2] = bias_corrections(step);
+        let floats = [
+            learning_rate,
+            factor,
+            correct1,
+            correct2,
+            ADAM_BETA1,
+            ADAM_BETA2,
+            ADAM_EPS,
+            ADAM_WEIGHT_DECAY,
+        ];
+        let gpu = &self.pass.gpu;
+        for param in &self.params {
+            let Param { w, g, m, v, .. } = param;
+            for [first, count] in pieces(w.len, 1, ELEMENTS_PER_DISPATCH) {
+                let groups = shape::elementwise(&[w.len, g.len, m.len, v.len], [first, count])?;
+                let mut p = words(&[first, count])?;
+                p.extend(floats.iter().flat_map(|f| f.to_le_bytes()));
+                let storage = [(1, w), (2, g), (3, m), (4, v)];
+                gpu.dispatch(&self.kernels.adamw, &padded(p), &storage, groups);
+            }
+        }
+        self.optimizer.step = step;
+        let embeddings = &self.params[0];
+        let current = gpu.download(&embeddings.w).await?;
+        self.model.weights_mut()[embeddings.range.clone()].copy_from_slice(&current);
+        Ok(())
+    }
+
+    async fn snapshot(&mut self) -> Result<(), ComputeError> {
+        let config = self.model.config();
+        let (width, head_dim) = (
+            config.hidden_size,
+            config.hidden_size / config.attention_heads,
+        );
+        let gpu = &self.pass.gpu;
+        for param in &self.params {
+            let read = async |from: &Values| {
+                let values = gpu.download(from).await?;
+                Ok::<_, ComputeError>(if param.paired {
+                    deinterleave(&values, head_dim, width)
+                } else {
+                    values
+                })
+            };
+            let range = param.range.clone();
+            let (w, m, v) = (
+                read(&param.w).await?,
+                read(&param.m).await?,
+                read(&param.v).await?,
+            );
+            self.model.weights_mut()[range.clone()].copy_from_slice(&w);
+            self.optimizer.first[range.clone()].copy_from_slice(&m);
+            self.optimizer.second[range].copy_from_slice(&v);
+        }
+        Ok(())
+    }
+}
+
+/// A model being trained on a wgpu device.
+pub struct WgpuTrainer {
+    core: Core,
+    /// Set while the weights are updated, and left set if that failed.
+    broken: bool,
+}
+
+impl WgpuTrainer {
+    /// Puts `model` and `optimizer`, the saved state of a run to resume, on
+    /// `device`, with the buffers of the longest chunk.
+    ///
+    /// # Errors
+    /// [`TrainError`] if the model is not stored in `f32`, the state has
+    /// another size, the attention heads are wider than 256 or the device
+    /// cannot hold what training needs; the message then says about how much
+    /// that is. Nothing falls back to the CPU.
+    pub async fn new(
+        device: &WgpuDevice,
+        model: MusicTransformer,
+        optimizer: Option<AdamW>,
+    ) -> Result<Self, TrainError> {
+        Self::on(Gpu::new(device), model, optimizer).await
+    }
+
+    pub(crate) async fn on(
+        gpu: Gpu,
+        model: MusicTransformer,
+        optimizer: Option<AdamW>,
+    ) -> Result<Self, TrainError> {
+        if model.config().precision != Precision::Float32 {
+            return Err(TrainError::Other(
+                "training on this backend supports only fp32 models".to_owned(),
+            ));
+        }
+        let optimizer = resumed(optimizer, model.weights().len())?;
+        let needed = training_bytes(model.config()).map_err(failed)?;
+        let core = gpu
+            .clone()
+            .guarded(Failure::from, async move {
+                Ok(Core::new(gpu, model, optimizer)?)
+            })
+            .await
+            .map_err(|failure| {
+                failed(format!(
+                    "{}; training this model needs about {} MiB",
+                    failure.0,
+                    needed >> 20
+                ))
+            })?;
+        Ok(Self {
+            core,
+            broken: false,
+        })
+    }
+
+    fn whole(&self) -> Result<(), TrainError> {
+        if self.broken {
+            return Err(TrainError::Other(
+                "an update failed; start again from a checkpoint".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The trained model.
+    ///
+    /// # Errors
+    /// [`TrainError`] if it cannot be read from the device.
+    pub async fn into_model(mut self) -> Result<MusicTransformer, TrainError> {
+        self.snapshot().await?;
+        Ok(self.core.model)
+    }
+}
+
+impl TrainEngine for WgpuTrainer {
+    fn batch(&self) -> usize {
+        1
+    }
+
+    async fn step_batch(
+        &mut self,
+        chunks: &[Chunk<'_>],
+        learning_rate: f32,
+    ) -> Result<Vec<(f32, Vec<f32>)>, TrainError> {
+        self.whole()?;
+        let weights = batch_weights(chunks)?;
+        let ([chunk], [weight]) = (chunks, weights.as_slice()) else {
+            return Err(TrainError::Data("more chunks than devices"));
+        };
+        check_chunk(chunk, self.core.model.config())?;
+        let gpu = self.core.pass.gpu.clone();
+        let (core, broken) = (&mut self.core, &mut self.broken);
+        let outcome = gpu
+            .guarded(Failure::from, async {
+                let (loss, state) = core.gradient(chunk, *weight).await?;
+                let norm = core.norm().await?;
+                let factor =
+                    update_factor([loss].into_iter(), norm, 1.0)?.ok_or(TrainError::Diverged)?;
+                *broken = true;
+                core.update(factor, learning_rate).await?;
+                Ok((loss, state))
+            })
+            .await
+            .map_err(|failure: Failure| failure.0)?;
+        self.broken = false;
+        Ok(vec![outcome])
+    }
+
+    async fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
+        self.whole()?;
+        check_chunk(chunk, self.core.model.config())?;
+        let core = &self.core;
+        let gpu = core.pass.gpu.clone();
+        let (loss, state) = gpu
+            .guarded(Failure::from, async {
+                let rows = core.forward(chunk)?;
+                let loss = core.loss(chunk, rows, 1.0, false).await?;
+                Ok((loss, core.state(chunk, rows).await?))
+            })
+            .await
+            .map_err(|failure: Failure| failure.0)?;
+        if !loss.is_finite() {
+            return Err(TrainError::Diverged);
+        }
+        Ok((loss, state))
+    }
+
+    async fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
+        self.whole()?;
+        let gpu = self.core.pass.gpu.clone();
+        let core = &mut self.core;
+        gpu.guarded(Failure::from, async { Ok(core.snapshot().await?) })
+            .await
+            .map_err(|failure: Failure| failure.0)?;
+        Ok((&self.core.model, &self.core.optimizer))
+    }
+
+    fn steps(&self) -> u64 {
+        self.core.optimizer.step
+    }
+
+    fn config(&self) -> GeneratorConfig {
+        self.core.model.config().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hmmly_ml_audio::check::{CASES, TOLERANCE, compare_training, model};
+    use pollster::block_on;
+
+    use super::*;
+    use crate::test_device::gpu;
+
+    #[test]
+    fn training_agrees_with_the_cpu() {
+        for case in &CASES {
+            let model = model(case, Precision::Float32).unwrap();
+            let mut trainer = block_on(WgpuTrainer::on(gpu(), model.clone(), None)).unwrap();
+            let found = block_on(compare_training(&mut trainer, model, case)).unwrap();
+            assert!(found <= TOLERANCE, "{}: {found}", case.name);
+        }
+    }
+
+    /// A budget so small that every product and attention takes several
+    /// dispatches.
+    #[test]
+    fn a_step_split_over_dispatches_agrees_with_the_cpu() {
+        let case = &CASES[1];
+        let model = model(case, Precision::Float32).unwrap();
+        let mut trainer = block_on(WgpuTrainer::on(gpu(), model.clone(), None)).unwrap();
+        trainer.core.pass.budget = 1 << 14;
+        let found = block_on(compare_training(&mut trainer, model, case)).unwrap();
+        assert!(found <= TOLERANCE, "{found}");
+    }
+
+    #[test]
+    fn a_half_precision_model_is_refused() {
+        let model = model(&CASES[0], Precision::Float16).unwrap();
+        let refused = block_on(WgpuTrainer::on(gpu(), model, None));
+        assert!(matches!(refused, Err(TrainError::Other(why)) if why.contains("fp32")));
+    }
+}

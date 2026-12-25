@@ -364,18 +364,7 @@ pub(crate) fn rotate_back(
 ) -> Result<Vec<f32>, ForwardError> {
     let rows = gradient.len() / (heads * head_dim);
     rope_apply_at(&mut gradient, rows, heads, head_dim, ROPE_THETA, 0, true)?;
-    let half = head_dim / 2;
-    let mut out = gradient.clone();
-    for (to, from) in out
-        .chunks_exact_mut(head_dim)
-        .zip(gradient.chunks_exact(head_dim))
-    {
-        for (i, pair) in from.chunks_exact(2).enumerate() {
-            to[i] = pair[0];
-            to[half + i] = pair[1];
-        }
-    }
-    Ok(out)
+    Ok(deinterleave(&gradient, head_dim, 1))
 }
 
 /// Appends `from` to `to`, refusing instead of aborting when memory is short.
@@ -421,6 +410,19 @@ pub fn interleave(x: &[f32], head_dim: usize, width: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Puts what [`interleave`] reordered back.
+#[must_use]
+pub fn deinterleave(x: &[f32], head_dim: usize, width: usize) -> Vec<f32> {
+    let pick = |head: &[f32], side: usize| -> Vec<f32> {
+        head.chunks_exact(2 * width)
+            .flat_map(|pair| pair[side * width..][..width].iter().copied())
+            .collect()
+    };
+    x.chunks_exact(head_dim * width)
+        .flat_map(|head| [pick(head, 0), pick(head, 1)].concat())
+        .collect()
+}
+
 /// A chunk's next state: the memory outputs plus the mean of the frame
 /// outputs, each token scaled to unit root mean square.
 ///
@@ -462,6 +464,14 @@ mod tests {
     use crate::test_support::tiny;
 
     const FRAMES: [Frame; 4] = [[BOS; 4], [1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]];
+
+    #[test]
+    fn deinterleave_puts_back_what_interleave_reordered() {
+        let values: Vec<f32> = (0u8..24).map(f32::from).collect();
+        let paired = interleave(&values, 4, 3);
+        assert!(!same(&paired, &values));
+        assert!(same(&deinterleave(&paired, 4, 3), &values));
+    }
 
     /// Equal up to rounding: Miri varies `sin`, `exp` and the like in their
     /// last bits from call to call.

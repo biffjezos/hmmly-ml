@@ -6,7 +6,7 @@
 use hmmly_compute::ComputeError;
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_audio::artifact::MusicTransformer;
-use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS};
+use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
 use hmmly_ml_audio::generate::{Engine, GenerateError, chunk_positions};
 use hmmly_ml_audio::model::{Block, EPS, Frame, ROPE_THETA, interleave};
 use hmmly_ml_llm_ops::{rope_apply_at, wgsl};
@@ -14,8 +14,8 @@ use hmmly_ml_llm_ops::{rope_apply_at, wgsl};
 use crate::gpu::{self, ELEMENTS_PER_DISPATCH, Gpu, Values, WORK_PER_DISPATCH, params, pieces};
 use crate::shape;
 
-struct Kernels {
-    matmul: wgpu::ComputePipeline,
+pub(crate) struct Kernels {
+    pub(crate) matmul: wgpu::ComputePipeline,
     rms_norm: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
     attention: wgpu::ComputePipeline,
@@ -39,20 +39,53 @@ impl Kernels {
 
 /// One block's weights on the device, each matrix in its own buffer, so that
 /// none is larger than it must be.
-struct Weights {
-    q: Values,
-    k: Values,
-    v: Values,
-    o: Values,
-    gate: Values,
-    up: Values,
-    down: Values,
-    norm1: Values,
-    norm2: Values,
+pub(crate) struct Weights {
+    pub(crate) q: Values,
+    pub(crate) k: Values,
+    pub(crate) v: Values,
+    pub(crate) o: Values,
+    pub(crate) gate: Values,
+    pub(crate) up: Values,
+    pub(crate) down: Values,
+    pub(crate) norm1: Values,
+    pub(crate) norm2: Values,
 }
 
 impl Weights {
-    fn new(gpu: &Gpu, block: &Block<'_>, sizes: Sizes) -> Result<Self, ComputeError> {
+    /// The matrices in the order of the file; the first two hold their rows
+    /// reordered.
+    pub(crate) fn fields(&self) -> [&Values; 9] {
+        [
+            &self.q,
+            &self.k,
+            &self.v,
+            &self.o,
+            &self.gate,
+            &self.up,
+            &self.down,
+            &self.norm1,
+            &self.norm2,
+        ]
+    }
+
+    /// Buffers of zeros of the same sizes, for gradients.
+    pub(crate) fn zeros(gpu: &Gpu, sizes: Sizes) -> Result<Self, ComputeError> {
+        let Sizes { hidden, ffn, .. } = sizes;
+        let square = || gpu.zeros(hidden * hidden);
+        Ok(Self {
+            q: square()?,
+            k: square()?,
+            v: square()?,
+            o: square()?,
+            gate: gpu.zeros(ffn * hidden)?,
+            up: gpu.zeros(ffn * hidden)?,
+            down: gpu.zeros(hidden * ffn)?,
+            norm1: gpu.zeros(hidden)?,
+            norm2: gpu.zeros(hidden)?,
+        })
+    }
+
+    pub(crate) fn new(gpu: &Gpu, block: &Block<'_>, sizes: Sizes) -> Result<Self, ComputeError> {
         let head_dim = sizes.hidden / sizes.heads;
         let paired = |matrix| gpu.upload(&interleave(matrix, head_dim, sizes.hidden));
         // The matrices' rows are reordered, so that the queries and keys come
@@ -72,32 +105,89 @@ impl Weights {
 }
 
 #[derive(Clone, Copy)]
-struct Sizes {
-    hidden: usize,
-    ffn: usize,
-    heads: usize,
-    positions: usize,
+pub(crate) struct Sizes {
+    pub(crate) hidden: usize,
+    pub(crate) ffn: usize,
+    pub(crate) heads: usize,
+    pub(crate) positions: usize,
+    /// Rows of the longest pass, over the frames or over the memory tokens.
+    pub(crate) rows: usize,
+}
+
+impl Sizes {
+    pub(crate) fn of(config: &GeneratorConfig) -> Self {
+        let positions = chunk_positions(config);
+        Self {
+            hidden: config.hidden_size,
+            ffn: config.feed_forward_size,
+            heads: config.attention_heads,
+            positions,
+            rows: positions.max(config.memory_tokens),
+        }
+    }
 }
 
 /// Keys and values of one block since the chunk started.
-struct Cache {
-    keys: Values,
-    values: Values,
+pub(crate) struct Cache {
+    pub(crate) keys: Values,
+    pub(crate) values: Values,
+}
+
+impl Cache {
+    pub(crate) fn new(gpu: &Gpu, len: usize) -> Result<Self, ComputeError> {
+        Ok(Self {
+            keys: gpu.zeros(len)?,
+            values: gpu.zeros(len)?,
+        })
+    }
 }
 
 /// The rows of a pass and what a block computes from them on the way, sized
 /// for the longest pass.
-struct Work {
-    x: Values,
-    normed: Values,
-    queries: Values,
+pub(crate) struct Work {
+    pub(crate) x: Values,
+    /// The normed rows before the attention.
+    pub(crate) normed: Values,
+    /// The normed rows before the feed-forward.
+    pub(crate) normed2: Values,
+    pub(crate) queries: Values,
     /// New keys or values before they join the cache.
     fresh: Values,
-    attended: Values,
+    pub(crate) attended: Values,
     out: Values,
-    gate: Values,
-    up: Values,
-    gated: Values,
+    pub(crate) gate: Values,
+    pub(crate) up: Values,
+    pub(crate) gated: Values,
+}
+
+impl Work {
+    fn new(gpu: &Gpu, sizes: Sizes) -> Result<Self, ComputeError> {
+        let (wide, deep) = (sizes.rows * sizes.hidden, sizes.rows * sizes.ffn);
+        Ok(Self {
+            x: gpu.zeros(wide)?,
+            normed: gpu.zeros(wide)?,
+            normed2: gpu.zeros(wide)?,
+            queries: gpu.zeros(wide)?,
+            fresh: gpu.zeros(wide)?,
+            attended: gpu.zeros(wide)?,
+            out: gpu.zeros(wide)?,
+            gate: gpu.zeros(deep)?,
+            up: gpu.zeros(deep)?,
+            gated: gpu.zeros(deep)?,
+        })
+    }
+}
+
+/// What a forward pass through the blocks runs with.
+pub(crate) struct Pass {
+    pub(crate) gpu: Gpu,
+    pub(crate) kernels: Kernels,
+    pub(crate) sizes: Sizes,
+    /// Cosine and sine of every position and pair of a head.
+    turns: Values,
+    pub(crate) work: Work,
+    /// Multiplications of one dispatch.
+    pub(crate) budget: usize,
 }
 
 /// Why the device did not do what was asked.
@@ -114,89 +204,25 @@ impl From<ComputeError> for Failure {
     }
 }
 
-/// The parts of a model on the device.
-struct Core {
-    gpu: Gpu,
-    kernels: Kernels,
-    sizes: Sizes,
-    blocks: Vec<Weights>,
-    memory_block: Weights,
-    heads: Vec<Values>,
-    /// Cosine and sine of every position and pair of a head.
-    turns: Values,
-    caches: Vec<Cache>,
-    memory_cache: Cache,
-    work: Work,
-    row: Values,
-    scores: Values,
-    /// Positions in the caches.
-    past: usize,
-    /// Multiplications of one dispatch.
-    budget: usize,
-}
-
-impl Core {
-    fn new(gpu: Gpu, model: &MusicTransformer) -> Result<Self, ComputeError> {
-        let config = model.config();
-        let sizes = Sizes {
-            hidden: config.hidden_size,
-            ffn: config.feed_forward_size,
-            heads: config.attention_heads,
-            positions: chunk_positions(config),
-        };
-        let layout = model.layout();
-        let cache = |positions: usize| -> Result<Cache, ComputeError> {
-            Ok(Cache {
-                keys: gpu.zeros(positions * sizes.hidden)?,
-                values: gpu.zeros(positions * sizes.hidden)?,
-            })
-        };
-        let rows = sizes.positions.max(config.memory_tokens);
-        let (wide, deep) = (rows * sizes.hidden, rows * sizes.ffn);
+impl Pass {
+    pub(crate) fn new(gpu: Gpu, config: &GeneratorConfig) -> Result<Self, ComputeError> {
+        let sizes = Sizes::of(config);
         let head_dim = sizes.hidden / sizes.heads;
         // The reference's own rotation of (1, 0) pairs.
-        let mut turns = [1.0, 0.0].repeat(rows * head_dim / 2);
-        rope_apply_at(&mut turns, rows, 1, head_dim, ROPE_THETA, 0, false)
+        let mut turns = [1.0, 0.0].repeat(sizes.rows * head_dim / 2);
+        rope_apply_at(&mut turns, sizes.rows, 1, head_dim, ROPE_THETA, 0, false)
             .map_err(|error| ComputeError::Unsupported(error.to_string()))?;
         Ok(Self {
             kernels: Kernels::new(&gpu),
             sizes,
-            blocks: layout
-                .blocks
-                .iter()
-                .map(|block| Weights::new(&gpu, block, sizes))
-                .collect::<Result<_, _>>()?,
-            memory_block: Weights::new(&gpu, &layout.memory_block, sizes)?,
-            heads: layout
-                .heads
-                .chunks_exact(CODEBOOK_SIZE * sizes.hidden)
-                .map(|head| gpu.upload(head))
-                .collect::<Result<_, _>>()?,
             turns: gpu.upload(&turns)?,
-            caches: (0..config.layers)
-                .map(|_| cache(sizes.positions))
-                .collect::<Result<_, _>>()?,
-            memory_cache: cache(config.memory_tokens)?,
-            work: Work {
-                x: gpu.zeros(wide)?,
-                normed: gpu.zeros(wide)?,
-                queries: gpu.zeros(wide)?,
-                fresh: gpu.zeros(wide)?,
-                attended: gpu.zeros(wide)?,
-                out: gpu.zeros(wide)?,
-                gate: gpu.zeros(deep)?,
-                up: gpu.zeros(deep)?,
-                gated: gpu.zeros(deep)?,
-            },
-            row: gpu.zeros(sizes.hidden)?,
-            scores: gpu.zeros(CODEBOOK_SIZE)?,
-            past: 0,
+            work: Work::new(&gpu, sizes)?,
             budget: WORK_PER_DISPATCH,
             gpu,
         })
     }
 
-    fn matmul(
+    pub(crate) fn matmul(
         &self,
         x: &Values,
         w: &Values,
@@ -217,12 +243,18 @@ impl Core {
         Ok(())
     }
 
-    fn rotate(&self, x: &Values, rows: usize, past: usize) -> Result<(), ComputeError> {
+    pub(crate) fn rotate(
+        &self,
+        x: &Values,
+        rows: usize,
+        past: usize,
+        inverse: bool,
+    ) -> Result<(), ComputeError> {
         let Sizes { hidden, heads, .. } = self.sizes;
         let head_dim = hidden / heads;
         let turns = &self.turns;
         let groups = shape::rope([x.len, turns.len], [0, rows], [heads, head_dim], past)?;
-        let p = params(&[0, rows, heads, head_dim, past, 0], 0.0)?;
+        let p = params(&[0, rows, heads, head_dim, past, usize::from(inverse)], 0.0)?;
         self.gpu
             .dispatch(&self.kernels.rope, &p, &[(1, x), (2, turns)], groups);
         Ok(())
@@ -245,7 +277,7 @@ impl Core {
         Ok(())
     }
 
-    fn add(&self, x: &Values, y: &Values, len: usize) -> Result<(), ComputeError> {
+    pub(crate) fn add(&self, x: &Values, y: &Values, len: usize) -> Result<(), ComputeError> {
         self.gpu.add(&self.kernels.add, x, y, len)
     }
 
@@ -265,68 +297,138 @@ impl Core {
 
     /// One block over the `rows` rows of `x`, which come after `past`
     /// positions in `cache`, which gains their keys and values.
-    fn block(
+    pub(crate) fn block(
         &self,
         w: &Weights,
         cache: &Cache,
         rows: usize,
         past: usize,
     ) -> Result<(), ComputeError> {
-        let Sizes { hidden, ffn, .. } = self.sizes;
+        self.attend(w, cache, rows, past)?;
+        self.feed_forward(w, rows)
+    }
+
+    /// The first half of [`Self::block`]: `x` plus the attention.
+    pub(crate) fn attend(
+        &self,
+        w: &Weights,
+        cache: &Cache,
+        rows: usize,
+        past: usize,
+    ) -> Result<(), ComputeError> {
+        let hidden = self.sizes.hidden;
         let s = &self.work;
         let square = [rows, hidden, hidden];
         let (wide, at) = (rows * hidden, past * hidden);
 
         self.norm(&s.x, &w.norm1, &s.normed, rows)?;
         self.matmul(&s.normed, &w.q, &s.queries, square)?;
-        self.rotate(&s.queries, rows, past)?;
+        self.rotate(&s.queries, rows, past, false)?;
         self.matmul(&s.normed, &w.k, &s.fresh, square)?;
-        self.rotate(&s.fresh, rows, past)?;
+        self.rotate(&s.fresh, rows, past, false)?;
         self.gpu.copy(&s.fresh, &cache.keys, at, wide)?;
         self.matmul(&s.normed, &w.v, &s.fresh, square)?;
         self.gpu.copy(&s.fresh, &cache.values, at, wide)?;
         self.attention(cache, rows, past)?;
         self.matmul(&s.attended, &w.o, &s.out, square)?;
-        self.add(&s.x, &s.out, wide)?;
-
-        self.norm(&s.x, &w.norm2, &s.normed, rows)?;
-        self.matmul(&s.normed, &w.gate, &s.gate, [rows, hidden, ffn])?;
-        self.matmul(&s.normed, &w.up, &s.up, [rows, hidden, ffn])?;
-        self.swiglu(rows * ffn)?;
-        self.matmul(&s.gated, &w.down, &s.out, [rows, ffn, hidden])?;
         self.add(&s.x, &s.out, wide)
     }
 
+    /// The second half of [`Self::block`]: `x` plus the feed-forward.
+    pub(crate) fn feed_forward(&self, w: &Weights, rows: usize) -> Result<(), ComputeError> {
+        let Sizes { hidden, ffn, .. } = self.sizes;
+        let s = &self.work;
+        self.norm(&s.x, &w.norm2, &s.normed2, rows)?;
+        self.matmul(&s.normed2, &w.gate, &s.gate, [rows, hidden, ffn])?;
+        self.matmul(&s.normed2, &w.up, &s.up, [rows, hidden, ffn])?;
+        self.swiglu(rows * ffn)?;
+        self.matmul(&s.gated, &w.down, &s.out, [rows, ffn, hidden])?;
+        self.add(&s.x, &s.out, rows * hidden)
+    }
+}
+
+/// The parts of a model on the device.
+struct Core {
+    pass: Pass,
+    blocks: Vec<Weights>,
+    memory_block: Weights,
+    heads: Vec<Values>,
+    caches: Vec<Cache>,
+    memory_cache: Cache,
+    row: Values,
+    scores: Values,
+    /// Positions in the caches.
+    past: usize,
+}
+
+impl Core {
+    fn new(gpu: Gpu, model: &MusicTransformer) -> Result<Self, ComputeError> {
+        let config = model.config();
+        let pass = Pass::new(gpu, config)?;
+        let (sizes, gpu) = (pass.sizes, &pass.gpu);
+        let layout = model.layout();
+        Ok(Self {
+            blocks: layout
+                .blocks
+                .iter()
+                .map(|block| Weights::new(gpu, block, sizes))
+                .collect::<Result<_, _>>()?,
+            memory_block: Weights::new(gpu, &layout.memory_block, sizes)?,
+            heads: layout
+                .heads
+                .chunks_exact(CODEBOOK_SIZE * sizes.hidden)
+                .map(|head| gpu.upload(head))
+                .collect::<Result<_, _>>()?,
+            caches: (0..config.layers)
+                .map(|_| Cache::new(gpu, sizes.positions * sizes.hidden))
+                .collect::<Result<_, _>>()?,
+            memory_cache: Cache::new(gpu, config.memory_tokens * sizes.hidden)?,
+            row: gpu.zeros(sizes.hidden)?,
+            scores: gpu.zeros(CODEBOOK_SIZE)?,
+            past: 0,
+            pass,
+        })
+    }
+
     async fn memory_tokens(&self, state: &[f32]) -> Result<Vec<f32>, Failure> {
-        self.gpu.write(&self.work.x, state)?;
-        let rows = state.len() / self.sizes.hidden;
-        self.block(&self.memory_block, &self.memory_cache, rows, 0)?;
-        Ok(self.gpu.download_first(&self.work.x, state.len()).await?)
+        self.pass.gpu.write(&self.pass.work.x, state)?;
+        let rows = state.len() / self.pass.sizes.hidden;
+        self.pass
+            .block(&self.memory_block, &self.memory_cache, rows, 0)?;
+        Ok(self
+            .pass
+            .gpu
+            .download_first(&self.pass.work.x, state.len())
+            .await?)
     }
 
     /// Runs `input` through all blocks after the cached positions and returns
     /// the output rows.
     async fn run(&mut self, input: &[f32]) -> Result<Vec<f32>, Failure> {
-        let rows = input.len() / self.sizes.hidden;
-        if rows == 0 || rows > self.sizes.positions - self.past {
+        let rows = input.len() / self.pass.sizes.hidden;
+        if rows == 0 || rows > self.pass.sizes.positions - self.past {
             return Err(Failure(GenerateError::Engine("the chunk is full".into())));
         }
-        self.gpu.write(&self.work.x, input)?;
+        self.pass.gpu.write(&self.pass.work.x, input)?;
         for (weights, cache) in self.blocks.iter().zip(&self.caches) {
-            self.block(weights, cache, rows, self.past)?;
+            self.pass.block(weights, cache, rows, self.past)?;
         }
-        let out = self.gpu.download_first(&self.work.x, input.len()).await?;
+        let out = self
+            .pass
+            .gpu
+            .download_first(&self.pass.work.x, input.len())
+            .await?;
         self.past += rows;
         Ok(out)
     }
 
     async fn logits(&self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], Failure> {
-        self.gpu.write(&self.row, row)?;
+        self.pass.gpu.write(&self.row, row)?;
         let mut logits: [Vec<f32>; CODEBOOKS] = Default::default();
         for (head, out) in self.heads.iter().zip(&mut logits) {
-            let shape = [1, self.sizes.hidden, CODEBOOK_SIZE];
-            self.matmul(&self.row, head, &self.scores, shape)?;
-            *out = self.gpu.download(&self.scores).await?;
+            let shape = [1, self.pass.sizes.hidden, CODEBOOK_SIZE];
+            self.pass.matmul(&self.row, head, &self.scores, shape)?;
+            *out = self.pass.gpu.download(&self.scores).await?;
         }
         Ok(logits)
     }
@@ -374,7 +476,7 @@ impl Engine for WgpuEngine<'_> {
     ) -> Result<Vec<f32>, GenerateError> {
         let core = &mut self.core;
         let model = self.model;
-        let gpu = core.gpu.clone();
+        let gpu = core.pass.gpu.clone();
         gpu.guarded(Failure::from, async {
             let layout = model.layout();
             let mut input = match state {
@@ -398,17 +500,17 @@ impl Engine for WgpuEngine<'_> {
     async fn step(&mut self, frame: Frame) -> Result<Vec<f32>, GenerateError> {
         let mut input = Vec::new();
         self.model.embed(&mut input, &[frame]);
-        let gpu = self.core.gpu.clone();
+        let gpu = self.core.pass.gpu.clone();
         gpu.guarded(Failure::from, self.core.run(&input))
             .await
             .map_err(|failure| failure.0)
     }
 
     async fn logits(&mut self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], GenerateError> {
-        if row.len() != self.core.sizes.hidden {
+        if row.len() != self.core.pass.sizes.hidden {
             return Err(GenerateError::Engine("the row has the wrong length".into()));
         }
-        let gpu = self.core.gpu.clone();
+        let gpu = self.core.pass.gpu.clone();
         gpu.guarded(Failure::from, self.core.logits(row))
             .await
             .map_err(|failure| failure.0)
@@ -433,6 +535,14 @@ mod tests {
             wgsl::ATTENTION,
             wgsl::SWIGLU,
             wgsl::ADD,
+            wgsl::RMS_NORM_BWD,
+            wgsl::SUM_ROWS,
+            wgsl::SWIGLU_BWD,
+            wgsl::CROSS_ENTROPY,
+            wgsl::ATTENTION_DQ,
+            wgsl::ATTENTION_DKV,
+            wgsl::ADAMW,
+            wgsl::SQUARES,
         ] {
             let module = naga::front::wgsl::parse_str(source).unwrap();
             naga::valid::Validator::new(
@@ -451,7 +561,7 @@ mod tests {
         let case = &CASES[1];
         let model = model(case, Precision::Float32).unwrap();
         let mut engine = block_on(WgpuEngine::on(gpu(), &model)).unwrap();
-        engine.core.budget = 1 << 14;
+        engine.core.pass.budget = 1 << 14;
         let found = block_on(compare_inference(&mut engine, case)).unwrap();
         assert!(found <= TOLERANCE, "{found}");
     }

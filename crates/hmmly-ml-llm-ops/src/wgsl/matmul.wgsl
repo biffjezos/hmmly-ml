@@ -1,4 +1,7 @@
-// y[row, col] = dot(x[row], w[col]), as `linear_fwd`. A workgroup owns a
+// y[row, col] = sum_k x(row, k) * w(col, k), as `linear_fwd`. Element (row, k)
+// of x lies at `row * x_row + k * x_inner`, element (col, k) of w at
+// `col * w_col + k * w_inner`, so either may be read transposed, as
+// `linear_bwd` needs. A workgroup owns a
 // 64 x 64 tile of y; each thread keeps an 8 x 8 block of it and walks the
 // contraction in slabs of 16 held in workgroup memory.
 struct Params {
@@ -6,6 +9,10 @@ struct Params {
     count: u32,
     inner: u32,
     cols: u32,
+    x_row: u32,
+    x_inner: u32,
+    w_col: u32,
+    w_inner: u32,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -45,14 +52,14 @@ fn main(
             var xv = 0.0;
             let xr = row_base + i;
             if (xr < p.count && k < p.inner) {
-                xv = x[(p.first + xr) * p.inner + k];
+                xv = x[(p.first + xr) * p.x_row + k * p.x_inner];
             }
             tile_x[index] = xv;
 
             var wv = 0.0;
             let wr = col_base + i;
             if (wr < p.cols && k < p.inner) {
-                wv = w[wr * p.inner + k];
+                wv = w[wr * p.w_col + k * p.w_inner];
             }
             tile_w[index] = wv;
         }

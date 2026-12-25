@@ -6,7 +6,7 @@ use hmmly_compute::ComputeError;
 use hmmly_compute_cuda::CudaRuntime;
 
 use crate::kernels::{In, Kernels, Real, Stored};
-use crate::layout::BlockRanges;
+use hmmly_ml_audio::layout::BlockRanges;
 
 /// The model's sizes a pass needs.
 #[derive(Clone, Copy)]

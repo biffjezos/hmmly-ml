@@ -10,14 +10,14 @@ use hmmly_compute::ComputeDevice;
 use hmmly_compute_cuda::{CudaRuntime, device_count};
 pub use hmmly_ml_audio::check::CaseReport;
 use hmmly_ml_audio::check::{
-    CASES, CODEC, Case, SPECTRAL, TOLERANCE, codec_audio, codec_frames, compare_inference,
-    compare_spectral, difference, frame, judge, model,
+    CASES, CODEC, Case, SPECTRAL, TOLERANCE, chunk_of, codec_audio, codec_frames,
+    compare_inference, compare_spectral, compare_training, difference, example, judge, model,
+    one_step,
 };
 use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder};
-use hmmly_ml_audio::config::{CODEBOOKS, FRAME_RATE, Precision};
+use hmmly_ml_audio::config::{FRAME_RATE, Precision};
 use hmmly_ml_audio::generate::{GenerateOptions, generate, max_history};
-use hmmly_ml_audio::model::{BOS, Frame};
-use hmmly_ml_audio::train::{Chunk, CpuTrainer, Example, TrainEngine, TrainError};
+use hmmly_ml_audio::train::{CpuTrainer, TrainEngine};
 
 use crate::{
     CudaEncodecDecoder, CudaEncodecEncoder, CudaEngine, CudaTrainer, Matmul, SpectralEngine,
@@ -159,43 +159,6 @@ fn half_runs(
 /// four digits.
 const COARSE_TOLERANCE: f32 = 3e-2;
 
-/// A full chunk of made-up codes after `history` earlier frames.
-fn example(chunk: usize, history: usize) -> Example {
-    let mut input = vec![[BOS; CODEBOOKS]];
-    input.extend((1..chunk).map(|i| frame(history + i)));
-    Example {
-        item_id: "check".to_owned(),
-        chunk_index: u32::from(history > 0),
-        input,
-        labels: (0..chunk).map(|i| frame(history + i + 1)).collect(),
-        // The last frame does not count, as at the end of a recording.
-        mask: (0..chunk).map(|i| i + 1 < chunk).collect(),
-    }
-}
-
-fn chunk_of(example: &Example, history: usize, state: Option<Vec<f32>>) -> Chunk<'_> {
-    let mut frames: Vec<Frame> = (0..history).map(frame).collect();
-    frames.extend_from_slice(&example.input);
-    Chunk {
-        frames,
-        history,
-        example,
-        state,
-    }
-}
-
-/// A step on a batch of one chunk: its loss and next state.
-async fn one_step(
-    engine: &mut impl TrainEngine,
-    chunk: &Chunk<'_>,
-) -> Result<(f32, Vec<f32>), TrainError> {
-    let outcomes = engine.step_batch(std::slice::from_ref(chunk), 1e-4).await?;
-    outcomes
-        .into_iter()
-        .next()
-        .ok_or(TrainError::Data("an empty batch"))
-}
-
 /// The engine on the card against the CPU reference.
 async fn compare(
     runtime: &CudaRuntime,
@@ -208,39 +171,17 @@ async fn compare(
     compare_inference(&mut gpu, case).await
 }
 
-/// Two training steps, the second with history and a state, and a loss
-/// without a step: losses, states, gradients (as the first moment) and
-/// weights.
-async fn compare_training(
+/// The trainer on the card against the CPU reference.
+async fn compare_trainer(
     runtime: &CudaRuntime,
     case: &Case,
     precision: Precision,
     matmul: Matmul,
 ) -> Result<f32, Box<dyn std::error::Error>> {
     let model = model(case, precision)?;
-    let history = max_history(model.config());
-    let mut cpu = CpuTrainer::new(model.clone(), None)?;
-    let mut gpu = CudaTrainer::with_matmul(std::slice::from_ref(runtime), model, None, matmul)?;
-    let mut worst = 0.0f32;
-    let mut state = None;
-    for history in [0, history] {
-        let example = example(case.chunk, history);
-        let chunk = chunk_of(&example, history, state);
-        let (loss, next) = one_step(&mut cpu, &chunk).await?;
-        let (other, other_next) = one_step(&mut gpu, &chunk).await?;
-        worst = worst.max(difference(&[loss], &[other], 1.0));
-        worst = worst.max(difference(&next, &other_next, 1.0));
-        let (model, optimizer) = cpu.snapshot().await?;
-        let (other_model, other_optimizer) = gpu.snapshot().await?;
-        worst = worst.max(difference(model.weights(), other_model.weights(), 1.0));
-        let floor = f32::MIN_POSITIVE;
-        worst = worst.max(difference(&optimizer.first, &other_optimizer.first, floor));
-        let (loss, _) = cpu.evaluate(&chunk).await?;
-        let (other, _) = gpu.evaluate(&chunk).await?;
-        worst = worst.max(difference(&[loss], &[other], 1.0));
-        state = Some(next);
-    }
-    Ok(worst)
+    let cards = std::slice::from_ref(runtime);
+    let mut gpu = CudaTrainer::with_matmul(cards, model.clone(), None, matmul)?;
+    compare_training(&mut gpu, model, case).await
 }
 
 /// Three steps on a batch of two different chunks, on `cards` and on the CPU:
@@ -436,7 +377,7 @@ async fn check_card(
                 }
                 let precision = Precision::Float32;
                 let difference = if training {
-                    compare_training(&runtime, case, precision, matmul).await?
+                    compare_trainer(&runtime, case, precision, matmul).await?
                 } else {
                     compare(&runtime, case, precision, matmul).await?
                 };
@@ -457,7 +398,7 @@ async fn check_card(
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let difference = compare_training(&runtime, &CASES[0], precision, matmul).await?;
+        let difference = compare_trainer(&runtime, &CASES[0], precision, matmul).await?;
         record(card, log, training, matmul, difference);
     }
     check_once(card, &runtime, cancel, log).await?;
