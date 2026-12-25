@@ -5,7 +5,7 @@
 use std::sync::atomic::AtomicBool;
 
 use hmmly_audio::Planar;
-use hmmly_ml_llm_ops::Rng;
+use hmmly_ml_ops::Rng;
 
 use crate::artifact::MusicTransformer;
 use crate::codec::{SAMPLES_PER_FRAME, SEGMENT_FRAMES};

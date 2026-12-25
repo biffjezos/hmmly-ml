@@ -8,7 +8,7 @@
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hmmly_ml_llm_ops::Rng;
+use hmmly_ml_ops::Rng;
 
 use crate::artifact::MusicTransformer;
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, FRAME_RATE, GeneratorConfig};

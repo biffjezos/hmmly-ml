@@ -12,7 +12,7 @@ members = [
     "crates/hmmly-ml-audio-cuda",
     "crates/hmmly-ml-audio-wgpu",
     "crates/hmmly-ml-llm",
-    "crates/hmmly-ml-llm-ops",
+    "crates/hmmly-ml-ops",
     "crates/hmmly-ml-runtime",
     "crates/hmmly-ml-server",
     "crates/hmmly-ml-session",
@@ -55,7 +55,7 @@ hmmly-compute-cublas = { path = "crates/hmmly-compute-cublas" }
 hmmly-compute-cuda = { path = "crates/hmmly-compute-cuda" }
 hmmly-compute-wgpu = { path = "crates/hmmly-compute-wgpu" }
 hmmly-ml-artifact = { path = "crates/hmmly-ml-artifact" }
-hmmly-ml-llm-ops = { path = "crates/hmmly-ml-llm-ops" }
+hmmly-ml-ops = { path = "crates/hmmly-ml-ops" }
 # hmmly-media, pinned to one commit; all lines and deny.toml move together.
 hmmly-audio = { git = "https://github.com/biffjezos/hmmly-media", rev = "372472585c42cd9543f9ccd9a23ae81731912562" }
 hmmly-random = { git = "https://github.com/biffjezos/hmmly-media", rev = "372472585c42cd9543f9ccd9a23ae81731912562" }

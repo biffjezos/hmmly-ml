@@ -6,7 +6,7 @@
 //! tokens of the first chunk are a learned bank; after that they are computed
 //! from the state the previous chunk returned.
 
-use hmmly_ml_llm_ops::{
+use hmmly_ml_ops::{
     Activation, ActivationError, HeadLayout, OpError, RopeError, attention_step, linear_fwd,
     rmsnorm_fwd, rope_apply_at,
 };

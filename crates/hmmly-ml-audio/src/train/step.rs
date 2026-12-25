@@ -2,7 +2,7 @@
 //! a batch are weighted, the finite check, the clipping, the fp16 loss scale
 //! and running a step again when it overflows.
 
-use hmmly_ml_llm_ops::clip_factor;
+use hmmly_ml_ops::clip_factor;
 
 use super::{Chunk, MAX_GRADIENT_NORM, TrainError};
 

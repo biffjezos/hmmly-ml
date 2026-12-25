@@ -1,6 +1,6 @@
 //! Training on the CPU: the reference later kernels are checked against.
 
-use hmmly_ml_llm_ops::{AdamW, grad_norm};
+use hmmly_ml_ops::{AdamW, grad_norm};
 
 use crate::artifact::MusicTransformer;
 use crate::config::GeneratorConfig;

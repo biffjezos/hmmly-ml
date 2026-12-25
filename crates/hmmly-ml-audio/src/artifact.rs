@@ -5,7 +5,7 @@
 
 use std::io::{Read, Write};
 
-use hmmly_ml_llm_ops::number::{round, size};
+use hmmly_ml_ops::number::{round, size};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ARCHITECTURE_ID, CODEC_FORMAT_VERSION, CODEC_ID, GeneratorConfig};
@@ -408,7 +408,7 @@ mod tests {
     use super::*;
     use crate::stream::hex;
     use crate::test_support::smallest;
-    use hmmly_ml_llm_ops::number::DType;
+    use hmmly_ml_ops::number::DType;
     use sha2::{Digest, Sha256};
 
     /// The first bytes of fahrstuhlmusik's golden fixture: the header length

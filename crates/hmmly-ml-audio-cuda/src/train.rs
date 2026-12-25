@@ -13,7 +13,7 @@ use hmmly_ml_audio::train::{
     Chunk, LossScale, TrainEngine, TrainError, batch_weights, check_chunk, counted,
     embedding_gradient, resumed, row_weights, targets, update_factor,
 };
-use hmmly_ml_llm_ops::{AdamW, bias_corrections, stored_second};
+use hmmly_ml_ops::{AdamW, bias_corrections, stored_second};
 
 use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};

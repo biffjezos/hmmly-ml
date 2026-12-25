@@ -1,6 +1,6 @@
 //! The starting weights of a new model.
 
-use hmmly_ml_llm_ops::Rng;
+use hmmly_ml_ops::Rng;
 
 use crate::artifact::{ArtifactError, MusicTransformer};
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};

@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-hmmly-ml-llm-ops.workspace = true
+hmmly-ml-ops.workspace = true
 hmmly-tokenizer.workspace = true
 
 [lib]

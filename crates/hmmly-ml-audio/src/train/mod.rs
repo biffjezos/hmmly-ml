@@ -13,7 +13,7 @@ mod step;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hmmly_ml_llm_ops::{ActivationError, AdamW, LossError, OpError};
+use hmmly_ml_ops::{ActivationError, AdamW, LossError, OpError};
 use thiserror::Error;
 
 use crate::artifact::{ArtifactError, MusicTransformer};

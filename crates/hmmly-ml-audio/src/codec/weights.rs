@@ -10,7 +10,7 @@ use thiserror::Error;
 use super::net::{DecoderNet, Down, EncoderNet, Residual, Up};
 use super::ops::{Conv, Lstm, Norm, Upsample};
 use super::{EMBEDDING, EncodecDecoder, EncodecEncoder};
-use hmmly_ml_llm_ops::Rng;
+use hmmly_ml_ops::Rng;
 
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS};
 use crate::stream::{ArtifactError, hex, read_header_bytes};
