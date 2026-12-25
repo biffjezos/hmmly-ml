@@ -39,10 +39,16 @@ impl Matmul {
     /// # Errors
     /// [`ComputeError`] if cuBLAS is installed and fails to start.
     pub fn available(runtime: &CudaRuntime) -> Result<Vec<Self>, ComputeError> {
+        let cublas = CublasGemm::new(runtime)?.is_some();
+        Ok(Self::offered(cublas, runtime.dtypes()))
+    }
+
+    /// The choices of a card that computes with `dtypes`, in the order
+    /// [`Self::best`] wants them: the last one wins.
+    fn offered(cublas: bool, dtypes: &[DType]) -> Vec<Self> {
         let mut choices = vec![Self::Kernel];
-        if CublasGemm::new(runtime)?.is_some() {
-            // In the order `best` wants them: the last one wins.
-            let has = |dtype| runtime.dtypes().contains(&dtype);
+        if cublas {
+            let has = |dtype| dtypes.contains(&dtype);
             choices.push(Self::CublasF32);
             // TF32 came with bfloat16, in Ampere's tensor cores.
             if has(DType::Bf16) {
@@ -55,7 +61,7 @@ impl Matmul {
                 choices.push(Self::CublasBf16);
             }
         }
-        Ok(choices)
+        choices
     }
 
     /// The choice expected to be fastest on all of `cards`: cuBLAS in the
@@ -238,4 +244,48 @@ fn empty<T: DeviceRepr + ValidAsZeroBits>(
     stream: &Arc<CudaStream>,
 ) -> Result<CudaSlice<T>, ComputeError> {
     zeros(stream, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use hmmly_compute::{BackendCaps, ComputeBackend, DeviceInfo, DeviceReport, Role};
+    use hmmly_compute_cuda::dtypes_for;
+    use hmmly_ml_audio::config::Precision;
+
+    use super::*;
+
+    /// The format of a new model is the one the fastest product takes.
+    #[test]
+    fn a_new_model_has_the_format_of_the_best_product() {
+        // Pascal, Volta, Turing, Ampere.
+        for capability in [(6, 1), (7, 0), (7, 5), (8, 0)] {
+            let dtypes = dtypes_for(capability);
+            let caps = BackendCaps {
+                backend: ComputeBackend::Cuda,
+                train: Role::supported(dtypes.clone()),
+                infer: Role::supported(dtypes.clone()),
+                devices: vec![DeviceReport {
+                    info: DeviceInfo {
+                        backend: ComputeBackend::Cuda,
+                        ordinal: 0,
+                        name: "card".to_owned(),
+                        total_memory_bytes: None,
+                    },
+                    adapter: None,
+                    limits: None,
+                    features: Vec::new(),
+                    dtypes: dtypes.clone(),
+                    compute_class: None,
+                }],
+                compute_class: None,
+            };
+            let precision = Precision::for_new_model(&caps, &[0]).unwrap();
+            let best = Matmul::offered(true, &dtypes).pop().unwrap();
+            assert_eq!(
+                precision.dtype(),
+                best.half_format().unwrap_or(DType::F32),
+                "{capability:?}"
+            );
+        }
+    }
 }
