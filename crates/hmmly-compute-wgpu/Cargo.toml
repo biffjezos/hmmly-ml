@@ -15,5 +15,8 @@ wgpu = { workspace = true, features = ["vulkan", "metal", "dx12"] }
 # which `ComputeDevice` asks of every device.
 wgpu = { workspace = true, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
 
+[dev-dependencies]
+pollster.workspace = true
+
 [lints]
 workspace = true

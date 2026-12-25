@@ -469,6 +469,7 @@ name = "hmmly-compute-wgpu"
 version = "0.1.0"
 dependencies = [
  "hmmly-compute",
+ "pollster",
  "wgpu",
 ]
 
