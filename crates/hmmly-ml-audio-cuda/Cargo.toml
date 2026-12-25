@@ -16,6 +16,9 @@ cudarc = { workspace = true, features = ["nvrtc"] }
 hmmly-audio.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+pollster.workspace = true
+
 # The workspace sets `unsafe_code = "forbid"`, which cannot be lowered in one
 # module, so this crate restates the workspace lints with
 # `unsafe_code = "deny"`. The single `unsafe` call is in `src/kernels.rs`.

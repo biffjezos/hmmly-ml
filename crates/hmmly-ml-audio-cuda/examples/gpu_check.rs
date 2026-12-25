@@ -8,9 +8,10 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 fn main() -> ExitCode {
-    let report = hmmly_ml_audio_cuda::check::check_all(&AtomicBool::new(false), &mut |line| {
-        println!("{line}");
-    });
+    let report = pollster::block_on(hmmly_ml_audio_cuda::check::check_all(
+        &AtomicBool::new(false),
+        &mut |line| println!("{line}"),
+    ));
     if report.passed() {
         ExitCode::SUCCESS
     } else {

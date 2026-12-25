@@ -1,12 +1,12 @@
 //! Estimates of the card memory a music Transformer needs, for a caller to
 //! refuse a model that cannot fit before starting on it.
 
-use hmmly_ml_audio::config::{ConfigError, GeneratorConfig};
+use crate::config::{ConfigError, GeneratorConfig};
 use hmmly_ml_llm_ops::number::size;
 
 /// The estimated GPU memory in bytes for one training step: weights, gradient
 /// and two optimizer moments, activations, attention and a fixed allowance
-/// for the CUDA runtime.
+/// for the GPU runtime.
 ///
 /// # Errors
 /// If the configuration is refused.
@@ -47,7 +47,7 @@ fn attention_bytes(config: &GeneratorConfig) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use hmmly_ml_audio::config::{Precision, Shape};
+    use crate::config::{Precision, Shape};
 
     use super::*;
 

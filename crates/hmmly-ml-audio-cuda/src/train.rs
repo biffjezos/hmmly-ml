@@ -434,8 +434,8 @@ impl<'a> CudaTrainer<'a> {
     ///
     /// # Errors
     /// [`TrainError`] if it cannot be read from the device.
-    pub fn into_model(mut self) -> Result<MusicTransformer, TrainError> {
-        self.snapshot()?;
+    pub async fn into_model(mut self) -> Result<MusicTransformer, TrainError> {
+        self.snapshot().await?;
         held!(self.held, cores => cores.into_iter().next().map(|core| core.model))
             .ok_or_else(|| TrainError::Other("no card was chosen".to_owned()))
     }
@@ -910,7 +910,7 @@ fn same_state<R: Real>(cores: &[Core<'_, R>]) -> Result<bool, TrainError> {
 }
 
 impl<R: Real> Core<'_, R> {
-    fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
+    async fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
         check(chunk, self.model.config(), self.pass.sizes)?;
         let rows = self.forward(chunk).map_err(device)?;
         let weight = if counted(chunk) > 0 { 1.0 } else { 0.0 };
@@ -929,7 +929,7 @@ impl<R: Real> Core<'_, R> {
             .map_err(device)
     }
 
-    fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
+    async fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
         let dtype = self.pass.dtype;
         let weights = self.read(&self.weights)?;
         self.model.weights_mut().copy_from_slice(&weights);
@@ -957,7 +957,7 @@ impl TrainEngine for CudaTrainer<'_> {
         held!(&self.held, cores => cores.len())
     }
 
-    fn step_batch(
+    async fn step_batch(
         &mut self,
         chunks: &[Chunk<'_>],
         learning_rate: f32,
@@ -970,14 +970,14 @@ impl TrainEngine for CudaTrainer<'_> {
         })
     }
 
-    fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
+    async fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
         self.whole()?;
-        held!(&mut self.held, cores => first(cores)?.evaluate(chunk))
+        held!(&mut self.held, cores => first(cores)?.evaluate(chunk).await)
     }
 
-    fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
+    async fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
         self.whole()?;
-        held!(&mut self.held, cores => first(cores)?.snapshot())
+        held!(&mut self.held, cores => first(cores)?.snapshot().await)
     }
 
     fn steps(&self) -> u64 {

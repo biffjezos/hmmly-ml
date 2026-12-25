@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::Precision;
 use crate::test_support::tiny;
+use pollster::block_on;
 
 use super::backward::{Sequence, run};
 
@@ -100,7 +101,7 @@ fn run_once(trainer: &mut CpuTrainer, epochs: u32, cancel: &AtomicBool) -> (RunE
         learning_rate: 1e-2,
         checkpoint_every: 2,
     };
-    let end = train(
+    let end = block_on(train(
         trainer,
         Data {
             train: &data,
@@ -116,7 +117,7 @@ fn run_once(trainer: &mut CpuTrainer, epochs: u32, cancel: &AtomicBool) -> (RunE
             }
             Ok(())
         },
-    )
+    ))
     .unwrap();
     (end, losses, checkpoints)
 }
@@ -141,7 +142,7 @@ fn a_run_learns_checkpoints_and_resumes_where_it_was() {
     let mut first = CpuTrainer::new(tiny(), None).unwrap();
     run_once(&mut first, 2, &cancel);
     let (mut model, mut optimizer) = (Vec::new(), Vec::new());
-    let (saved, state) = first.snapshot().unwrap();
+    let (saved, state) = block_on(first.snapshot()).unwrap();
     saved.save(&mut model).unwrap();
     save_optimizer(state, saved, &mut optimizer).unwrap();
     let saved = crate::artifact::load(&model[..]).unwrap();
@@ -168,7 +169,7 @@ fn training_in_half_precision_learns_and_resumes_exactly() {
         let mut trainer = CpuTrainer::new(model, None).unwrap();
         let (_, losses, _) = run_once(&mut trainer, 4, &AtomicBool::new(false));
         let (mut model, mut optimizer) = (Vec::new(), Vec::new());
-        let (saved, state) = trainer.snapshot().unwrap();
+        let (saved, state) = block_on(trainer.snapshot()).unwrap();
         saved.save(&mut model).unwrap();
         save_optimizer(state, saved, &mut optimizer).unwrap();
         let loaded = crate::artifact::load(&model[..]).unwrap();
@@ -291,8 +292,8 @@ fn a_batch_of_the_same_chunk_twice_steps_as_one() {
     let mut one = CpuTrainer::new(tiny(), None).unwrap();
     let mut two = CpuTrainer::new(tiny(), None).unwrap();
     for _ in 0..3 {
-        let single = one.step_batch(&[chunk()], 1e-3).unwrap();
-        let double = two.step_batch(&[chunk(), chunk()], 1e-3).unwrap();
+        let single = block_on(one.step_batch(&[chunk()], 1e-3)).unwrap();
+        let double = block_on(two.step_batch(&[chunk(), chunk()], 1e-3)).unwrap();
         assert_eq!(double.len(), 2);
         assert!((single[0].0 - double[1].0).abs() < 1e-4);
     }

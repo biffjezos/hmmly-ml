@@ -117,13 +117,16 @@ impl EncodecDecoder {
     /// # Errors
     /// [`CodecError`] for a `scale` that is not positive, a song longer than
     /// `hmmly-audio` accepts, a cancelled run, or as [`Self::decode_segment`].
-    pub fn decode(
+    pub async fn decode(
         &self,
         frames: &[Frame],
         scale: f32,
         cancel: &AtomicBool,
     ) -> Result<Planar, CodecError> {
-        join(frames, scale, cancel, |frames| self.decode_segment(frames))
+        join(frames, scale, cancel, async |frames| {
+            self.decode_segment(frames)
+        })
+        .await
     }
 }
 
@@ -147,11 +150,11 @@ pub fn channels(out: Signal) -> Result<[Vec<f32>; 2], CodecError> {
 ///
 /// # Errors
 /// As [`EncodecDecoder::decode`], and as `segment`.
-pub fn join<E: From<CodecError>>(
+pub async fn join<E: From<CodecError>>(
     frames: &[Frame],
     scale: f32,
     cancel: &AtomicBool,
-    mut segment: impl FnMut(&[Frame]) -> Result<[Vec<f32>; 2], E>,
+    mut segment: impl AsyncFnMut(&[Frame]) -> Result<[Vec<f32>; 2], E>,
 ) -> Result<Planar, E> {
     if !(scale.is_finite() && scale > 0.0) {
         return Err(CodecError::Segment("scale").into());
@@ -162,7 +165,7 @@ pub fn join<E: From<CodecError>>(
         if cancel.load(Ordering::Relaxed) {
             return Err(CodecError::Cancelled.into());
         }
-        let [left, right] = segment(frames)?;
+        let [left, right] = segment(frames).await?;
         segments.push(AudioFrame {
             offset: index * STRIDE,
             scale,

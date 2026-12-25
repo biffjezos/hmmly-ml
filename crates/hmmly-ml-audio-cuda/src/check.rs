@@ -295,7 +295,7 @@ fn difference(reference: &[f32], other: &[f32], floor: f32) -> f32 {
 }
 
 /// Two chunks, the second with a state, then a few single frames with scores.
-fn compare(
+async fn compare(
     runtime: &CudaRuntime,
     case: &Case,
     precision: Precision,
@@ -312,17 +312,17 @@ fn compare(
         .collect();
     let mut worst = 0.0f32;
     for state in [None, Some(state.as_slice())] {
-        let mut a = cpu.start(state, &frames)?;
-        let mut b = gpu.start(state, &frames)?;
+        let mut a = cpu.start(state, &frames).await?;
+        let mut b = gpu.start(state, &frames).await?;
         worst = worst.max(difference(&a, &b, 1.0));
         for step in 0..case.chunk {
             let last = |rows: &[f32]| rows[rows.len() - case.hidden..].to_vec();
             let row = last(&a);
-            for (x, y) in cpu.logits(&row)?.iter().zip(&gpu.logits(&row)?) {
+            for (x, y) in cpu.logits(&row).await?.iter().zip(&gpu.logits(&row).await?) {
                 worst = worst.max(difference(x, y, 1.0));
             }
-            a = cpu.step(frame(step))?;
-            b = gpu.step(frame(step))?;
+            a = cpu.step(frame(step)).await?;
+            b = gpu.step(frame(step)).await?;
             worst = worst.max(difference(&a, &b, 1.0));
         }
     }
@@ -360,11 +360,11 @@ fn chunk_of(example: &Example, history: usize, state: Option<Vec<f32>>) -> Chunk
 }
 
 /// A step on a batch of one chunk: its loss and next state.
-fn one_step(
-    engine: &mut dyn TrainEngine,
+async fn one_step(
+    engine: &mut impl TrainEngine,
     chunk: &Chunk<'_>,
 ) -> Result<(f32, Vec<f32>), TrainError> {
-    let outcomes = engine.step_batch(std::slice::from_ref(chunk), 1e-4)?;
+    let outcomes = engine.step_batch(std::slice::from_ref(chunk), 1e-4).await?;
     outcomes
         .into_iter()
         .next()
@@ -374,7 +374,7 @@ fn one_step(
 /// Two training steps, the second with history and a state, and a loss
 /// without a step: losses, states, gradients (as the first moment) and
 /// weights.
-fn compare_training(
+async fn compare_training(
     runtime: &CudaRuntime,
     case: &Case,
     precision: Precision,
@@ -389,17 +389,17 @@ fn compare_training(
     for history in [0, history] {
         let example = example(case.chunk, history);
         let chunk = chunk_of(&example, history, state);
-        let (loss, next) = one_step(&mut cpu, &chunk)?;
-        let (other, other_next) = one_step(&mut gpu, &chunk)?;
+        let (loss, next) = one_step(&mut cpu, &chunk).await?;
+        let (other, other_next) = one_step(&mut gpu, &chunk).await?;
         worst = worst.max(difference(&[loss], &[other], 1.0));
         worst = worst.max(difference(&next, &other_next, 1.0));
-        let (model, optimizer) = cpu.snapshot()?;
-        let (other_model, other_optimizer) = gpu.snapshot()?;
+        let (model, optimizer) = cpu.snapshot().await?;
+        let (other_model, other_optimizer) = gpu.snapshot().await?;
         worst = worst.max(difference(model.weights(), other_model.weights(), 1.0));
         let floor = f32::MIN_POSITIVE;
         worst = worst.max(difference(&optimizer.first, &other_optimizer.first, floor));
-        let (loss, _) = cpu.evaluate(&chunk)?;
-        let (other, _) = gpu.evaluate(&chunk)?;
+        let (loss, _) = cpu.evaluate(&chunk).await?;
+        let (other, _) = gpu.evaluate(&chunk).await?;
         worst = worst.max(difference(&[loss], &[other], 1.0));
         state = Some(next);
     }
@@ -409,7 +409,7 @@ fn compare_training(
 /// Three steps on a batch of two different chunks, on `cards` and on the CPU:
 /// losses, states, weights and first moments, and that every card holds the
 /// same. Differences between replicas count as infinite.
-fn compare_replicas(
+async fn compare_replicas(
     cards: &[CudaRuntime],
     case: &Case,
     precision: Precision,
@@ -425,8 +425,8 @@ fn compare_replicas(
     ];
     let mut worst = 0.0f32;
     for _ in 0..3 {
-        let reference = cpu.step_batch(&chunks, 1e-4)?;
-        let other = gpu.step_batch(&chunks, 1e-4)?;
+        let reference = cpu.step_batch(&chunks, 1e-4).await?;
+        let other = gpu.step_batch(&chunks, 1e-4).await?;
         for ((loss, state), (other_loss, other_state)) in reference.iter().zip(&other) {
             worst = worst.max(difference(&[*loss], &[*other_loss], 1.0));
             worst = worst.max(difference(state, other_state, 1.0));
@@ -435,8 +435,8 @@ fn compare_replicas(
             return Ok(f32::INFINITY);
         }
     }
-    let (model, optimizer) = cpu.snapshot()?;
-    let (other_model, other_optimizer) = gpu.snapshot()?;
+    let (model, optimizer) = cpu.snapshot().await?;
+    let (other_model, other_optimizer) = gpu.snapshot().await?;
     worst = worst.max(difference(model.weights(), other_model.weights(), 1.0));
     let floor = f32::MIN_POSITIVE;
     worst = worst.max(difference(&optimizer.first, &other_optimizer.first, floor));
@@ -445,7 +445,7 @@ fn compare_replicas(
 
 /// Seconds for one training step of `case`'s model on a full chunk after a
 /// full history, the longest there is.
-fn training_speed(
+async fn training_speed(
     runtime: &CudaRuntime,
     case: &Case,
     matmul: Matmul,
@@ -457,7 +457,7 @@ fn training_speed(
     let chunk = chunk_of(&example, history, Some(state));
     let mut trainer = CudaTrainer::with_matmul(std::slice::from_ref(runtime), model, None, matmul)?;
     let started = Instant::now();
-    one_step(&mut trainer, &chunk)?;
+    one_step(&mut trainer, &chunk).await?;
     Ok(started.elapsed().as_secs_f64())
 }
 
@@ -476,7 +476,7 @@ const SPEED: Case = Case {
 
 /// Frames per second while generating a few seconds with the default preset,
 /// `None` if cancelled.
-fn speed(
+async fn speed(
     runtime: &CudaRuntime,
     matmul: Matmul,
     cancel: &AtomicBool,
@@ -499,7 +499,8 @@ fn speed(
             started.elapsed().as_secs_f64()
         ));
         ControlFlow::Continue(())
-    })?;
+    })
+    .await?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
@@ -541,7 +542,7 @@ fn record(
 /// `EnCodec` on one second of a made-up tone, with made-up weights of the real
 /// sizes: the encoder's output and the decoded audio against the CPU's, and
 /// the card's time for each.
-fn check_codec(
+async fn check_codec(
     card: &mut CardReport,
     runtime: &CudaRuntime,
     matmul: Matmul,
@@ -567,7 +568,7 @@ fn check_codec(
     let device = CudaEncodecDecoder::with_matmul(runtime, &decoder, matmul)?;
     let [left, right] = decoder.decode_segment(&frames)?;
     let started = Instant::now();
-    let [other_left, other_right] = device.decode_segment(&frames)?;
+    let [other_left, other_right] = device.decode_segment(&frames).await?;
     let decode = started.elapsed().as_secs_f64();
     let worst = difference(&left, &other_left, floor).max(difference(&right, &other_right, floor));
     record(card, log, "EnCodec decoder", matmul, worst);
@@ -580,7 +581,7 @@ fn check_codec(
 }
 
 /// Fills `card` as the checks of one card run.
-fn check_card(
+async fn check_card(
     card: &mut CardReport,
     cancel: &AtomicBool,
     log: &mut dyn FnMut(&str),
@@ -612,9 +613,9 @@ fn check_card(
                 }
                 let precision = Precision::Float32;
                 let difference = if training {
-                    compare_training(&runtime, case, precision, matmul)?
+                    compare_training(&runtime, case, precision, matmul).await?
                 } else {
-                    compare(&runtime, case, precision, matmul)?
+                    compare(&runtime, case, precision, matmul).await?
                 };
                 record(card, log, name, matmul, difference);
             }
@@ -622,21 +623,21 @@ fn check_card(
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        codec_seconds.push(check_codec(card, &runtime, matmul, log)?);
+        codec_seconds.push(check_codec(card, &runtime, matmul, log).await?);
     }
     for ((precision, run, training), matmul) in half_runs(&card.matmuls.clone()) {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let difference = compare(&runtime, &CASES[0], precision, matmul)?;
+        let difference = compare(&runtime, &CASES[0], precision, matmul).await?;
         record(card, log, run, matmul, difference);
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let difference = compare_training(&runtime, &CASES[0], precision, matmul)?;
+        let difference = compare_training(&runtime, &CASES[0], precision, matmul).await?;
         record(card, log, training, matmul, difference);
     }
-    check_once(card, &runtime, cancel, log)?;
+    check_once(card, &runtime, cancel, log).await?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -648,14 +649,14 @@ fn check_card(
             return Ok(());
         }
         let name = matmul.name();
-        let Some(frames) = speed(&runtime, matmul, cancel, log)? else {
+        let Some(frames) = speed(&runtime, matmul, cancel, log).await? else {
             return Ok(());
         };
         log(&format!("speed, {name}: {frames:.0} frames/s"));
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let seconds = training_speed(&runtime, &SPEED, matmul)?;
+        let seconds = training_speed(&runtime, &SPEED, matmul).await?;
         log(&format!("training speed, {name}: {seconds:.1} s per step"));
         if matmul == Matmul::Kernel {
             card.frames_per_second = Some(frames);
@@ -676,7 +677,7 @@ fn check_card(
 }
 
 /// The comparisons that run once on a card, whatever its matrix products.
-fn check_once(
+async fn check_once(
     card: &mut CardReport,
     runtime: &CudaRuntime,
     cancel: &AtomicBool,
@@ -685,7 +686,7 @@ fn check_once(
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let difference = compare_spectral(runtime)?;
+    let difference = compare_spectral(runtime).await?;
     record(card, log, SPECTRAL, Matmul::Kernel, difference);
     // Two copies of the model on one card run the path of several cards.
     let twice = [
@@ -696,7 +697,7 @@ fn check_once(
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let difference = compare_replicas(&twice, &CASES[0], precision)?;
+        let difference = compare_replicas(&twice, &CASES[0], precision).await?;
         record(card, log, name, Matmul::Kernel, difference);
     }
     Ok(())
@@ -704,7 +705,7 @@ fn check_once(
 
 /// The Spectral model trained and played on the card and on the CPU, from the
 /// same random frames: the larger difference of the two.
-fn compare_spectral(runtime: &CudaRuntime) -> Result<f32, Box<dyn std::error::Error>> {
+async fn compare_spectral(runtime: &CudaRuntime) -> Result<f32, Box<dyn std::error::Error>> {
     let preprocessing = Preprocessing {
         sample_rate: spectral::SAMPLE_RATE,
         fft_size: 256,
@@ -721,18 +722,18 @@ fn compare_spectral(runtime: &CudaRuntime) -> Result<f32, Box<dyn std::error::Er
     // Twice, so that the second batch continues from the first.
     for _ in 0..2 {
         spectral::cpu::train(&mut reference, &frames)?;
-        engine.train(&mut card, &frames)?;
+        engine.train(&mut card, &frames).await?;
     }
     let values = |m: &spectral::Model| [m.mean(), m.transitions()].concat();
     let trained = difference(&values(&reference), &values(&card), 1e-3);
     let run = AtomicBool::new(false);
     let expected = spectral::cpu::generate(&reference, 0.1, 0.8, &run)?;
-    let played = engine.generate(&reference, 0.1, 0.8, &run)?;
+    let played = engine.generate(&reference, 0.1, 0.8, &run).await?;
     Ok(trained.max(difference(&expected, &played, 1e-3)))
 }
 
 /// Training with a replica on every card that was checked.
-fn check_together(
+async fn check_together(
     report: &mut Report,
     cancel: &AtomicBool,
     log: &mut dyn FnMut(&str),
@@ -746,7 +747,7 @@ fn check_together(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let difference = compare_replicas(&cards, &CASES[0], precision)?;
+        let difference = compare_replicas(&cards, &CASES[0], precision).await?;
         let mut card = CardReport::default();
         record(&mut card, log, name, Matmul::Kernel, difference);
         report.together.append(&mut card.cases);
@@ -758,7 +759,7 @@ fn check_together(
 /// `log` as it happens. Setting `cancel` stops it between comparisons and
 /// between generated frames. It blocks for a while and uses the cards'
 /// memory, so run nothing else on them.
-pub fn check_all(cancel: &AtomicBool, log: &mut dyn FnMut(&str)) -> Report {
+pub async fn check_all(cancel: &AtomicBool, log: &mut dyn FnMut(&str)) -> Report {
     let mut report = Report::default();
     match device_count() {
         Ok(0) => report.error = Some("no NVIDIA card found".to_owned()),
@@ -771,7 +772,7 @@ pub fn check_all(cancel: &AtomicBool, log: &mut dyn FnMut(&str)) -> Report {
                     ordinal,
                     ..CardReport::default()
                 };
-                if let Err(error) = check_card(&mut card, cancel, log) {
+                if let Err(error) = check_card(&mut card, cancel, log).await {
                     log(&format!("device {ordinal}: ERROR: {error}"));
                     card.error = Some(error.to_string());
                 }
@@ -782,7 +783,7 @@ pub fn check_all(cancel: &AtomicBool, log: &mut dyn FnMut(&str)) -> Report {
     }
     if report.cards.len() > 1
         && !cancel.load(Ordering::Relaxed)
-        && let Err(error) = check_together(&mut report, cancel, log)
+        && let Err(error) = check_together(&mut report, cancel, log).await
     {
         log(&format!("all cards: ERROR: {error}"));
         report.error = Some(error.to_string());

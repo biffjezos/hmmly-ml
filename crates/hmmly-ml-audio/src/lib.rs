@@ -12,6 +12,7 @@ pub mod codec;
 pub mod config;
 pub mod generate;
 mod init;
+pub mod memory;
 pub mod model;
 pub mod spectral;
 mod stream;

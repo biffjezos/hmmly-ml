@@ -52,6 +52,11 @@ pub enum GenerateError {
 }
 
 /// The passes generation needs, so that the CPU and a GPU run the same loop.
+/// They are asynchronous because a browser cannot wait for its GPU.
+#[expect(
+    async_fn_in_trait,
+    reason = "a browser's futures are not Send, so the trait does not ask for it"
+)]
 pub trait Engine {
     /// The model being run.
     fn model(&self) -> &MusicTransformer;
@@ -59,14 +64,17 @@ pub trait Engine {
     /// Starts a chunk: forgets the last one, takes the memory tokens of
     /// `state` and runs them followed by `frames`. Returns the output rows of
     /// all of these, `[memory_tokens + frames, hidden_size]`.
-    fn start(&mut self, state: Option<&[f32]>, frames: &[Frame])
-    -> Result<Vec<f32>, GenerateError>;
+    async fn start(
+        &mut self,
+        state: Option<&[f32]>,
+        frames: &[Frame],
+    ) -> Result<Vec<f32>, GenerateError>;
 
     /// Runs one more frame of the chunk and returns its output row.
-    fn step(&mut self, frame: Frame) -> Result<Vec<f32>, GenerateError>;
+    async fn step(&mut self, frame: Frame) -> Result<Vec<f32>, GenerateError>;
 
     /// The scores of the next frame from one output row.
-    fn logits(&mut self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], GenerateError>;
+    async fn logits(&mut self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], GenerateError>;
 }
 
 /// The CPU reference engine.
@@ -91,7 +99,7 @@ impl Engine for CpuEngine<'_> {
         self.model
     }
 
-    fn start(
+    async fn start(
         &mut self,
         state: Option<&[f32]>,
         frames: &[Frame],
@@ -102,13 +110,13 @@ impl Engine for CpuEngine<'_> {
         Ok(self.model.run(x, &mut self.cache)?)
     }
 
-    fn step(&mut self, frame: Frame) -> Result<Vec<f32>, GenerateError> {
+    async fn step(&mut self, frame: Frame) -> Result<Vec<f32>, GenerateError> {
         let mut x = Vec::new();
         self.model.embed(&mut x, &[frame]);
         Ok(self.model.run(x, &mut self.cache)?)
     }
 
-    fn logits(&mut self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], GenerateError> {
+    async fn logits(&mut self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], GenerateError> {
         Ok(self.model.logits(row)?)
     }
 }
@@ -118,14 +126,14 @@ impl MusicTransformer {
     ///
     /// # Errors
     /// As [`generate`].
-    pub fn generate(
+    pub async fn generate(
         &self,
         options: GenerateOptions,
         cancel: &AtomicBool,
         on_chunk: impl FnMut(&[Frame]) -> ControlFlow<()>,
     ) -> Result<(), GenerateError> {
         let mut engine = CpuEngine::new(self);
-        generate(&mut engine, options, cancel, on_chunk)
+        generate(&mut engine, options, cancel, on_chunk).await
     }
 }
 
@@ -136,7 +144,7 @@ impl MusicTransformer {
 ///
 /// # Errors
 /// [`GenerateError`] if an option is out of range or a pass fails.
-pub fn generate(
+pub async fn generate(
     engine: &mut impl Engine,
     options: GenerateOptions,
     cancel: &AtomicBool,
@@ -154,7 +162,7 @@ pub fn generate(
     // At most 3600 * 150, which fits every usize this builds for.
     let frames = (options.seconds > 0)
         .then(|| usize::try_from(options.seconds * FRAME_RATE).unwrap_or(usize::MAX));
-    song(engine, frames, options, cancel, on_chunk)
+    song(engine, frames, options, cancel, on_chunk).await
 }
 
 /// The longest history a chunk carries.
@@ -166,7 +174,7 @@ pub fn max_history(config: &GeneratorConfig) -> usize {
 }
 
 /// [`generate`] with the length in frames, `None` for no end.
-fn song(
+async fn song(
     engine: &mut impl Engine,
     mut left: Option<usize>,
     options: GenerateOptions,
@@ -184,7 +192,7 @@ fn song(
         let count = left.map_or(config.chunk_frames, |n| n.min(config.chunk_frames));
         let mut frames = history.clone();
         frames.push([BOS; CODEBOOKS]);
-        let mut memory_out = engine.start(state.as_deref(), &frames)?;
+        let mut memory_out = engine.start(state.as_deref(), &frames).await?;
         let mut row = memory_out[memory_out.len() - d..].to_vec();
         memory_out.truncate(memory * d);
 
@@ -195,13 +203,13 @@ fn song(
                 return Ok(());
             }
             let mut frame = [0; CODEBOOKS];
-            for (token, logits) in frame.iter_mut().zip(engine.logits(&row)?) {
+            for (token, logits) in frame.iter_mut().zip(engine.logits(&row).await?) {
                 *token = sample(&logits, options.temperature, options.top_k, &mut rng)?;
             }
             chunk.push(frame);
             // The output at the new frame predicts the next one, and the
             // last one still counts towards the memory.
-            row = engine.step(frame)?;
+            row = engine.step(frame).await?;
             frame_outputs.extend_from_slice(&row);
         }
 
@@ -253,6 +261,7 @@ fn sample(
 mod tests {
     use super::*;
     use crate::test_support::tiny;
+    use pollster::block_on;
 
     const GREEDY: GenerateOptions = GenerateOptions {
         seconds: 0,
@@ -272,16 +281,15 @@ mod tests {
     fn frame_by_frame_agrees_with_the_whole_chunk_pass() {
         let model = tiny();
         let mut chunks = Vec::new();
-        model
-            .generate(GREEDY, &AtomicBool::new(false), |chunk| {
-                chunks.push(chunk.to_vec());
-                if chunks.len() < 2 {
-                    ControlFlow::Continue(())
-                } else {
-                    ControlFlow::Break(())
-                }
-            })
-            .unwrap();
+        block_on(model.generate(GREEDY, &AtomicBool::new(false), |chunk| {
+            chunks.push(chunk.to_vec());
+            if chunks.len() < 2 {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }))
+        .unwrap();
 
         // Context 4 and chunks of 2 leave one frame of history.
         let mut state: Option<Vec<f32>> = None;
@@ -306,7 +314,7 @@ mod tests {
         let model = tiny();
         let mut lengths = Vec::new();
         let mut engine = CpuEngine::new(&model);
-        song(
+        block_on(song(
             &mut engine,
             Some(3),
             GREEDY,
@@ -315,7 +323,7 @@ mod tests {
                 lengths.push(chunk.len());
                 ControlFlow::Continue(())
             },
-        )
+        ))
         .unwrap();
         assert_eq!(lengths, [2, 1]);
     }
@@ -325,13 +333,12 @@ mod tests {
         let model = tiny();
         let cancel = AtomicBool::new(false);
         let mut chunks = 0;
-        model
-            .generate(GREEDY, &cancel, |_| {
-                chunks += 1;
-                cancel.store(true, Ordering::Relaxed);
-                ControlFlow::Continue(())
-            })
-            .unwrap();
+        block_on(model.generate(GREEDY, &cancel, |_| {
+            chunks += 1;
+            cancel.store(true, Ordering::Relaxed);
+            ControlFlow::Continue(())
+        }))
+        .unwrap();
         assert_eq!(chunks, 1);
     }
 
@@ -341,7 +348,9 @@ mod tests {
         let refused = |change: fn(&mut GenerateOptions)| {
             let mut options = GREEDY;
             change(&mut options);
-            let run = model.generate(options, &AtomicBool::new(true), |_| ControlFlow::Break(()));
+            let run = block_on(
+                model.generate(options, &AtomicBool::new(true), |_| ControlFlow::Break(())),
+            );
             match run {
                 Err(GenerateError::Option(what)) => what,
                 other => panic!("{other:?}"),

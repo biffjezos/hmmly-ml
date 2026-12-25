@@ -148,20 +148,28 @@ pub fn generate(
     };
     let mut audio =
         hmmly_compute_cpu::zeroed_f32(shape.samples).map_err(|_| SpectralError::Memory)?;
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let piece = shape.samples.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (index, out) in audio.chunks_mut(piece).enumerate() {
-            scope.spawn(move || {
-                for (offset, value) in out.iter_mut().enumerate() {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    *value = sample(index * piece + offset);
-                }
-            });
+    let fill = |start: usize, out: &mut [f32]| {
+        for (offset, value) in out.iter_mut().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            *value = sample(start + offset);
         }
-    });
+    };
+    // One thread where there is only one, as in a browser, which cannot
+    // start more.
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    if threads == 1 {
+        fill(0, &mut audio);
+    } else {
+        let piece = shape.samples.div_ceil(threads);
+        let fill = &fill;
+        std::thread::scope(|scope| {
+            for (index, out) in audio.chunks_mut(piece).enumerate() {
+                scope.spawn(move || fill(index * piece, out));
+            }
+        });
+    }
     if cancel.load(Ordering::Relaxed) {
         return Err(SpectralError::Cancelled);
     }
