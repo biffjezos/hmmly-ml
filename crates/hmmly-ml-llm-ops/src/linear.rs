@@ -1,10 +1,9 @@
 //! The bias-free linear layer, forward and backward, on top of the one
-//! matrix product in the workspace ([`hmmly_compute_cpu::matmul_f32`]), plus
-//! the one-row decode step [`linear_fwd_decode`].
+//! matrix product in the workspace ([`hmmly_compute_cpu::matmul_f32`]).
 //!
 //! Weights are stored `[out_dim, in_dim]`, so a layer computes `x @ w^T`.
 
-use hmmly_compute_cpu::{MatmulShape, MatvecShape, OpError, Transpose, matmul_f32, matvec_t_f32};
+use hmmly_compute_cpu::{MatmulShape, OpError, Transpose, matmul_f32};
 
 /// `y[rows, out_dim] = x[rows, in_dim] @ w[out_dim, in_dim]^T`, no bias.
 ///
@@ -24,34 +23,6 @@ pub fn linear_fwd(
         cols: out_dim,
     };
     matmul_f32(x, Transpose::No, w, Transpose::Yes, shape)
-}
-
-/// [`linear_fwd`] for ONE row, the decode step: `y[out_dim] = x[in_dim] @
-/// w[out_dim, in_dim]^T`, computed by [`matvec_t_f32`].
-///
-/// This is a separate, faster path with a different summation order: it is
-/// deterministic but NOT bit-equal to [`linear_fwd`] with `rows = 1`; each
-/// element is within `2 * in_dim * f32::EPSILON * sum |x[k] * w[c, k]|` of it
-/// (see [`matvec_t_f32`]). `linear_fwd` stays the bit-exact path and the one
-/// training and prefill use.
-///
-/// # Errors
-/// As [`linear_fwd`] (a slice that does not match its shape, an overflowing
-/// product, an output that cannot be allocated).
-pub fn linear_fwd_decode(
-    x: &[f32],
-    w: &[f32],
-    in_dim: usize,
-    out_dim: usize,
-) -> Result<Vec<f32>, OpError> {
-    matvec_t_f32(
-        x,
-        w,
-        MatvecShape {
-            inner: in_dim,
-            cols: out_dim,
-        },
-    )
 }
 
 /// `(dx, dw)` of [`linear_fwd`] given the upstream gradient `dy[rows,
@@ -93,29 +64,6 @@ mod tests {
         // x = [[1, 2, 3]], w = [[1, 0, 1], [0, 1, 0]]  ->  [[4, 2]]
         let y = linear_fwd(&[1.0, 2.0, 3.0], &[1.0, 0.0, 1.0, 0.0, 1.0, 0.0], 1, 3, 2).unwrap();
         assert_eq!(y, vec![4.0, 2.0]);
-    }
-
-    #[test]
-    fn decode_path_is_close_to_the_bit_exact_path() {
-        let (in_dim, out_dim) = (37, 6);
-        let x = seeded_vec(40, in_dim);
-        let w = seeded_vec(41, out_dim * in_dim);
-        let exact = linear_fwd(&x, &w, 1, in_dim, out_dim).unwrap();
-        let fast = linear_fwd_decode(&x, &w, in_dim, out_dim).unwrap();
-        assert_eq!(fast.len(), out_dim);
-        assert_close(&fast, &exact, 1e-5, "decode vs exact");
-    }
-
-    #[test]
-    fn decode_path_refuses_bad_shapes() {
-        assert_eq!(
-            linear_fwd_decode(&[0.0; 3], &[0.0; 5], 3, 2),
-            Err(OpError::ShapeMismatch)
-        );
-        assert_eq!(
-            linear_fwd_decode(&[], &[], usize::MAX, 2),
-            Err(OpError::Overflow)
-        );
     }
 
     #[test]
