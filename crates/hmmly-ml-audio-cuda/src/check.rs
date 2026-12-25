@@ -14,7 +14,7 @@ use hmmly_ml_audio::check::{
     codec_frames, compare_inference, compare_spectral, compare_training, difference, example,
     judge, model, one_step,
 };
-use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder};
+use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder, SegmentDecoder};
 use hmmly_ml_audio::config::{FRAME_RATE, Precision};
 use hmmly_ml_audio::generate::{GenerateOptions, generate, max_history};
 use hmmly_ml_audio::train::{CpuTrainer, TrainEngine};

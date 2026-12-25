@@ -3,7 +3,8 @@
 //! ([`EncodecDecoder`]).
 //!
 //! One segment is up to [`SEGMENT_FRAMES`] frames and decodes to 320 samples
-//! per frame and channel. [`EncodecDecoder::decode`] cuts a song into
+//! per frame and channel. An application runs the CPU and the GPUs through
+//! [`SegmentEncoder`] and [`SegmentDecoder`]. [`SegmentDecoder::decode`] cuts a song into
 //! segments; `hmmly-audio` (`hmmly-media`) scales and joins them, overlapping
 //! by 1%.
 
@@ -14,8 +15,10 @@ mod weights;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use async_trait::async_trait;
 use hmmly_audio::encodec::{Frame as AudioFrame, STRIDE, overlap_add};
 use hmmly_audio::{AudioError, MAX_DURATION_SECONDS, Planar};
+use hmmly_compute::ComputeError;
 use thiserror::Error;
 
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, FRAME_RATE};
@@ -119,26 +122,6 @@ impl EncodecDecoder {
         const { assert!(CODEBOOKS == 4) };
         channels(self.net.forward(&Cpu, &self.embed(frames)?)?)
     }
-
-    /// Decodes a song: consecutive segments of [`SEGMENT_FRAMES`] frames, each
-    /// multiplied by `scale` (the model's `decode_scale`) and joined. The
-    /// result is 48 kHz stereo and empty for no frames. `cancel` is checked
-    /// before every segment.
-    ///
-    /// # Errors
-    /// [`CodecError`] for a `scale` that is not positive, a song longer than
-    /// `hmmly-audio` accepts, a cancelled run, or as [`Self::decode_segment`].
-    pub async fn decode(
-        &self,
-        frames: &[Frame],
-        scale: f32,
-        cancel: &AtomicBool,
-    ) -> Result<Planar, CodecError> {
-        join(frames, scale, cancel, async |frames| {
-            self.decode_segment(frames)
-        })
-        .await
-    }
 }
 
 /// The left and right channel of the decoder's output.
@@ -157,33 +140,86 @@ pub fn channels(out: Signal) -> Result<[Vec<f32>; 2], CodecError> {
     Ok([left, right])
 }
 
-/// [`EncodecDecoder::decode`] over any decoder of one segment.
-///
-/// # Errors
-/// As [`EncodecDecoder::decode`], and as `segment`.
-pub async fn join<E: From<CodecError>>(
-    frames: &[Frame],
-    scale: f32,
-    cancel: &AtomicBool,
-    mut segment: impl AsyncFnMut(&[Frame]) -> Result<[Vec<f32>; 2], E>,
-) -> Result<Planar, E> {
-    if !(scale.is_finite() && scale > 0.0) {
-        return Err(CodecError::Segment("scale").into());
-    }
-    check_length(frames.len())?;
-    let mut segments = Vec::new();
-    for (index, frames) in frames.chunks(SEGMENT_FRAMES).enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(CodecError::Cancelled.into());
+/// Encodes segments, on the CPU or a GPU. Its futures are not `Send`: a
+/// browser's are not.
+#[async_trait(?Send)]
+pub trait SegmentEncoder {
+    /// As [`EncodecEncoder::encode_segment`].
+    ///
+    /// # Errors
+    /// [`DeviceCodecError`]; a GPU that fails is not replaced by the CPU.
+    async fn encode_segment(
+        &self,
+        audio: &Planar,
+    ) -> Result<Vec<Frame>, DeviceCodecError<ComputeError>>;
+}
+
+/// Decodes segments, on the CPU or a GPU. Its futures are not `Send`: a
+/// browser's are not.
+#[async_trait(?Send)]
+pub trait SegmentDecoder {
+    /// As [`EncodecDecoder::decode_segment`].
+    ///
+    /// # Errors
+    /// [`DeviceCodecError`]; a GPU that fails is not replaced by the CPU.
+    async fn decode_segment(
+        &self,
+        frames: &[Frame],
+    ) -> Result<[Vec<f32>; 2], DeviceCodecError<ComputeError>>;
+
+    /// Decodes a song: consecutive segments of [`SEGMENT_FRAMES`] frames, each
+    /// multiplied by `scale` (the model's `decode_scale`) and joined. The
+    /// result is 48 kHz stereo and empty for no frames. `cancel` is checked
+    /// before every segment.
+    ///
+    /// # Errors
+    /// [`DeviceCodecError`] for a `scale` that is not positive, a song longer
+    /// than `hmmly-audio` accepts, a cancelled run, or as
+    /// [`Self::decode_segment`].
+    async fn decode(
+        &self,
+        frames: &[Frame],
+        scale: f32,
+        cancel: &AtomicBool,
+    ) -> Result<Planar, DeviceCodecError<ComputeError>> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(CodecError::Segment("scale").into());
         }
-        let [left, right] = segment(frames).await?;
-        segments.push(AudioFrame {
-            offset: index * STRIDE,
-            scale,
-            samples: Planar::from_channels(vec![left, right]).map_err(CodecError::from)?,
-        });
+        check_length(frames.len())?;
+        let mut segments = Vec::new();
+        for (index, frames) in frames.chunks(SEGMENT_FRAMES).enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CodecError::Cancelled.into());
+            }
+            let [left, right] = self.decode_segment(frames).await?;
+            segments.push(AudioFrame {
+                offset: index * STRIDE,
+                scale,
+                samples: Planar::from_channels(vec![left, right]).map_err(CodecError::from)?,
+            });
+        }
+        Ok(overlap_add(&segments).map_err(CodecError::from)?)
     }
-    Ok(overlap_add(&segments).map_err(CodecError::from)?)
+}
+
+#[async_trait(?Send)]
+impl SegmentEncoder for EncodecEncoder {
+    async fn encode_segment(
+        &self,
+        audio: &Planar,
+    ) -> Result<Vec<Frame>, DeviceCodecError<ComputeError>> {
+        Ok(Self::encode_segment(self, audio)?)
+    }
+}
+
+#[async_trait(?Send)]
+impl SegmentDecoder for EncodecDecoder {
+    async fn decode_segment(
+        &self,
+        frames: &[Frame],
+    ) -> Result<[Vec<f32>; 2], DeviceCodecError<ComputeError>> {
+        Ok(Self::decode_segment(self, frames)?)
+    }
 }
 
 /// Refuses, before any work, a song that could not be joined afterwards.
@@ -198,6 +234,27 @@ fn check_length(frames: usize) -> Result<(), CodecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_song_decodes_through_the_trait_and_bad_requests_are_refused() {
+        let cpu = EncodecDecoder::random(2).unwrap();
+        let decoder: &dyn SegmentDecoder = &cpu;
+        let frames = crate::check::codec_frames();
+        let go = AtomicBool::new(false);
+        let [left, _] = cpu.decode_segment(&frames).unwrap();
+        let song = pollster::block_on(decoder.decode(&frames, 2.0, &go)).unwrap();
+        let found = song.channel(0).unwrap();
+        assert_eq!(found.len(), left.len());
+        let refused = |scale, cancel| {
+            matches!(
+                pollster::block_on(decoder.decode(&frames, scale, cancel)),
+                Err(DeviceCodecError::Codec(_))
+            )
+        };
+        assert!(refused(0.0, &go));
+        assert!(refused(f32::NAN, &go));
+        assert!(refused(2.0, &AtomicBool::new(true)));
+    }
 
     #[test]
     fn an_hour_is_the_longest_song() {

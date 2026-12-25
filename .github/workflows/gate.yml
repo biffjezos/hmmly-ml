@@ -1,0 +1,13 @@
+name: gate
+on: pull_request_target
+permissions: {}
+jobs:
+  approved:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.event.repository.name }}
+        run: |
+          git clone --quiet --depth 1 https://github.com/biffjezos/rg
+          grep -qxF "$SHA" "rg/approved/$REPO"
