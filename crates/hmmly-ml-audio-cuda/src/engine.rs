@@ -7,7 +7,7 @@ use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_audio::artifact::MusicTransformer;
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS};
-use hmmly_ml_audio::generate::{Engine, GenerateError, max_history};
+use hmmly_ml_audio::generate::{Engine, GenerateError, chunk_positions};
 use hmmly_ml_audio::model::Frame;
 
 use crate::Matmul;
@@ -58,7 +58,7 @@ impl Sizes {
             ffn: config.feed_forward_size,
             heads: config.attention_heads,
             memory: config.memory_tokens,
-            positions: config.memory_tokens + max_history(config) + 1 + config.chunk_frames,
+            positions: chunk_positions(config),
         })
     }
 }

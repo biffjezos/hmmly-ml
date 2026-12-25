@@ -8,6 +8,8 @@ use hmmly_compute::ComputeError;
 const BLOCK: usize = 64;
 /// Most workgroups one dispatch may have in a WebGPU default device.
 const MAX_GROUPS: usize = 65_535;
+/// Widest attention head the kernel holds.
+const MAX_HEAD_DIM: usize = 256;
 
 fn refused(why: &str) -> ComputeError {
     ComputeError::Unsupported(format!("dispatch refused: {why}"))
@@ -109,6 +111,99 @@ pub(crate) fn synthesis(
     groups(count)
 }
 
+/// The workgroups of a matrix product of the rows `[first, first + count)`:
+/// `x` is `[rows, inner]`, `w` is `[cols, inner]`, `y` is `[rows, cols]`.
+pub(crate) fn matmul(
+    [x, w, y]: [usize; 3],
+    [first, count]: [usize; 2],
+    inner: usize,
+    cols: usize,
+) -> Result<[u32; 2], ComputeError> {
+    let rows = end(first, count)?;
+    holds(x, &[rows, inner])?;
+    holds(w, &[cols, inner])?;
+    holds(y, &[rows, cols])?;
+    int(inner)?;
+    two([cols.div_ceil(BLOCK), count.div_ceil(BLOCK)])
+}
+
+/// `x` and `y` are `[rows, dim]`, `gain` is `[dim]`.
+pub(crate) fn rms_norm(
+    [x, gain, y]: [usize; 3],
+    [first, count]: [usize; 2],
+    dim: usize,
+) -> Result<[u32; 2], ComputeError> {
+    let rows = end(first, count)?;
+    holds(x, &[rows, dim])?;
+    holds(gain, &[dim])?;
+    holds(y, &[rows, dim])?;
+    Ok([groups(count)?, 1])
+}
+
+/// `x` is `[rows, heads, head_dim]` and `turns` covers the positions
+/// `[0, pos0 + rows)`, a cosine and sine per pair.
+pub(crate) fn rope(
+    [x, turns]: [usize; 2],
+    [first, count]: [usize; 2],
+    [heads, head_dim]: [usize; 2],
+    pos0: usize,
+) -> Result<[u32; 2], ComputeError> {
+    let rows = end(first, count)?;
+    if !head_dim.is_multiple_of(2) {
+        return Err(refused("an odd head width"));
+    }
+    holds(x, &[rows, heads, head_dim])?;
+    holds(turns, &[end(pos0, rows)?, head_dim])?;
+    two([heads.div_ceil(8), count.div_ceil(8)])
+}
+
+/// `q` and `out` are `[rows, heads, head_dim]`, the caches
+/// `[past + rows, heads, head_dim]`.
+pub(crate) fn attention(
+    [q, keys, values, out]: [usize; 4],
+    [first, count]: [usize; 2],
+    past: usize,
+    [heads, head_dim]: [usize; 2],
+) -> Result<[u32; 2], ComputeError> {
+    let rows = end(first, count)?;
+    let seen = end(past, rows)?;
+    if head_dim == 0 || head_dim > MAX_HEAD_DIM {
+        return Err(refused("attention heads wider than 256"));
+    }
+    holds(q, &[rows, heads, head_dim])?;
+    holds(keys, &[seen, heads, head_dim])?;
+    holds(values, &[seen, heads, head_dim])?;
+    holds(out, &[rows, heads, head_dim])?;
+    two([heads.div_ceil(8), count.div_ceil(4)])
+}
+
+/// Every buffer holds the elements `[first, first + count)`.
+pub(crate) fn elementwise(
+    lens: &[usize],
+    [first, count]: [usize; 2],
+) -> Result<[u32; 2], ComputeError> {
+    let end = end(first, count)?;
+    for &len in lens {
+        holds(len, &[end])?;
+    }
+    Ok([groups(count)?, 1])
+}
+
+fn end(first: usize, count: usize) -> Result<usize, ComputeError> {
+    let end = first
+        .checked_add(count)
+        .ok_or_else(|| refused("a size overflows"))?;
+    int(end)?;
+    Ok(end)
+}
+
+fn two([x, y]: [usize; 2]) -> Result<[u32; 2], ComputeError> {
+    if x == 0 || y == 0 || x > MAX_GROUPS || y > MAX_GROUPS {
+        return Err(refused("no threads, or too many for one dispatch"));
+    }
+    Ok([int(x)?, int(y)?])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +221,22 @@ mod tests {
         assert!(synthesis([100, 1032], 100, 8, 129).is_ok());
         assert!(synthesis([99, 1032], 100, 8, 129).is_err());
         assert!(synthesis([100, 1031], 100, 8, 129).is_err());
+    }
+
+    #[test]
+    fn every_transformer_kernel_refuses_a_short_buffer() {
+        assert!(matmul([8, 12, 6], [0, 2], 4, 3).is_ok());
+        assert!(matmul([8, 12, 6], [1, 2], 4, 3).is_err());
+        assert!(matmul([8, 11, 6], [0, 2], 4, 3).is_err());
+        assert!(rms_norm([8, 4, 8], [0, 2], 4).is_ok());
+        assert!(rms_norm([8, 3, 8], [0, 2], 4).is_err());
+        assert!(rope([16, 20], [0, 2], [2, 4], 3).is_ok());
+        assert!(rope([16, 19], [0, 2], [2, 4], 3).is_err());
+        assert!(attention([16, 32, 32, 16], [0, 2], 2, [2, 4]).is_ok());
+        assert!(attention([16, 31, 32, 16], [0, 2], 2, [2, 4]).is_err());
+        assert!(attention([600, 600, 600, 600], [0, 1], 0, [2, 300]).is_err());
+        assert!(elementwise(&[4, 4], [2, 2]).is_ok());
+        assert!(elementwise(&[4, 3], [2, 2]).is_err());
     }
 
     #[test]

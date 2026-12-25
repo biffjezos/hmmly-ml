@@ -7,7 +7,7 @@ use hmmly_compute::ComputeError;
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_audio::spectral::{Engine, Frames, Model, SpectralError};
 
-use crate::gpu::Gpu;
+use crate::gpu::{self, Gpu};
 use crate::shape;
 
 /// Frame values one dispatch of training reads, about.
@@ -41,8 +41,9 @@ struct Params {
 }
 
 impl Params {
+    /// Eight integers and the temperature.
     fn bytes(&self) -> Result<Vec<u8>, ComputeError> {
-        let ints = [
+        let mut bytes = gpu::words(&[
             self.bins,
             self.count,
             self.rows,
@@ -51,17 +52,9 @@ impl Params {
             self.hop,
             self.start,
             self.samples,
-        ];
-        let mut bytes = Vec::with_capacity(48);
-        for value in ints {
-            let value = u32::try_from(value)
-                .map_err(|_| ComputeError::Unsupported("a size is too large".to_owned()))?;
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
+        ])?;
         bytes.extend_from_slice(&self.temperature.to_le_bytes());
-        // A uniform struct's size is a multiple of 16.
-        bytes.resize(48, 0);
-        Ok(bytes)
+        Ok(gpu::padded(bytes))
     }
 }
 
@@ -80,36 +73,14 @@ impl SpectralEngine {
     /// # Errors
     /// If the device refuses them.
     pub async fn new(device: &WgpuDevice) -> Result<Self, WgpuSpectralError> {
-        Self::on(Gpu {
-            device: device.device().clone(),
-            queue: device.queue().clone(),
-        })
-        .await
+        Self::on(Gpu::new(device)).await
     }
 
     pub(crate) async fn on(gpu: Gpu) -> Result<Self, WgpuSpectralError> {
         let build = gpu.clone();
         gpu.guarded(async move {
-            let module = build
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("spectral"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        include_str!("../kernels/spectral.wgsl").into(),
-                    ),
-                });
-            let pipeline = |entry| {
-                build
-                    .device
-                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                        label: Some(entry),
-                        layout: None,
-                        module: &module,
-                        entry_point: Some(entry),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        cache: None,
-                    })
-            };
+            let source = include_str!("../kernels/spectral.wgsl");
+            let pipeline = |entry| gpu::pipeline(&build.device, source, entry);
             Ok(Self {
                 mean_add: pipeline("mean_add"),
                 transitions: pipeline("transitions"),
@@ -131,10 +102,10 @@ impl SpectralEngine {
             (model.frames_learned() + count) as f32,
         );
         let start: Vec<f32> = model.mean().iter().map(|mean| mean * learned).collect();
-        let sum = self.gpu.upload(&start);
+        let sum = self.gpu.upload(&start)?;
         let per_dispatch = (VALUES_PER_DISPATCH / bins).max(1);
         for chunk in values.chunks(per_dispatch * bins) {
-            let batch = self.gpu.upload(chunk);
+            let batch = self.gpu.upload(chunk)?;
             let params = Params {
                 bins,
                 count: chunk.len() / bins,
@@ -143,7 +114,7 @@ impl SpectralEngine {
             let groups = shape::mean_add([sum.len, batch.len], params.count, bins)?;
             let storage = [(1, &sum), (2, &batch)];
             self.gpu
-                .dispatch(&self.mean_add, &params.bytes()?, &storage, groups);
+                .dispatch(&self.mean_add, &params.bytes()?, &storage, [groups, 1]);
         }
         let mut mean = self.gpu.download(&sum).await?;
         for value in &mut mean {
@@ -160,8 +131,8 @@ impl SpectralEngine {
                 let both = values.get(at..at + 2 * bins).ok_or(SpectralError::Frames)?;
                 gathered.extend_from_slice(both);
             }
-            let batch = self.gpu.upload(&gathered);
-            let out = self.gpu.zeros(pairs * bins);
+            let batch = self.gpu.upload(&gathered)?;
+            let out = self.gpu.zeros(pairs * bins)?;
             let params = Params {
                 bins,
                 count: pairs,
@@ -170,7 +141,7 @@ impl SpectralEngine {
             let groups = shape::transitions([out.len, batch.len], pairs, bins)?;
             let storage = [(1, &out), (2, &batch)];
             self.gpu
-                .dispatch(&self.transitions, &params.bytes()?, &storage, groups);
+                .dispatch(&self.transitions, &params.bytes()?, &storage, [groups, 1]);
             transitions.extend(self.gpu.download(&out).await?);
         }
         model.learn(count, mean, &transitions)?;
@@ -187,12 +158,12 @@ impl SpectralEngine {
         let song = model.synthesis(seconds)?;
         let bins = model.bins();
         let rows = model.transitions().len() / bins;
-        let mean = self.gpu.upload(model.mean());
+        let mean = self.gpu.upload(model.mean())?;
         // A buffer may not be empty; with no rows the kernel does not read it.
         let transitions = if rows == 0 {
-            self.gpu.upload(&[0.0])
+            self.gpu.upload(&[0.0])?
         } else {
-            self.gpu.upload(model.transitions())
+            self.gpu.upload(model.transitions())?
         };
         let mut audio = Vec::new();
         audio
@@ -205,7 +176,7 @@ impl SpectralEngine {
             let count = SAMPLES_PER_DISPATCH.min(song.samples - start);
             let (first_frame, window) =
                 shape::overlapping(start, count, [song.frames, song.nfft, song.hop])?;
-            let spectra = self.gpu.zeros(window * bins);
+            let spectra = self.gpu.zeros(window * bins)?;
             let params = Params {
                 bins,
                 count: window,
@@ -218,9 +189,9 @@ impl SpectralEngine {
                 shape::spectra([spectra.len, mean.len, transitions.len], window, bins, rows)?;
             let storage = [(1, &spectra), (2, &mean), (3, &transitions)];
             self.gpu
-                .dispatch(&self.spectra, &params.bytes()?, &storage, groups);
+                .dispatch(&self.spectra, &params.bytes()?, &storage, [groups, 1]);
 
-            let out = self.gpu.zeros(count);
+            let out = self.gpu.zeros(count)?;
             let params = Params {
                 bins,
                 rows: song.frames,
@@ -234,7 +205,7 @@ impl SpectralEngine {
             let groups = shape::synthesis([out.len, spectra.len], count, window, bins)?;
             let storage = [(1, &out), (2, &spectra)];
             self.gpu
-                .dispatch(&self.synthesis, &params.bytes()?, &storage, groups);
+                .dispatch(&self.synthesis, &params.bytes()?, &storage, [groups, 1]);
             // Reading each piece back also lets a browser see a cancel.
             audio.extend(self.gpu.download(&out).await?);
         }

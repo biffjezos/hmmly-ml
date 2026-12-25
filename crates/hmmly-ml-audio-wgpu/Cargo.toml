@@ -10,6 +10,7 @@ publish.workspace = true
 hmmly-compute.workspace = true
 hmmly-compute-wgpu.workspace = true
 hmmly-ml-audio = { path = "../hmmly-ml-audio" }
+hmmly-ml-llm-ops = { path = "../hmmly-ml-llm-ops" }
 thiserror.workspace = true
 wgpu.workspace = true
 

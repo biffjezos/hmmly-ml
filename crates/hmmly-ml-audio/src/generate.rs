@@ -165,6 +165,13 @@ pub async fn generate(
     song(engine, frames, options, cancel, on_chunk).await
 }
 
+/// The most positions one chunk holds: the memory tokens, the history, the
+/// start token and the new frames.
+#[must_use]
+pub fn chunk_positions(config: &GeneratorConfig) -> usize {
+    config.memory_tokens + max_history(config) + 1 + config.chunk_frames
+}
+
 /// The longest history a chunk carries.
 #[must_use]
 pub fn max_history(config: &GeneratorConfig) -> usize {
