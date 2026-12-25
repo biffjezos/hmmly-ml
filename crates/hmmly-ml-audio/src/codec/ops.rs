@@ -232,12 +232,20 @@ impl Conv {
 }
 
 impl Upsample {
-    /// The weights, `[in, out, kernel]`, reordered to `[out * kernel, in]`.
+    /// The inputs of an upsampling stage of the decoder: twice its outputs.
     #[must_use]
-    pub fn transposed_weight(&self, inputs: usize) -> Vec<f32> {
+    pub fn inputs(&self) -> usize {
+        2 * self.bias.len()
+    }
+
+    /// The weights, `[in, out, kernel]`, reordered to `[out * kernel, in]`.
+    ///
+    /// # Errors
+    /// [`OpError`] if the memory for the copy cannot be had.
+    pub fn transposed_weight(&self, inputs: usize) -> Result<Vec<f32>, OpError> {
         let outputs = self.bias.len();
         let kernel = self.weight.len() / (outputs * inputs).max(1);
-        let mut out = Vec::with_capacity(self.weight.len());
+        let mut out = reserve_f32(self.weight.len())?;
         for channel in 0..outputs {
             for tap in 0..kernel {
                 out.extend(
@@ -245,7 +253,7 @@ impl Upsample {
                 );
             }
         }
-        out
+        Ok(out)
     }
 
     /// Lengthens the signal `stride` times.
@@ -266,7 +274,7 @@ impl Upsample {
             inner: x.channels,
             cols: time,
         };
-        let transposed = self.transposed_weight(x.channels);
+        let transposed = self.transposed_weight(x.channels)?;
         let parts = matmul_f32(&transposed, Transpose::No, &x.data, Transpose::No, shape)?;
         let mut data = zeroed_f32(channels.checked_mul(full).ok_or(OpError::Overflow)?)?;
         for (i, part) in parts.chunks_exact(time).enumerate() {

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use hmmly_audio::encodec::{Frame as AudioFrame, STRIDE, overlap_add};
 use hmmly_audio::{AudioError, MAX_DURATION_SECONDS, Planar};
+use hmmly_compute::ComputeError;
 use thiserror::Error;
 
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, FRAME_RATE};
@@ -50,6 +51,17 @@ pub enum CodecError {
     /// The cancel flag was set.
     #[error("decoding was cancelled")]
     Cancelled,
+}
+
+/// Why `EnCodec` failed on a GPU.
+#[derive(Debug, Error)]
+pub enum DeviceCodecError {
+    /// The input or output was refused, as on the CPU.
+    #[error(transparent)]
+    Codec(#[from] CodecError),
+    /// The device failed. Nothing falls back to the CPU.
+    #[error(transparent)]
+    Device(#[from] ComputeError),
 }
 
 /// The loaded decoder.

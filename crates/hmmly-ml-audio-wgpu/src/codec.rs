@@ -9,12 +9,11 @@ use hmmly_audio::Planar;
 use hmmly_compute::ComputeError;
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_audio::codec::{
-    CodecError, Conv, ConvShape, DecoderNet, EncodecDecoder, EncodecEncoder, EncoderNet, Lstm,
-    Norm, Ops, Signal, UpShape, Upsample, channels, join,
+    Conv, ConvShape, DecoderNet, DeviceCodecError, EncodecDecoder, EncodecEncoder, EncoderNet,
+    Lstm, NORM_EPS, Norm, Ops, Signal, UpShape, Upsample, channels, join,
 };
 use hmmly_ml_audio::model::Frame;
 use hmmly_ml_llm_ops::wgsl;
-use thiserror::Error;
 
 use crate::gpu::{
     self, ELEMENTS_PER_DISPATCH, Gpu, Values, WORK_PER_DISPATCH, padded, pieces, words,
@@ -23,17 +22,6 @@ use crate::shape;
 
 /// Values one block of a sum adds.
 const SUMMED: usize = 256;
-
-/// Why `EnCodec` failed on the device.
-#[derive(Debug, Error)]
-pub enum WgpuCodecError {
-    /// The input or output was refused, as on the CPU.
-    #[error(transparent)]
-    Codec(#[from] CodecError),
-    /// The device failed. Nothing falls back to the CPU.
-    #[error(transparent)]
-    Device(#[from] ComputeError),
-}
 
 /// The fields of the kernels' `Params`.
 #[derive(Default, Clone, Copy)]
@@ -46,6 +34,8 @@ struct Params {
     length: usize,
     first: usize,
     count: usize,
+    /// Values one block of a sum adds.
+    block: usize,
 }
 
 struct Pipelines {
@@ -150,9 +140,10 @@ impl Device {
         storage: &[(u32, &Values)],
         groups: [u32; 2],
     ) -> Result<(), ComputeError> {
-        let bytes = words(&[
-            p.channels, p.time, p.kernel, p.stride, p.left, p.length, p.first, p.count,
+        let mut bytes = words(&[
+            p.channels, p.time, p.kernel, p.stride, p.left, p.length, p.first, p.count, p.block,
         ])?;
+        bytes.extend_from_slice(&NORM_EPS.to_le_bytes());
         self.gpu.dispatch(pipeline, &padded(bytes), storage, groups);
         Ok(())
     }
@@ -204,7 +195,11 @@ impl Device {
             return Err(refused("weight size"));
         }
         Ok(DeviceUpsample {
-            weight: self.gpu.upload(&layer.transposed_weight(inputs))?,
+            weight: self.gpu.upload(
+                &layer
+                    .transposed_weight(inputs)
+                    .map_err(|error| ComputeError::Allocation(error.to_string()))?,
+            )?,
             bias: self.gpu.upload(&layer.bias)?,
             norm: self.norm(&layer.norm)?,
             outputs,
@@ -252,6 +247,7 @@ impl Device {
             let p = Params {
                 length: len,
                 count,
+                block: SUMMED,
                 ..Params::default()
             };
             if let (Some(mean), None) = (about, &current) {
@@ -347,6 +343,7 @@ impl Ops for Device {
                 length,
                 first,
                 count,
+                ..Params::default()
             };
             let storage = [(1, &columns), (2, &x.data)];
             self.run(&self.pipelines.gather, p, &storage, groups)?;
@@ -503,16 +500,19 @@ impl<'a> WgpuEncodecEncoder<'a> {
     /// Puts `encoder` on `device`.
     ///
     /// # Errors
-    /// [`WgpuCodecError::Device`] if the device cannot hold the layers or
+    /// [`DeviceCodecError::Device`] if the device cannot hold the layers or
     /// refuses the kernels.
     pub async fn new(
         device: &WgpuDevice,
         encoder: &'a EncodecEncoder,
-    ) -> Result<Self, WgpuCodecError> {
+    ) -> Result<Self, DeviceCodecError> {
         Self::on(Gpu::new(device), encoder).await
     }
 
-    pub(crate) async fn on(gpu: Gpu, encoder: &'a EncodecEncoder) -> Result<Self, WgpuCodecError> {
+    pub(crate) async fn on(
+        gpu: Gpu,
+        encoder: &'a EncodecEncoder,
+    ) -> Result<Self, DeviceCodecError> {
         gpu.clone()
             .guarded(async move {
                 let device = Device::new(gpu);
@@ -532,13 +532,13 @@ impl<'a> WgpuEncodecEncoder<'a> {
     /// As [`EncodecEncoder::encode_segment`].
     ///
     /// # Errors
-    /// [`WgpuCodecError`].
-    pub async fn encode_segment(&self, audio: &Planar) -> Result<Vec<Frame>, WgpuCodecError> {
+    /// [`DeviceCodecError`].
+    pub async fn encode_segment(&self, audio: &Planar) -> Result<Vec<Frame>, DeviceCodecError> {
         Ok(self.host.codes(&self.embedding(audio).await?)?)
     }
 
     /// The network's output, before quantisation.
-    pub(crate) async fn embedding(&self, audio: &Planar) -> Result<Signal, WgpuCodecError> {
+    pub(crate) async fn embedding(&self, audio: &Planar) -> Result<Signal, DeviceCodecError> {
         let signal = EncodecEncoder::signal(audio)?;
         let device = &self.device;
         device
@@ -567,18 +567,20 @@ impl<'a> WgpuEncodecDecoder<'a> {
     pub async fn new(
         device: &WgpuDevice,
         decoder: &'a EncodecDecoder,
-    ) -> Result<Self, WgpuCodecError> {
+    ) -> Result<Self, DeviceCodecError> {
         Self::on(Gpu::new(device), decoder).await
     }
 
-    pub(crate) async fn on(gpu: Gpu, decoder: &'a EncodecDecoder) -> Result<Self, WgpuCodecError> {
+    pub(crate) async fn on(
+        gpu: Gpu,
+        decoder: &'a EncodecDecoder,
+    ) -> Result<Self, DeviceCodecError> {
         gpu.clone()
             .guarded(async move {
                 let device = Device::new(gpu);
-                // An upsampling stage's inputs are twice its outputs.
                 let net = decoder.net().try_map(
                     |layer| device.convolution(layer),
-                    |layer| device.transposed(layer, 2 * layer.bias.len()),
+                    |layer| device.transposed(layer, layer.inputs()),
                     |layer| device.lstm_layer(layer),
                 )?;
                 Ok(Self {
@@ -593,8 +595,11 @@ impl<'a> WgpuEncodecDecoder<'a> {
     /// As [`EncodecDecoder::decode_segment`].
     ///
     /// # Errors
-    /// [`WgpuCodecError`].
-    pub async fn decode_segment(&self, frames: &[Frame]) -> Result<[Vec<f32>; 2], WgpuCodecError> {
+    /// [`DeviceCodecError`].
+    pub async fn decode_segment(
+        &self,
+        frames: &[Frame],
+    ) -> Result<[Vec<f32>; 2], DeviceCodecError> {
         let embedded = self.host.embed(frames)?;
         let device = &self.device;
         device
@@ -610,13 +615,13 @@ impl<'a> WgpuEncodecDecoder<'a> {
     /// As [`EncodecDecoder::decode`].
     ///
     /// # Errors
-    /// [`WgpuCodecError`].
+    /// [`DeviceCodecError`].
     pub async fn decode(
         &self,
         frames: &[Frame],
         scale: f32,
         cancel: &AtomicBool,
-    ) -> Result<Planar, WgpuCodecError> {
+    ) -> Result<Planar, DeviceCodecError> {
         join(frames, scale, cancel, async |frames| {
             self.decode_segment(frames).await
         })

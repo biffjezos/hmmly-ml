@@ -12,6 +12,9 @@ struct Params {
     // The first row, step or element of this dispatch.
     first: u32,
     count: u32,
+    // Values one block of a sum adds, and the normalisation's epsilon.
+    block: u32,
+    eps: f32,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -20,9 +23,6 @@ struct Params {
 @group(0) @binding(3) var<storage, read> b: array<f32>;
 @group(0) @binding(4) var<storage, read> c: array<f32>;
 @group(0) @binding(5) var<storage, read_write> cell: array<f32>;
-
-const BLOCK: u32 = 256u;
-const EPS: f32 = 1e-5;
 
 // out[t, channel * kernel + tap]: the samples output step t of a convolution
 // sees, from a[channels, time] with `left` reflected samples in front. A
@@ -99,7 +99,7 @@ fn trim(@builtin(global_invocation_id) id: vec3<u32>) {
 fn sum(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.count) { return; }
     var total = 0.0;
-    for (var i = id.x * BLOCK; i < min((id.x + 1u) * BLOCK, p.length); i++) {
+    for (var i = id.x * p.block; i < min((id.x + 1u) * p.block, p.length); i++) {
         total += a[i];
     }
     out[id.x] = total;
@@ -110,7 +110,7 @@ fn sum(@builtin(global_invocation_id) id: vec3<u32>) {
 fn squares(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.count) { return; }
     var total = 0.0;
-    for (var i = id.x * BLOCK; i < min((id.x + 1u) * BLOCK, p.length); i++) {
+    for (var i = id.x * p.block; i < min((id.x + 1u) * p.block, p.length); i++) {
         let from_mean = a[i] - b[0];
         total += from_mean * from_mean;
     }
@@ -126,7 +126,7 @@ fn mean() {
 // out[1]: the inverse standard deviation from the sum of squares a[0].
 @compute @workgroup_size(1)
 fn inverse() {
-    out[1] = inverseSqrt(a[0] / f32(p.length) + EPS);
+    out[1] = inverseSqrt(a[0] / f32(p.length) + p.eps);
 }
 
 // The rest of the normalisation: b = [mean, inverse deviation], then gain a

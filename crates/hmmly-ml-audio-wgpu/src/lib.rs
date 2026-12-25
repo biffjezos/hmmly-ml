@@ -14,6 +14,6 @@ mod spectral;
 mod test_device;
 mod transformer;
 
-pub use codec::{WgpuCodecError, WgpuEncodecDecoder, WgpuEncodecEncoder};
-pub use spectral::{SpectralEngine, WgpuSpectralError};
+pub use codec::{WgpuEncodecDecoder, WgpuEncodecEncoder};
+pub use spectral::SpectralEngine;
 pub use transformer::WgpuEngine;

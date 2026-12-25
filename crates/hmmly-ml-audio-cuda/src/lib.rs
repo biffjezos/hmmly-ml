@@ -29,8 +29,8 @@ mod shape;
 mod spectral;
 mod train;
 
-pub use codec::{CudaCodecError, CudaEncodecDecoder, CudaEncodecEncoder};
+pub use codec::{CudaEncodecDecoder, CudaEncodecEncoder};
 pub use engine::CudaEngine;
 pub use precision::Matmul;
-pub use spectral::{CudaSpectralError, SpectralEngine};
+pub use spectral::SpectralEngine;
 pub use train::CudaTrainer;

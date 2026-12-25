@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use hmmly_compute::ComputeError;
 use hmmly_compute_wgpu::WgpuDevice;
-use hmmly_ml_audio::spectral::{Engine, Frames, Model, SpectralError};
+use hmmly_ml_audio::spectral::{DeviceSpectralError, Engine, Frames, Model, SpectralError};
 
 use crate::gpu::{self, Gpu};
 use crate::shape;
@@ -14,17 +14,6 @@ use crate::shape;
 const VALUES_PER_DISPATCH: usize = 1 << 19;
 /// Samples one dispatch of synthesis makes.
 const SAMPLES_PER_DISPATCH: usize = 1 << 13;
-
-/// Why the device did not do what was asked.
-#[derive(Debug, thiserror::Error)]
-pub enum WgpuSpectralError {
-    /// The model or the request is refused, or was cancelled.
-    #[error(transparent)]
-    Spectral(#[from] SpectralError),
-    /// The device refused.
-    #[error(transparent)]
-    Compute(#[from] ComputeError),
-}
 
 /// The fields of the kernels' `Params`.
 #[derive(Default)]
@@ -72,11 +61,11 @@ impl SpectralEngine {
     ///
     /// # Errors
     /// If the device refuses them.
-    pub async fn new(device: &WgpuDevice) -> Result<Self, WgpuSpectralError> {
+    pub async fn new(device: &WgpuDevice) -> Result<Self, DeviceSpectralError> {
         Self::on(Gpu::new(device)).await
     }
 
-    pub(crate) async fn on(gpu: Gpu) -> Result<Self, WgpuSpectralError> {
+    pub(crate) async fn on(gpu: Gpu) -> Result<Self, DeviceSpectralError> {
         let build = gpu.clone();
         gpu.guarded(async move {
             let source = include_str!("../kernels/spectral.wgsl");
@@ -92,7 +81,7 @@ impl SpectralEngine {
         .await
     }
 
-    async fn learn(&self, model: &mut Model, frames: &Frames) -> Result<(), WgpuSpectralError> {
+    async fn learn(&self, model: &mut Model, frames: &Frames) -> Result<(), DeviceSpectralError> {
         let sampling = model.prepare(frames)?;
         let (bins, count) = (frames.bins(), frames.count());
         let values = frames.values();
@@ -154,7 +143,7 @@ impl SpectralEngine {
         seconds: f32,
         temperature: f32,
         cancel: &AtomicBool,
-    ) -> Result<Vec<f32>, WgpuSpectralError> {
+    ) -> Result<Vec<f32>, DeviceSpectralError> {
         let song = model.synthesis(seconds)?;
         let bins = model.bins();
         let rows = model.transitions().len() / bins;
@@ -214,7 +203,7 @@ impl SpectralEngine {
 }
 
 impl Engine for SpectralEngine {
-    type Error = WgpuSpectralError;
+    type Error = DeviceSpectralError;
 
     async fn train(&self, model: &mut Model, frames: &Frames) -> Result<(), Self::Error> {
         self.gpu.guarded(self.learn(model, frames)).await
@@ -298,7 +287,7 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         assert!(matches!(
             block_on(engine.generate(&reference, 1.0, 0.8, &cancelled)),
-            Err(WgpuSpectralError::Spectral(SpectralError::Cancelled))
+            Err(DeviceSpectralError::Spectral(SpectralError::Cancelled))
         ));
     }
 }
