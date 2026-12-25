@@ -191,7 +191,7 @@ impl<R: Real> Engine for Core<'_, R> {
         self.model
     }
 
-    fn start(
+    async fn start(
         &mut self,
         state: Option<&[f32]>,
         frames: &[Frame],
@@ -202,13 +202,13 @@ impl<R: Real> Engine for Core<'_, R> {
         self.run(&input)
     }
 
-    fn step(&mut self, frame: Frame) -> Result<Vec<f32>, GenerateError> {
+    async fn step(&mut self, frame: Frame) -> Result<Vec<f32>, GenerateError> {
         let mut input = Vec::new();
         self.model.embed(&mut input, &[frame]);
         self.run(&input)
     }
 
-    fn logits(&mut self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], GenerateError> {
+    async fn logits(&mut self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], GenerateError> {
         let hidden = self.sizes.hidden;
         self.runtime
             .write(&R::store(self.dtype, row), &mut self.row.as_view_mut())
@@ -236,19 +236,19 @@ impl Engine for CudaEngine<'_> {
         held!(&self.held, engine => engine.model)
     }
 
-    fn start(
+    async fn start(
         &mut self,
         state: Option<&[f32]>,
         frames: &[Frame],
     ) -> Result<Vec<f32>, GenerateError> {
-        held!(&mut self.held, engine => engine.start(state, frames))
+        held!(&mut self.held, engine => engine.start(state, frames).await)
     }
 
-    fn step(&mut self, frame: Frame) -> Result<Vec<f32>, GenerateError> {
-        held!(&mut self.held, engine => engine.step(frame))
+    async fn step(&mut self, frame: Frame) -> Result<Vec<f32>, GenerateError> {
+        held!(&mut self.held, engine => engine.step(frame).await)
     }
 
-    fn logits(&mut self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], GenerateError> {
-        held!(&mut self.held, engine => engine.logits(row))
+    async fn logits(&mut self, row: &[f32]) -> Result<[Vec<f32>; CODEBOOKS], GenerateError> {
+        held!(&mut self.held, engine => engine.logits(row).await)
     }
 }

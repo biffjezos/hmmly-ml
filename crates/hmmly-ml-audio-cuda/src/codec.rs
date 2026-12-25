@@ -386,7 +386,7 @@ impl<'a> CudaEncodecEncoder<'a> {
     ///
     /// # Errors
     /// [`CudaCodecError`].
-    pub fn encode_segment(&self, audio: &Planar) -> Result<Vec<Frame>, CudaCodecError> {
+    pub async fn encode_segment(&self, audio: &Planar) -> Result<Vec<Frame>, CudaCodecError> {
         Ok(self.host.codes(&self.embedding(audio)?)?)
     }
 
@@ -444,7 +444,7 @@ impl<'a> CudaEncodecDecoder<'a> {
     ///
     /// # Errors
     /// [`CudaCodecError`].
-    pub fn decode_segment(&self, frames: &[Frame]) -> Result<[Vec<f32>; 2], CudaCodecError> {
+    pub async fn decode_segment(&self, frames: &[Frame]) -> Result<[Vec<f32>; 2], CudaCodecError> {
         let input = self.device.upload(&self.host.embed(frames)?)?;
         let output = self.net.forward(&self.device, &input)?;
         Ok(channels(self.device.download(&output)?)?)
@@ -454,12 +454,15 @@ impl<'a> CudaEncodecDecoder<'a> {
     ///
     /// # Errors
     /// [`CudaCodecError`].
-    pub fn decode(
+    pub async fn decode(
         &self,
         frames: &[Frame],
         scale: f32,
         cancel: &AtomicBool,
     ) -> Result<Planar, CudaCodecError> {
-        join(frames, scale, cancel, |frames| self.decode_segment(frames))
+        join(frames, scale, cancel, async |frames| {
+            self.decode_segment(frames).await
+        })
+        .await
     }
 }

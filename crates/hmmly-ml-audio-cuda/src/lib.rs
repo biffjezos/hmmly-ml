@@ -10,6 +10,12 @@
 //! implements [`hmmly_ml_audio::train::TrainEngine`], so the run over the
 //! data, settings, checkpoints and resume are the CPU's too.
 
+// The interfaces are asynchronous for the browser's sake; CUDA itself waits.
+#![expect(
+    clippy::unused_async,
+    reason = "these methods share their signatures with backends that do await"
+)]
+
 mod attention;
 pub mod check;
 mod codec;
@@ -18,7 +24,6 @@ mod engine;
 mod forward;
 mod kernels;
 mod layout;
-pub mod memory;
 mod precision;
 mod shape;
 mod spectral;

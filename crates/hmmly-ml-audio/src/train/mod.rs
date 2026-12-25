@@ -124,6 +124,10 @@ impl Settings {
 }
 
 /// A device that trains one model.
+#[expect(
+    async_fn_in_trait,
+    reason = "a browser's futures are not Send, so the trait does not ask for it"
+)]
 pub trait TrainEngine {
     /// How many chunks a step is meant to take: one for each device that
     /// computes gradients.
@@ -135,7 +139,7 @@ pub trait TrainEngine {
     ///
     /// # Errors
     /// [`TrainError`] if the step failed; the weights are then unchanged.
-    fn step_batch(
+    async fn step_batch(
         &mut self,
         chunks: &[Chunk<'_>],
         learning_rate: f32,
@@ -145,13 +149,13 @@ pub trait TrainEngine {
     ///
     /// # Errors
     /// [`TrainError`] if the pass failed.
-    fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError>;
+    async fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError>;
 
     /// The model and optimizer as they are now.
     ///
     /// # Errors
     /// [`TrainError`] if they cannot be read from the device.
-    fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError>;
+    async fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError>;
 
     /// The number of steps taken, including those before a resume.
     fn steps(&self) -> u64;
@@ -365,8 +369,8 @@ impl<'a> Recordings<'a> {
 /// # Errors
 /// [`TrainError`] for data that does not fit, a diverged loss, a failed pass
 /// or a failed handler.
-pub fn train(
-    engine: &mut dyn TrainEngine,
+pub async fn train(
+    engine: &mut impl TrainEngine,
     data: Data<'_>,
     settings: &mut dyn FnMut() -> Settings,
     cancel: &AtomicBool,
@@ -389,13 +393,13 @@ pub fn train(
         for batch in Batches::new(&train, engine.batch()) {
             if cancel.load(Ordering::Relaxed) {
                 if engine.steps() > 0 {
-                    save(engine, on_event)?;
+                    save(engine, on_event).await?;
                 }
                 return Ok(RunEnd::Cancelled);
             }
             current = current.updated(settings());
             let chunks: Vec<Chunk<'_>> = batch.iter().map(|&e| recordings.chunk(e)).collect();
-            let outcomes = engine.step_batch(&chunks, current.learning_rate)?;
+            let outcomes = engine.step_batch(&chunks, current.learning_rate).await?;
             done += chunks.len();
             for (chunk, (loss, state)) in chunks.into_iter().zip(outcomes) {
                 recordings.keep(chunk, state, &config);
@@ -403,7 +407,7 @@ pub fn train(
             }
             let step = engine.steps();
             if step.is_multiple_of(u64::from(current.checkpoint_every)) {
-                save(engine, on_event)?;
+                save(engine, on_event).await?;
             }
             #[expect(clippy::cast_precision_loss, reason = "a mean for reporting")]
             let loss = total / done as f32;
@@ -415,7 +419,7 @@ pub fn train(
             })
             .map_err(TrainError::Other)?;
         }
-        save(engine, on_event)?;
+        save(engine, on_event).await?;
         // Validation runs through each recording again, from its start.
         let mut recordings = Recordings::default();
         let mut total = 0.0;
@@ -424,7 +428,7 @@ pub fn train(
                 return Ok(RunEnd::Cancelled);
             }
             let chunk = recordings.chunk(example);
-            let (loss, state) = engine.evaluate(&chunk)?;
+            let (loss, state) = engine.evaluate(&chunk).await?;
             recordings.keep(chunk, state, &config);
             total += loss;
         }
@@ -436,11 +440,11 @@ pub fn train(
     }
 }
 
-fn save(
-    engine: &mut dyn TrainEngine,
+async fn save(
+    engine: &mut impl TrainEngine,
     on_event: &mut dyn FnMut(Event<'_>) -> Result<(), String>,
 ) -> Result<(), TrainError> {
-    let (model, optimizer) = engine.snapshot()?;
+    let (model, optimizer) = engine.snapshot().await?;
     on_event(Event::Checkpoint { model, optimizer }).map_err(TrainError::Other)
 }
 

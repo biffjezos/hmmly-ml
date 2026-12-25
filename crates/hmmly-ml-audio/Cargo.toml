@@ -18,5 +18,8 @@ thiserror.workspace = true
 [lib]
 crate-type = ["rlib"]
 
+[dev-dependencies]
+pollster.workspace = true
+
 [lints]
 workspace = true

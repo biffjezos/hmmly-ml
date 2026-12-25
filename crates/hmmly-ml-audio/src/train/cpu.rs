@@ -60,7 +60,7 @@ impl TrainEngine for CpuTrainer {
         1
     }
 
-    fn step_batch(
+    async fn step_batch(
         &mut self,
         chunks: &[Chunk<'_>],
         learning_rate: f32,
@@ -91,7 +91,7 @@ impl TrainEngine for CpuTrainer {
         })
     }
 
-    fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
+    async fn evaluate(&mut self, chunk: &Chunk<'_>) -> Result<(f32, Vec<f32>), TrainError> {
         let Outcome { loss, state } = run(&self.model, &sequence(chunk, 1.0), None)?;
         if !loss.is_finite() {
             return Err(TrainError::Diverged);
@@ -99,7 +99,7 @@ impl TrainEngine for CpuTrainer {
         Ok((loss, state))
     }
 
-    fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
+    async fn snapshot(&mut self) -> Result<(&MusicTransformer, &AdamW), TrainError> {
         Ok((&self.model, &self.optimizer))
     }
 

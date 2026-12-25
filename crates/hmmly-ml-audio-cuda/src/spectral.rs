@@ -75,7 +75,7 @@ impl SpectralEngine {
     ///
     /// # Errors
     /// As [`hmmly_ml_audio::spectral::cpu::train`], and if the card fails.
-    pub fn train(&self, model: &mut Model, frames: &Frames) -> Result<(), CudaSpectralError> {
+    pub async fn train(&self, model: &mut Model, frames: &Frames) -> Result<(), CudaSpectralError> {
         let sampling = model.prepare(frames)?;
         let (bins, count) = (frames.bins(), frames.count());
         let batch = self.stream.clone_htod(frames.values())?;
@@ -122,7 +122,7 @@ impl SpectralEngine {
     ///
     /// # Errors
     /// As [`hmmly_ml_audio::spectral::cpu::generate`], and if the card fails.
-    pub fn generate(
+    pub async fn generate(
         &self,
         model: &Model,
         seconds: f32,
