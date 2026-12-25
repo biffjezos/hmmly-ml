@@ -2,6 +2,8 @@
 //! runs. Each function refuses buffers too short for every element the kernel
 //! of the same name indexes.
 
+use hmmly_compute_cuda::Grid;
+
 /// Threads of the one-dimensional blocks. A power of two: the kernels reduce
 /// within a block by halving.
 pub(crate) const BLOCK: u32 = 256;
@@ -16,13 +18,6 @@ const MAX_INT: usize = (i32::MAX - 1024) as usize;
 /// Why a launch is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BadShape(pub(crate) &'static str);
-
-/// Grid and block of one launch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Grid {
-    pub(crate) grid: (u32, u32, u32),
-    pub(crate) block: (u32, u32, u32),
-}
 
 fn int(value: usize) -> Result<i32, BadShape> {
     if value == 0 || value > MAX_INT {

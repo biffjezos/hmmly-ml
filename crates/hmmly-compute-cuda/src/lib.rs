@@ -27,6 +27,7 @@
 mod buffer;
 mod class;
 mod detect;
+mod launch;
 mod source;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -38,6 +39,7 @@ use hmmly_compute::{ComputeBackend, ComputeDevice, ComputeError, DType, DeviceIn
 
 pub use class::{GpuClass, arch_option};
 pub use detect::detect;
+pub use launch::{Grid, launched};
 pub use source::{KernelOption, KernelSources, Selection, SourceFile, TIE_MARGIN};
 
 /// A plugin's kernels compiled for one device.
