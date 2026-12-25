@@ -51,6 +51,12 @@ pub enum SpectralError {
     /// The model's frames are too short to make audio from.
     #[error("the model's frames are too short to make audio from")]
     TooShort,
+    /// The audio could not be allocated.
+    #[error("not enough memory for the audio")]
+    Memory,
+    /// The cancel flag was set.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// How the caller turned audio into frames.
@@ -161,7 +167,7 @@ impl Model {
     /// # Errors
     /// [`SpectralError::Id`] or [`SpectralError::Bins`].
     pub fn new(model_id: &str, bins: usize) -> Result<Self, SpectralError> {
-        if !crate::artifact::valid_id(model_id) {
+        if !crate::stream::valid_id(model_id) {
             return Err(SpectralError::Id);
         }
         if !(2..=MAX_BINS).contains(&bins) {

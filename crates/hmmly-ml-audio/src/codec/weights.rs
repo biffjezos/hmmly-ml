@@ -12,8 +12,8 @@ use super::ops::{Conv, Lstm, Norm, Upsample};
 use super::{EMBEDDING, EncodecDecoder, EncodecEncoder};
 use hmmly_ml_llm_ops::Rng;
 
-use crate::artifact::{ArtifactError, hex, read_header_bytes};
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS};
+use crate::stream::{ArtifactError, hex, read_header_bytes};
 
 /// Size of the accepted file.
 pub const WEIGHTS_BYTES: u64 = 76_291_152;

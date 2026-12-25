@@ -17,10 +17,13 @@ use hmmly_ml_audio::config::{
 };
 use hmmly_ml_audio::generate::{CpuEngine, Engine, GenerateOptions, generate, max_history};
 use hmmly_ml_audio::model::{BOS, Frame};
+use hmmly_ml_audio::spectral::{self, Frames, Preprocessing};
 use hmmly_ml_audio::train::{Chunk, CpuTrainer, Example, TrainEngine, TrainError};
 use hmmly_ml_llm_ops::Rng;
 
-use crate::{CudaEncodecDecoder, CudaEncodecEncoder, CudaEngine, CudaTrainer, Matmul};
+use crate::{
+    CudaEncodecDecoder, CudaEncodecEncoder, CudaEngine, CudaTrainer, Matmul, SpectralEngine,
+};
 
 /// What one comparison with the CPU reference found.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +76,7 @@ impl CardReport {
                 == COMPARISONS * self.matmuls.len()
                     + 2 * half_runs(&self.matmuls).count()
                     + REPLICAS.len()
+                    + 1
             && self.cublas_speeds.len() + 1 == self.matmuls.len()
             && self.cases.iter().all(|case| case.passed)
             && self.frames_per_second.is_some()
@@ -169,6 +173,9 @@ const CASES: [Case; 3] = [
 /// For each choice of matrix products: every case's inference and training,
 /// and `EnCodec`'s encoder and decoder.
 const COMPARISONS: usize = 2 * CASES.len() + 2;
+
+/// The name of the Spectral model's comparison, which has no matrix products.
+const SPECTRAL: &str = "spectral";
 
 /// The models two replicas are trained with, each with its comparison's name
 /// on one card and across the cards.
@@ -629,18 +636,7 @@ fn check_card(
         let difference = compare_training(&runtime, &CASES[0], precision, matmul)?;
         record(card, log, training, matmul, difference);
     }
-    // Two copies of the model on one card run the path of several cards.
-    let twice = [
-        CudaRuntime::new(card.ordinal)?,
-        CudaRuntime::new(card.ordinal)?,
-    ];
-    for (precision, name, _) in REPLICAS {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let difference = compare_replicas(&twice, &CASES[0], precision)?;
-        record(card, log, name, Matmul::Kernel, difference);
-    }
+    check_once(card, &runtime, cancel, log)?;
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -677,6 +673,62 @@ fn check_card(
         }
     }
     Ok(())
+}
+
+/// The comparisons that run once on a card, whatever its matrix products.
+fn check_once(
+    card: &mut CardReport,
+    runtime: &CudaRuntime,
+    cancel: &AtomicBool,
+    log: &mut dyn FnMut(&str),
+) -> Result<(), Box<dyn std::error::Error>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let difference = compare_spectral(runtime)?;
+    record(card, log, SPECTRAL, Matmul::Kernel, difference);
+    // Two copies of the model on one card run the path of several cards.
+    let twice = [
+        CudaRuntime::new(card.ordinal)?,
+        CudaRuntime::new(card.ordinal)?,
+    ];
+    for (precision, name, _) in REPLICAS {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let difference = compare_replicas(&twice, &CASES[0], precision)?;
+        record(card, log, name, Matmul::Kernel, difference);
+    }
+    Ok(())
+}
+
+/// The Spectral model trained and played on the card and on the CPU, from the
+/// same random frames: the larger difference of the two.
+fn compare_spectral(runtime: &CudaRuntime) -> Result<f32, Box<dyn std::error::Error>> {
+    let preprocessing = Preprocessing {
+        sample_rate: spectral::SAMPLE_RATE,
+        fft_size: 256,
+        hop_size: 64,
+    };
+    let mut rng = Rng::seed_from_u64(7);
+    let bytes: Vec<u8> = (0..40 * preprocessing.bins()?)
+        .flat_map(|_| rng.next_f32().to_le_bytes())
+        .collect();
+    let frames = Frames::from_le_bytes(&bytes, &preprocessing)?;
+    let mut reference = spectral::Model::new("check", frames.bins())?;
+    let mut card = reference.clone();
+    let engine = SpectralEngine::new(runtime)?;
+    // Twice, so that the second batch continues from the first.
+    for _ in 0..2 {
+        spectral::cpu::train(&mut reference, &frames)?;
+        engine.train(&mut card, &frames)?;
+    }
+    let values = |m: &spectral::Model| [m.mean(), m.transitions()].concat();
+    let trained = difference(&values(&reference), &values(&card), 1e-3);
+    let run = AtomicBool::new(false);
+    let expected = spectral::cpu::generate(&reference, 0.1, 0.8, &run)?;
+    let played = engine.generate(&reference, 0.1, 0.8, &run)?;
+    Ok(trained.max(difference(&expected, &played, 1e-3)))
 }
 
 /// Training with a replica on every card that was checked.
@@ -763,7 +815,7 @@ mod tests {
         };
         let card = CardReport {
             matmuls: vec![Matmul::Kernel],
-            cases: vec![case(true); COMPARISONS + 6],
+            cases: vec![case(true); COMPARISONS + 7],
             frames_per_second: Some(1.0),
             seconds_per_step: Some(1.0),
             encode_seconds: Some(1.0),

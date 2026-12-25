@@ -2,6 +2,8 @@
 //! compute it. A caller chooses this; nothing falls back to it. Synthesis
 //! sums every frequency of every window, so long audio takes minutes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::{Frames, Model, SpectralError};
 
 const TAU: f32 = 6.283_185_5;
@@ -61,11 +63,20 @@ fn hash(mut x: u32) -> u32 {
     clippy::cast_possible_truncation,
     reason = "at most 110000 frames and 8192 transitions"
 )]
-fn spectra(model: &Model, frames: usize, temperature: f32) -> Vec<f32> {
+fn spectra(
+    model: &Model,
+    frames: usize,
+    temperature: f32,
+    cancel: &AtomicBool,
+) -> Result<Vec<f32>, SpectralError> {
     let bins = model.bins();
     let rows = (model.transitions.len() / bins) as u32;
-    let mut out = Vec::with_capacity(frames * bins);
+    let mut out =
+        hmmly_compute_cpu::reserve_f32(frames * bins).map_err(|_| SpectralError::Memory)?;
     for frame in 0..frames {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SpectralError::Cancelled);
+        }
         let seed = (frame as u32).wrapping_add(12_345);
         let chosen = (rows > 0).then(|| {
             let a = (hash(seed) % rows) as usize;
@@ -81,22 +92,30 @@ fn spectra(model: &Model, frames: usize, temperature: f32) -> Vec<f32> {
             out.push(value.max(0.0) * (0.2 + envelope.min(3.0) * 0.8));
         }
     }
-    out
+    Ok(out)
 }
 
 /// `seconds` of mono audio at [`super::SAMPLE_RATE`].
 ///
+/// Setting `cancel` stops it within a few samples.
+///
 /// # Errors
-/// [`SpectralError`] if the model cannot make audio.
+/// [`SpectralError`] if the model cannot make audio, the memory cannot be had
+/// or `cancel` is set.
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     reason = "as the kernel computes it"
 )]
-pub fn generate(model: &Model, seconds: f32, temperature: f32) -> Result<Vec<f32>, SpectralError> {
+pub fn generate(
+    model: &Model,
+    seconds: f32,
+    temperature: f32,
+    cancel: &AtomicBool,
+) -> Result<Vec<f32>, SpectralError> {
     let shape = model.synthesis(seconds)?;
     let bins = model.bins();
-    let spectra = spectra(model, shape.frames, temperature);
+    let spectra = spectra(model, shape.frames, temperature, cancel)?;
     let nfft = shape.nfft;
     let sample = |sample: usize| {
         let first = (sample + 1).saturating_sub(nfft) / shape.hop;
@@ -127,18 +146,25 @@ pub fn generate(model: &Model, seconds: f32, temperature: f32) -> Result<Vec<f32
             0.0
         }
     };
-    let mut audio = vec![0.0; shape.samples];
+    let mut audio =
+        hmmly_compute_cpu::zeroed_f32(shape.samples).map_err(|_| SpectralError::Memory)?;
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let piece = shape.samples.div_ceil(threads);
     std::thread::scope(|scope| {
         for (index, out) in audio.chunks_mut(piece).enumerate() {
             scope.spawn(move || {
                 for (offset, value) in out.iter_mut().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     *value = sample(index * piece + offset);
                 }
             });
         }
     });
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SpectralError::Cancelled);
+    }
     Ok(audio)
 }
 
@@ -146,6 +172,8 @@ pub fn generate(model: &Model, seconds: f32, temperature: f32) -> Result<Vec<f32
 mod tests {
     use super::*;
     use crate::spectral::{Preprocessing, SAMPLE_RATE};
+
+    static RUN: AtomicBool = AtomicBool::new(false);
 
     fn frames(values: &[[f32; 129]]) -> Frames {
         let bytes: Vec<u8> = values
@@ -176,13 +204,20 @@ mod tests {
     #[test]
     fn generation_is_repeatable_and_bounded() {
         let mut model = Model::new("m", 129).unwrap();
-        assert_eq!(generate(&model, 1.0, 1.0), Err(SpectralError::Untrained));
+        assert_eq!(
+            generate(&model, 1.0, 1.0, &RUN),
+            Err(SpectralError::Untrained)
+        );
         train(&mut model, &frames(&[[0.5; 129], [1.0; 129], [0.25; 129]])).unwrap();
-        let audio = generate(&model, 0.0, 0.8).unwrap();
+        let audio = generate(&model, 0.0, 0.8, &RUN).unwrap();
         // At least eight frames.
         assert_eq!(audio.len(), 8 * 64 + 256);
         assert!(audio.iter().all(|s| s.is_finite()) && audio.iter().any(|&s| s != 0.0));
-        assert_eq!(generate(&model, 0.0, 0.8).unwrap(), audio);
-        assert_ne!(generate(&model, 0.0, 2.0).unwrap(), audio);
+        assert_eq!(generate(&model, 0.0, 0.8, &RUN).unwrap(), audio);
+        assert_ne!(generate(&model, 0.0, 2.0, &RUN).unwrap(), audio);
+        assert_eq!(
+            generate(&model, 600.0, 1.0, &AtomicBool::new(true)),
+            Err(SpectralError::Cancelled)
+        );
     }
 }

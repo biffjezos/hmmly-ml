@@ -18,11 +18,14 @@ mod engine;
 mod forward;
 mod kernels;
 mod layout;
+pub mod memory;
 mod precision;
 mod shape;
+mod spectral;
 mod train;
 
 pub use codec::{CudaCodecError, CudaEncodecDecoder, CudaEncodecEncoder};
 pub use engine::CudaEngine;
 pub use precision::Matmul;
+pub use spectral::{CudaSpectralError, SpectralEngine};
 pub use train::CudaTrainer;

@@ -2,11 +2,12 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::artifact::{MusicTransformer, TENSOR_NAME, hex};
+use crate::artifact::{MusicTransformer, TENSOR_NAME};
 use crate::config::{
     ARCHITECTURE_ID, CODEBOOK_SIZE, CODEBOOKS, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE,
     GeneratorConfig, Precision, SAMPLE_RATE,
 };
+use crate::stream::hex;
 
 /// The file of the smallest model the bounds allow, all weights 0.5.
 pub(crate) fn smallest() -> Vec<u8> {
