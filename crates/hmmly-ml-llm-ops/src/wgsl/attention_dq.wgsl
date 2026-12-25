@@ -18,8 +18,6 @@ struct Params {
 @group(0) @binding(6) var<storage, read_write> stats: array<f32>;
 @group(0) @binding(7) var<storage, read_write> dq: array<f32>;
 
-const MAX_HEAD_DIM: u32 = 256u;
-
 @compute @workgroup_size(8, 4, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let head = id.x;

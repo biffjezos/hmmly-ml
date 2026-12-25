@@ -4,6 +4,27 @@
 //! checks every index before a dispatch, and may split one into several with
 //! the `first` parameter.
 
+macro_rules! max_head_dim {
+    () => {
+        256
+    };
+}
+
+/// The widest head the attention kernels hold.
+pub const MAX_HEAD_DIM: usize = max_head_dim!();
+
+/// The source of an attention kernel with [`MAX_HEAD_DIM`] declared.
+macro_rules! attention {
+    ($file:literal) => {
+        concat!(
+            "const MAX_HEAD_DIM: u32 = ",
+            max_head_dim!(),
+            "u;\n",
+            include_str!($file)
+        )
+    };
+}
+
 /// `y[rows, cols] = x[rows, inner] * w[cols, inner]^T`, a 64 x 64 tile to a
 /// workgroup of `(8, 8)`. Parameters: first row, rows, inner, cols, then the
 /// strides of `x` (row, inner) and of `w` (column, inner); then `x`, `w`, `y`.
@@ -20,9 +41,9 @@ pub const RMS_NORM: &str = include_str!("rms_norm.wgsl");
 pub const ROPE: &str = include_str!("rope.wgsl");
 /// Causal attention of the rows after `past` cached positions, one (head,
 /// row) to a thread, workgroup `(8, 4)`. Parameters: first row, rows, past,
-/// heads, key heads, head width (at most 256); then queries, key cache, value
+/// heads, key heads, head width (at most [`MAX_HEAD_DIM`]); then queries, key cache, value
 /// cache, output.
-pub const ATTENTION: &str = include_str!("attention.wgsl");
+pub const ATTENTION: &str = attention!("attention.wgsl");
 /// `out = silu(gate) * up`, workgroup 64. Parameters: first, count; then
 /// `gate`, `up`, `out`.
 pub const SWIGLU: &str = include_str!("swiglu.wgsl");
@@ -47,14 +68,14 @@ pub const CROSS_ENTROPY: &str = include_str!("cross_entropy.wgsl");
 /// The gradient at the queries of causal self-attention, one (head, row) to a
 /// thread, workgroup `(8, 4)`; each row's `(high, total, centre)` is left for
 /// [`ATTENTION_DKV`]. Parameters: first row, rows, heads, head width (at most
-/// 256); then queries, keys, values, the forward output, the gradient at it,
+/// [`MAX_HEAD_DIM`]); then queries, keys, values, the forward output, the gradient at it,
 /// `stats[rows, heads, 3]`, `dq`.
-pub const ATTENTION_DQ: &str = include_str!("attention_dq.wgsl");
+pub const ATTENTION_DQ: &str = attention!("attention_dq.wgsl");
 /// The gradients at the keys and values, one (head, key row) to a thread,
 /// workgroup `(8, 4)`, after [`ATTENTION_DQ`] has run for every row.
 /// Parameters: first key row, count, rows, heads, head width; then queries,
 /// keys, values, the gradient at the output, `stats`, `dk`, `dv`.
-pub const ATTENTION_DKV: &str = include_str!("attention_dkv.wgsl");
+pub const ATTENTION_DKV: &str = attention!("attention_dkv.wgsl");
 /// One [`crate::AdamW`] step with the gradient times `clip`, workgroup 64.
 /// Parameters: first, count, then as `f32` rate, clip, the two bias
 /// corrections, beta1, beta2, epsilon and weight decay; then weights,

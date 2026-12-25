@@ -364,18 +364,7 @@ pub(crate) fn rotate_back(
 ) -> Result<Vec<f32>, ForwardError> {
     let rows = gradient.len() / (heads * head_dim);
     rope_apply_at(&mut gradient, rows, heads, head_dim, ROPE_THETA, 0, true)?;
-    let half = head_dim / 2;
-    let mut out = gradient.clone();
-    for (to, from) in out
-        .chunks_exact_mut(head_dim)
-        .zip(gradient.chunks_exact(head_dim))
-    {
-        for (i, pair) in from.chunks_exact(2).enumerate() {
-            to[i] = pair[0];
-            to[half + i] = pair[1];
-        }
-    }
-    Ok(out)
+    Ok(deinterleave(&gradient, head_dim, 1))
 }
 
 /// Appends `from` to `to`, refusing instead of aborting when memory is short.

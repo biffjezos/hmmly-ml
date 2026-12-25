@@ -3,13 +3,12 @@
 //! the same name indexes. Lengths count `f32` values.
 
 use hmmly_compute::ComputeError;
+use hmmly_ml_llm_ops::wgsl::MAX_HEAD_DIM;
 
 /// Threads of one workgroup, as the kernels declare.
 const BLOCK: usize = 64;
 /// Most workgroups one dispatch may have in a WebGPU default device.
 const MAX_GROUPS: usize = 65_535;
-/// Widest attention head the kernel holds.
-const MAX_HEAD_DIM: usize = 256;
 
 fn refused(why: &str) -> ComputeError {
     ComputeError::Unsupported(format!("dispatch refused: {why}"))
@@ -168,7 +167,7 @@ pub(crate) fn attention(
     let rows = end(first, count)?;
     let seen = end(past, rows)?;
     if head_dim == 0 || head_dim > MAX_HEAD_DIM {
-        return Err(refused("attention heads wider than 256"));
+        return Err(refused("attention heads too wide"));
     }
     holds(q, &[rows, heads, head_dim])?;
     holds(keys, &[seen, heads, head_dim])?;
@@ -228,7 +227,7 @@ pub(crate) fn attention_dkv(
         return Err(refused("key rows past the end"));
     }
     if head_dim == 0 || head_dim > MAX_HEAD_DIM {
-        return Err(refused("attention heads wider than 256"));
+        return Err(refused("attention heads too wide"));
     }
     for len in [q, keys, values, d_out, dk, dv] {
         holds(len, &[rows, heads, head_dim])?;
