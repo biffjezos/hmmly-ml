@@ -1,5 +1,5 @@
 //! Decoder-only transformer language models (a small Llama/Gemma-style
-//! architecture) on the reference numerics of `hmmly-ml-llm-ops`.
+//! architecture) on the reference numerics of `hmmly-ml-ops`.
 //!
 //! [`config`] describes a model's shape and estimates what it costs.
 //!

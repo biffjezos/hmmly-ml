@@ -3,8 +3,8 @@
 
 use std::io::{Read, Write};
 
-use hmmly_ml_llm_ops::AdamW;
-use hmmly_ml_llm_ops::number::{DType, size};
+use hmmly_ml_ops::AdamW;
+use hmmly_ml_ops::number::{DType, size};
 use serde::Deserialize;
 
 use crate::artifact::MusicTransformer;

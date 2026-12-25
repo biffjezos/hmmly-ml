@@ -2,7 +2,7 @@
 //! refuse a model that cannot fit before starting on it.
 
 use crate::config::{ConfigError, GeneratorConfig};
-use hmmly_ml_llm_ops::number::size;
+use hmmly_ml_ops::number::size;
 
 /// The estimated GPU memory in bytes for one training step: weights, gradient
 /// and two optimizer moments, activations, attention and a fixed allowance

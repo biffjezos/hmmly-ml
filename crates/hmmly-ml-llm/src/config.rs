@@ -10,10 +10,10 @@
 //!   (a plain vector lookup, no matmul);
 //! - a final RMS norm before the tied output projection.
 
-use hmmly_ml_llm_ops::Rng;
+use hmmly_ml_ops::Rng;
 use hmmly_tokenizer::BASE_VOCAB_SIZE;
 
-pub use hmmly_ml_llm_ops::Activation;
+pub use hmmly_ml_ops::Activation;
 
 /// The shape of a model.
 #[derive(Debug, Clone, Copy, PartialEq)]

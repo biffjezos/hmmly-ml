@@ -11,7 +11,7 @@ hmmly-compute.workspace = true
 hmmly-compute-cublas.workspace = true
 hmmly-compute-cuda.workspace = true
 hmmly-ml-audio = { path = "../hmmly-ml-audio" }
-hmmly-ml-llm-ops = { path = "../hmmly-ml-llm-ops" }
+hmmly-ml-ops = { path = "../hmmly-ml-ops" }
 cudarc = { workspace = true, features = ["nvrtc"] }
 hmmly-audio.workspace = true
 thiserror.workspace = true

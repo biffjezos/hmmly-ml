@@ -13,7 +13,7 @@ use hmmly_ml_audio::codec::{
     Lstm, NORM_EPS, Norm, Ops, Signal, UpShape, Upsample, channels, join,
 };
 use hmmly_ml_audio::model::Frame;
-use hmmly_ml_llm_ops::wgsl;
+use hmmly_ml_ops::wgsl;
 
 use crate::gpu::{
     self, ELEMENTS_PER_DISPATCH, Gpu, Values, WORK_PER_DISPATCH, padded, pieces, words,

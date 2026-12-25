@@ -2,7 +2,7 @@
 //! `[channels, time]`, row-major.
 
 use hmmly_compute_cpu::{MatmulShape, OpError, Transpose, matmul_f32, reserve_f32, zeroed_f32};
-use hmmly_ml_llm_ops::sigmoid;
+use hmmly_ml_ops::sigmoid;
 
 use super::net::Ops;
 

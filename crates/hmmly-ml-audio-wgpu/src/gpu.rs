@@ -7,7 +7,7 @@ use std::task::{Context, Poll, Waker};
 
 use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_wgpu::WgpuDevice;
-use hmmly_ml_llm_ops::number::{decode, encode, size};
+use hmmly_ml_ops::number::{decode, encode, size};
 
 use crate::shape;
 

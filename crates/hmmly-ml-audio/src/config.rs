@@ -1,7 +1,7 @@
 //! The shape of a music Transformer, with the bounds that make a shape read
 //! from a file safe to size buffers from.
 
-use hmmly_ml_llm_ops::number::DType;
+use hmmly_ml_ops::number::DType;
 use serde::{Deserialize, Serialize};
 
 /// The one architecture this crate knows.

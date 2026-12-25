@@ -12,8 +12,8 @@ use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_cublas::{Factors, MatmulShape, Transpose};
 use hmmly_compute_cuda::{CudaRuntime, GpuClass, KernelSources, SourceFile};
 use hmmly_ml_audio::model::{EPS, ROPE_THETA};
-use hmmly_ml_llm_ops::number::{from_bits16, to_bits16};
-use hmmly_ml_llm_ops::{ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY};
+use hmmly_ml_ops::number::{from_bits16, to_bits16};
+use hmmly_ml_ops::{ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY};
 
 use crate::precision::{Cublas, Matmul};
 use crate::shape::{self, BadShape, Grid};

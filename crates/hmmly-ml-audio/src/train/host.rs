@@ -2,7 +2,7 @@
 //! put on a device, what its loss is weighted with and where the gradient at
 //! its frames goes.
 
-use hmmly_ml_llm_ops::AdamW;
+use hmmly_ml_ops::AdamW;
 
 use crate::artifact::ArtifactError;
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};

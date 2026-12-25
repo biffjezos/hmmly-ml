@@ -3,7 +3,7 @@
 //! the same name indexes. Lengths count `f32` values.
 
 use hmmly_compute::ComputeError;
-use hmmly_ml_llm_ops::wgsl::MAX_HEAD_DIM;
+use hmmly_ml_ops::wgsl::MAX_HEAD_DIM;
 
 /// Threads of one workgroup, as the kernels declare.
 const BLOCK: usize = 64;

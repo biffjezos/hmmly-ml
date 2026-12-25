@@ -2,7 +2,7 @@
 //! The activations of a block are computed again in its backward pass, so
 //! only the blocks' inputs are kept.
 
-use hmmly_ml_llm_ops::{
+use hmmly_ml_ops::{
     Activation, AttentionShape, HeadLayout, attention_bwd, attention_fwd, cross_entropy,
     linear_bwd, linear_fwd, rmsnorm_bwd, rmsnorm_fwd,
 };

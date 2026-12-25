@@ -10,7 +10,7 @@ use hmmly_ml_audio::artifact::MusicTransformer;
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
 use hmmly_ml_audio::generate::{Engine, GenerateError, chunk_positions};
 use hmmly_ml_audio::model::{Block, EPS, Frame, ROPE_THETA, interleave};
-use hmmly_ml_llm_ops::{rope_apply_at, wgsl};
+use hmmly_ml_ops::{rope_apply_at, wgsl};
 
 use crate::gpu::{
     self, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, WORK_PER_DISPATCH, params, pieces,

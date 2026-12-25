@@ -62,7 +62,7 @@ __device__ __forceinline__ real store(float v) { return v; }
 // v rounded to one of its two neighbours, the farther from zero as often as
 // its place between them says, so that steps below half a unit in the last
 // place still move a stored value. The draw is SplitMix64's first f32 of the
-// seed, as in the CPU reference (hmmly-ml-llm-ops number::unit).
+// seed, as in the CPU reference (hmmly-ml-ops number::unit).
 __device__ __forceinline__ real store_stochastic(float v, unsigned long long seed) {
     real bits = store(v);
     const float nearest = load(bits);

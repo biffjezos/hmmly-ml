@@ -493,7 +493,7 @@ version = "0.1.0"
 dependencies = [
  "hmmly-audio",
  "hmmly-compute-cpu",
- "hmmly-ml-llm-ops",
+ "hmmly-ml-ops",
  "pollster",
  "serde",
  "serde_json",
@@ -511,7 +511,7 @@ dependencies = [
  "hmmly-compute-cublas",
  "hmmly-compute-cuda",
  "hmmly-ml-audio",
- "hmmly-ml-llm-ops",
+ "hmmly-ml-ops",
  "pollster",
  "thiserror",
 ]
@@ -524,7 +524,7 @@ dependencies = [
  "hmmly-compute",
  "hmmly-compute-wgpu",
  "hmmly-ml-audio",
- "hmmly-ml-llm-ops",
+ "hmmly-ml-ops",
  "naga",
  "pollster",
  "thiserror",
@@ -535,12 +535,12 @@ dependencies = [
 name = "hmmly-ml-llm"
 version = "0.1.0"
 dependencies = [
- "hmmly-ml-llm-ops",
+ "hmmly-ml-ops",
  "hmmly-tokenizer",
 ]
 
 [[package]]
-name = "hmmly-ml-llm-ops"
+name = "hmmly-ml-ops"
 version = "0.1.0"
 dependencies = [
  "half",

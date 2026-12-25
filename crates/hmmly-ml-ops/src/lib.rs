@@ -1,6 +1,6 @@
-//! Reference numerics for transformer language models: every operation has a
-//! forward function and the exact analytic backward, each gradient-checked
-//! against finite differences in its own tests.
+//! Reference numerics for transformer models, language and audio: every
+//! operation has a forward function and the exact analytic backward, each
+//! gradient-checked against finite differences in its own tests.
 //!
 //! This is the CPU reference path. GPU kernels (WGSL, CUDA) are checked
 //! against it, never the other way round. Its one direct registry dependency is

@@ -18,7 +18,7 @@ use hmmly_ml_audio::train::{
     Chunk, TrainEngine, TrainError, batch_weights, check_chunk, embedding_gradient, resumed,
     row_weights, targets, update_factor,
 };
-use hmmly_ml_llm_ops::{
+use hmmly_ml_ops::{
     ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY, AdamW, bias_corrections, stored_second,
     wgsl,
 };
@@ -976,7 +976,7 @@ mod tests {
         CASES, COARSE_TOLERANCE, HALVES, TOLERANCE, compare_training, model,
     };
     use hmmly_ml_audio::config::Precision;
-    use hmmly_ml_llm_ops::Rng;
+    use hmmly_ml_ops::Rng;
     use pollster::block_on;
 
     use super::*;

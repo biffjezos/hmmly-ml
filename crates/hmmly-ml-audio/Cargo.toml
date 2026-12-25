@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 hmmly-audio.workspace = true
 hmmly-compute-cpu = { path = "../hmmly-compute-cpu" }
-hmmly-ml-llm-ops = { path = "../hmmly-ml-llm-ops" }
+hmmly-ml-ops = { path = "../hmmly-ml-ops" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
