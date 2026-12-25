@@ -4,9 +4,11 @@
 
 use std::sync::atomic::AtomicBool;
 
+use hmmly_audio::Planar;
 use hmmly_ml_llm_ops::Rng;
 
 use crate::artifact::MusicTransformer;
+use crate::codec::{SAMPLES_PER_FRAME, SEGMENT_FRAMES};
 use crate::config::{
     ARCHITECTURE_ID, CODEBOOK_SIZE, CODEBOOKS, CODEC_FORMAT_VERSION, CODEC_ID, FRAME_RATE,
     GeneratorConfig, Precision, SAMPLE_RATE,
@@ -185,6 +187,27 @@ pub async fn compare_inference(
     }
     Ok(worst)
 }
+
+/// One second of a made-up stereo tone, for the `EnCodec` encoder.
+///
+/// # Errors
+/// If the audio is refused.
+pub fn codec_audio() -> Result<Planar, hmmly_audio::AudioError> {
+    #[expect(clippy::cast_precision_loss, reason = "a test tone")]
+    let wave: Vec<f32> = (0..SEGMENT_FRAMES * SAMPLES_PER_FRAME)
+        .map(|i| (i as f32 * 0.0576).sin() * 0.3)
+        .collect();
+    Planar::from_channels(vec![wave.clone(), wave])
+}
+
+/// One segment of made-up codes, for the `EnCodec` decoder.
+#[must_use]
+pub fn codec_frames() -> Vec<Frame> {
+    (0..SEGMENT_FRAMES).map(frame).collect()
+}
+
+/// The names of the `EnCodec` comparisons, encoder first.
+pub const CODEC: [&str; 2] = ["EnCodec encoder", "EnCodec decoder"];
 
 /// Judges one comparison against `tolerance` and logs the verdict.
 pub fn judge(

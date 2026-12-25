@@ -8,6 +8,8 @@ use std::task::{Context, Poll, Waker};
 use hmmly_compute::ComputeError;
 use hmmly_compute_wgpu::WgpuDevice;
 
+use crate::shape;
+
 fn failed(what: &str, error: impl std::fmt::Display) -> ComputeError {
     ComputeError::Launch(format!("{what}: {error}"))
 }
@@ -58,6 +60,21 @@ pub(crate) fn pipeline(device: &wgpu::Device, source: &str, entry: &str) -> wgpu
         cache: None,
     })
 }
+
+/// The pieces of `rows` rows, each costing `cost` multiplications, that do
+/// about `budget` of them.
+pub(crate) fn pieces(rows: usize, cost: usize, budget: usize) -> impl Iterator<Item = [usize; 2]> {
+    let step = (budget / cost.max(1)).max(1);
+    (0..rows)
+        .step_by(step)
+        .map(move |first| [first, step.min(rows - first)])
+}
+
+/// Multiplications one dispatch does, about, so that a browser's watchdog
+/// lets it finish.
+pub(crate) const WORK_PER_DISPATCH: usize = 1 << 27;
+/// Elements one elementwise dispatch changes.
+pub(crate) const ELEMENTS_PER_DISPATCH: usize = 1 << 20;
 
 /// A device and its queue.
 #[derive(Clone)]
@@ -249,10 +266,44 @@ impl Gpu {
         Ok(out)
     }
 
+    /// `y[rows, cols] = x[rows, inner] * w[cols, inner]^T` with the shared
+    /// kernel `matmul`, in pieces of about `budget` multiplications.
+    pub(crate) fn matmul(
+        &self,
+        matmul: &wgpu::ComputePipeline,
+        budget: usize,
+        [x, w, y]: [&Values; 3],
+        [rows, inner, cols]: [usize; 3],
+    ) -> Result<(), ComputeError> {
+        for [first, count] in pieces(rows, inner.saturating_mul(cols), budget) {
+            let groups = shape::matmul([x.len, w.len, y.len], [first, count], inner, cols)?;
+            let p = params(&[first, count, inner, cols], 0.0)?;
+            self.dispatch(matmul, &p, &[(1, x), (2, w), (3, y)], groups);
+        }
+        Ok(())
+    }
+
+    /// `x += y` over the first `len` values with the shared kernel `add`.
+    pub(crate) fn add(
+        &self,
+        add: &wgpu::ComputePipeline,
+        x: &Values,
+        y: &Values,
+        len: usize,
+    ) -> Result<(), ComputeError> {
+        for [first, count] in pieces(len, 1, ELEMENTS_PER_DISPATCH) {
+            let groups = shape::elementwise(&[x.len, y.len], [first, count])?;
+            let p = params(&[first, count], 0.0)?;
+            self.dispatch(add, &p, &[(1, x), (2, y)], groups);
+        }
+        Ok(())
+    }
+
     /// Runs `work` and turns a validation or memory error of the device into
     /// an error, instead of wgpu's panic.
-    pub(crate) async fn guarded<T, E: From<ComputeError>>(
+    pub(crate) async fn guarded<T, E>(
         &self,
+        device: impl FnOnce(ComputeError) -> E,
         work: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -261,7 +312,7 @@ impl Gpu {
         let invalid = validation.pop().await;
         let exhausted = memory.pop().await;
         if let Some(error) = invalid.or(exhausted) {
-            return Err(failed("the device refused", error).into());
+            return Err(device(failed("the device refused", error)));
         }
         result
     }

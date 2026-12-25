@@ -6,15 +6,14 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use hmmly_audio::Planar;
 use hmmly_compute::ComputeDevice;
 use hmmly_compute_cuda::{CudaRuntime, device_count};
 pub use hmmly_ml_audio::check::CaseReport;
 use hmmly_ml_audio::check::{
-    CASES, Case, SPECTRAL, TOLERANCE, compare_inference, compare_spectral, difference, frame,
-    judge, model,
+    CASES, CODEC, Case, SPECTRAL, TOLERANCE, codec_audio, codec_frames, compare_inference,
+    compare_spectral, difference, frame, judge, model,
 };
-use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder, SAMPLES_PER_FRAME, SEGMENT_FRAMES};
+use hmmly_ml_audio::codec::{EncodecDecoder, EncodecEncoder};
 use hmmly_ml_audio::config::{CODEBOOKS, FRAME_RATE, Precision};
 use hmmly_ml_audio::generate::{GenerateOptions, generate, max_history};
 use hmmly_ml_audio::model::{BOS, Frame};
@@ -376,11 +375,7 @@ async fn check_codec(
     matmul: Matmul,
     log: &mut dyn FnMut(&str),
 ) -> Result<[f64; 2], Box<dyn std::error::Error>> {
-    #[expect(clippy::cast_precision_loss, reason = "a test tone")]
-    let wave: Vec<f32> = (0..SEGMENT_FRAMES * SAMPLES_PER_FRAME)
-        .map(|i| (i as f32 * 0.0576).sin() * 0.3)
-        .collect();
-    let audio = Planar::from_channels(vec![wave.clone(), wave])?;
+    let audio = codec_audio()?;
     let encoder = EncodecEncoder::random(1)?;
     let device = CudaEncodecEncoder::with_matmul(runtime, &encoder, matmul)?;
     let reference = encoder.embedding(&audio)?;
@@ -389,9 +384,9 @@ async fn check_codec(
     let encode = started.elapsed().as_secs_f64();
     let floor = f32::MIN_POSITIVE;
     let worst = difference(&reference.data, &other.data, floor);
-    record(card, log, "EnCodec encoder", matmul, worst);
+    record(card, log, CODEC[0], matmul, worst);
 
-    let frames: Vec<Frame> = (0..SEGMENT_FRAMES).map(frame).collect();
+    let frames = codec_frames();
     let decoder = EncodecDecoder::random(2)?;
     let device = CudaEncodecDecoder::with_matmul(runtime, &decoder, matmul)?;
     let [left, right] = decoder.decode_segment(&frames)?;
@@ -399,7 +394,7 @@ async fn check_codec(
     let [other_left, other_right] = device.decode_segment(&frames).await?;
     let decode = started.elapsed().as_secs_f64();
     let worst = difference(&left, &other_left, floor).max(difference(&right, &other_right, floor));
-    record(card, log, "EnCodec decoder", matmul, worst);
+    record(card, log, CODEC[1], matmul, worst);
 
     log(&format!(
         "EnCodec speed, {}: 1 s of audio encodes in {encode:.2} s and decodes in {decode:.2} s",

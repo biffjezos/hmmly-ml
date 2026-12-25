@@ -9,26 +9,14 @@ use hmmly_audio::Planar;
 use hmmly_compute::ComputeError;
 use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_audio::codec::{
-    CodecError, Conv, DecoderNet, EncodecDecoder, EncodecEncoder, EncoderNet, Lstm, NORM_EPS, Norm,
-    Ops, Signal, Upsample, channels, join,
+    Conv, ConvShape, DecoderNet, DeviceCodecError, EncodecDecoder, EncodecEncoder, EncoderNet,
+    Lstm, NORM_EPS, Norm, Ops, Signal, UpShape, Upsample, channels, join,
 };
 use hmmly_ml_audio::model::Frame;
-use thiserror::Error;
 
 use crate::Matmul;
 use crate::codec_kernels::CodecKernels;
 use crate::kernels::{Kernels, Stored};
-
-/// Why `EnCodec` failed on the device.
-#[derive(Debug, Error)]
-pub enum CudaCodecError {
-    /// The input or output was refused, as on the CPU.
-    #[error(transparent)]
-    Codec(#[from] CodecError),
-    /// The device failed. Nothing falls back to the CPU.
-    #[error(transparent)]
-    Device(#[from] ComputeError),
-}
 
 /// A signal on the device.
 struct DeviceSignal {
@@ -128,27 +116,22 @@ impl<'a> Device<'a> {
         })
     }
 
-    /// The weights `[in, out, kernel]` reordered to `[out * kernel, in]`.
     fn transposed(&self, layer: &Upsample, inputs: usize) -> Result<DeviceUpsample, ComputeError> {
         let outputs = layer.bias.len();
         let step = times(outputs, inputs)?;
         if !layer.weight.len().is_multiple_of(step) {
             return Err(shape("weight size"));
         }
-        let kernel = layer.weight.len() / step;
-        let mut weight = Vec::with_capacity(layer.weight.len());
-        for out in 0..outputs {
-            for tap in 0..kernel {
-                weight
-                    .extend((0..inputs).map(|i| layer.weight[(i * outputs + out) * kernel + tap]));
-            }
-        }
         Ok(DeviceUpsample {
-            weight: self.runtime.upload(&weight)?,
+            weight: self.runtime.upload(
+                &layer
+                    .transposed_weight(inputs)
+                    .map_err(|error| ComputeError::Allocation(error.to_string()))?,
+            )?,
             bias: self.runtime.upload(&layer.bias)?,
             norm: self.norm(&layer.norm)?,
             outputs,
-            kernel,
+            kernel: layer.weight.len() / step,
             stride: layer.stride,
         })
     }
@@ -203,19 +186,18 @@ impl Ops for Device<'_> {
     type Error = ComputeError;
 
     fn conv(&self, layer: &DeviceConv, x: &DeviceSignal) -> Result<DeviceSignal, ComputeError> {
-        let step = times(layer.outputs, x.channels)?;
-        if !layer.weight.len().is_multiple_of(step) {
-            return Err(shape("weight size"));
-        }
-        let kernel = layer.weight.len() / step;
-        let total = kernel
-            .checked_sub(layer.stride)
-            .filter(|_| layer.stride > 0)
-            .ok_or_else(|| shape("stride"))?;
-        let outputs = x.time.div_ceil(layer.stride);
-        let left = total - total / 2;
-        let right = total / 2 + outputs * layer.stride - x.time;
-        let length = x.time.max(left.max(right) + 1);
+        let ConvShape {
+            kernel,
+            outputs,
+            left,
+            length,
+        } = ConvShape::new(
+            layer.weight.len(),
+            [x.channels, layer.outputs],
+            layer.stride,
+            x.time,
+        )
+        .ok_or_else(|| shape("sizes"))?;
         let inner = times(x.channels, kernel)?;
         let mut columns = self.runtime.zeros(times(inner, outputs)?)?;
         self.codec.gather(
@@ -252,11 +234,15 @@ impl Ops for Device<'_> {
         x: &DeviceSignal,
     ) -> Result<DeviceSignal, ComputeError> {
         let rows = times(layer.outputs, layer.kernel)?;
-        let trim = layer
-            .kernel
-            .checked_sub(layer.stride)
-            .ok_or_else(|| shape("stride"))?;
-        let full = times(x.time.saturating_sub(1), layer.stride).unwrap_or(0) + layer.kernel;
+        let UpShape {
+            full, kept, left, ..
+        } = UpShape::new(
+            times(rows, x.channels)?,
+            [x.channels, layer.outputs],
+            layer.stride,
+            x.time,
+        )
+        .ok_or_else(|| shape("sizes"))?;
         let mut parts = self.runtime.zeros(times(rows, x.time)?)?;
         self.kernels.matmul(
             &layer.weight.as_view(),
@@ -278,7 +264,6 @@ impl Ops for Device<'_> {
         )?;
         // The reference normalises before it trims.
         self.normalise(&mut whole, &layer.norm)?;
-        let kept = times(x.time, layer.stride)?;
         let mut out = DeviceSignal {
             channels: layer.outputs,
             time: kept,
@@ -287,7 +272,7 @@ impl Ops for Device<'_> {
         self.codec.trim(
             &whole.data.as_view(),
             &mut out.data.as_view_mut(),
-            [layer.outputs, full, kept, trim - trim / 2],
+            [layer.outputs, full, kept, left],
         )?;
         Ok(out)
     }
@@ -352,12 +337,12 @@ impl<'a> CudaEncodecEncoder<'a> {
     /// Puts `encoder` on the device of `runtime`.
     ///
     /// # Errors
-    /// [`CudaCodecError::Device`] if the device is older than Pascal, lacks
+    /// [`DeviceCodecError::Device`] if the device is older than Pascal, lacks
     /// the memory or cannot compile the kernels.
     pub fn new(
         runtime: &'a CudaRuntime,
         encoder: &'a EncodecEncoder,
-    ) -> Result<Self, CudaCodecError> {
+    ) -> Result<Self, DeviceCodecError<ComputeError>> {
         Self::with_matmul(runtime, encoder, Matmul::Kernel)
     }
 
@@ -369,12 +354,15 @@ impl<'a> CudaEncodecEncoder<'a> {
         runtime: &'a CudaRuntime,
         encoder: &'a EncodecEncoder,
         matmul: Matmul,
-    ) -> Result<Self, CudaCodecError> {
-        let device = Device::new(runtime, matmul)?;
-        let net = encoder.net().try_map(
-            |layer| device.convolution(layer),
-            |layer| device.lstm_layer(layer),
-        )?;
+    ) -> Result<Self, DeviceCodecError<ComputeError>> {
+        let device = Device::new(runtime, matmul).map_err(DeviceCodecError::Device)?;
+        let net = encoder
+            .net()
+            .try_map(
+                |layer| device.convolution(layer),
+                |layer| device.lstm_layer(layer),
+            )
+            .map_err(DeviceCodecError::Device)?;
         Ok(Self {
             host: encoder,
             device,
@@ -385,16 +373,30 @@ impl<'a> CudaEncodecEncoder<'a> {
     /// As [`EncodecEncoder::encode_segment`].
     ///
     /// # Errors
-    /// [`CudaCodecError`].
-    pub async fn encode_segment(&self, audio: &Planar) -> Result<Vec<Frame>, CudaCodecError> {
+    /// [`DeviceCodecError`].
+    pub async fn encode_segment(
+        &self,
+        audio: &Planar,
+    ) -> Result<Vec<Frame>, DeviceCodecError<ComputeError>> {
         Ok(self.host.codes(&self.embedding(audio)?)?)
     }
 
     /// The network's output, before quantisation.
-    pub(crate) fn embedding(&self, audio: &Planar) -> Result<Signal, CudaCodecError> {
-        let input = self.device.upload(&EncodecEncoder::signal(audio)?)?;
-        let output = self.net.forward(&self.device, &input)?;
-        Ok(self.device.download(&output)?)
+    pub(crate) fn embedding(
+        &self,
+        audio: &Planar,
+    ) -> Result<Signal, DeviceCodecError<ComputeError>> {
+        let input = self
+            .device
+            .upload(&EncodecEncoder::signal(audio)?)
+            .map_err(DeviceCodecError::Device)?;
+        let output = self
+            .net
+            .forward(&self.device, &input)
+            .map_err(DeviceCodecError::Device)?;
+        self.device
+            .download(&output)
+            .map_err(DeviceCodecError::Device)
     }
 }
 
@@ -413,7 +415,7 @@ impl<'a> CudaEncodecDecoder<'a> {
     pub fn new(
         runtime: &'a CudaRuntime,
         decoder: &'a EncodecDecoder,
-    ) -> Result<Self, CudaCodecError> {
+    ) -> Result<Self, DeviceCodecError<ComputeError>> {
         Self::with_matmul(runtime, decoder, Matmul::Kernel)
     }
 
@@ -425,14 +427,16 @@ impl<'a> CudaEncodecDecoder<'a> {
         runtime: &'a CudaRuntime,
         decoder: &'a EncodecDecoder,
         matmul: Matmul,
-    ) -> Result<Self, CudaCodecError> {
-        let device = Device::new(runtime, matmul)?;
-        // An upsampling stage's inputs are twice its outputs.
-        let net = decoder.net().try_map(
-            |layer| device.convolution(layer),
-            |layer| device.transposed(layer, 2 * layer.bias.len()),
-            |layer| device.lstm_layer(layer),
-        )?;
+    ) -> Result<Self, DeviceCodecError<ComputeError>> {
+        let device = Device::new(runtime, matmul).map_err(DeviceCodecError::Device)?;
+        let net = decoder
+            .net()
+            .try_map(
+                |layer| device.convolution(layer),
+                |layer| device.transposed(layer, layer.inputs()),
+                |layer| device.lstm_layer(layer),
+            )
+            .map_err(DeviceCodecError::Device)?;
         Ok(Self {
             host: decoder,
             device,
@@ -443,23 +447,36 @@ impl<'a> CudaEncodecDecoder<'a> {
     /// As [`EncodecDecoder::decode_segment`].
     ///
     /// # Errors
-    /// [`CudaCodecError`].
-    pub async fn decode_segment(&self, frames: &[Frame]) -> Result<[Vec<f32>; 2], CudaCodecError> {
-        let input = self.device.upload(&self.host.embed(frames)?)?;
-        let output = self.net.forward(&self.device, &input)?;
-        Ok(channels(self.device.download(&output)?)?)
+    /// [`DeviceCodecError`].
+    pub async fn decode_segment(
+        &self,
+        frames: &[Frame],
+    ) -> Result<[Vec<f32>; 2], DeviceCodecError<ComputeError>> {
+        let input = self
+            .device
+            .upload(&self.host.embed(frames)?)
+            .map_err(DeviceCodecError::Device)?;
+        let output = self
+            .net
+            .forward(&self.device, &input)
+            .map_err(DeviceCodecError::Device)?;
+        Ok(channels(
+            self.device
+                .download(&output)
+                .map_err(DeviceCodecError::Device)?,
+        )?)
     }
 
     /// As [`EncodecDecoder::decode`].
     ///
     /// # Errors
-    /// [`CudaCodecError`].
+    /// [`DeviceCodecError`].
     pub async fn decode(
         &self,
         frames: &[Frame],
         scale: f32,
         cancel: &AtomicBool,
-    ) -> Result<Planar, CudaCodecError> {
+    ) -> Result<Planar, DeviceCodecError<ComputeError>> {
         join(frames, scale, cancel, async |frames| {
             self.decode_segment(frames).await
         })

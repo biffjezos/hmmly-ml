@@ -519,6 +519,7 @@ dependencies = [
 name = "hmmly-ml-audio-wgpu"
 version = "0.1.0"
 dependencies = [
+ "hmmly-audio",
  "hmmly-compute",
  "hmmly-compute-wgpu",
  "hmmly-ml-audio",

@@ -27,6 +27,17 @@ const GENERATED_FRAMES: (usize, usize) = (8, 110_000);
 /// sampled at a stride.
 const SAMPLED_PAIRS: usize = 4096;
 
+/// Why a GPU did not do what was asked with the Spectral model.
+#[derive(Debug, thiserror::Error)]
+pub enum DeviceSpectralError<E> {
+    /// The model or the request is refused, or was cancelled.
+    #[error(transparent)]
+    Spectral(#[from] SpectralError),
+    /// The device or its toolkit refused. Nothing falls back to the CPU.
+    #[error(transparent)]
+    Device(E),
+}
+
 /// Training and generation on a GPU. Its methods are asynchronous because a
 /// browser cannot wait for its GPU. [`cpu`] is the reference.
 #[expect(

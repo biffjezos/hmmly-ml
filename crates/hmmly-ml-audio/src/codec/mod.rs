@@ -23,7 +23,7 @@ use crate::model::Frame;
 pub use encoder::EncodecEncoder;
 pub use net::{DecoderNet, Down, EncoderNet, Ops, Residual, Up};
 use ops::Cpu;
-pub use ops::{Conv, Lstm, NORM_EPS, Norm, Signal, Upsample};
+pub use ops::{Conv, ConvShape, Lstm, NORM_EPS, Norm, Signal, UpShape, Upsample};
 pub use weights::{WEIGHTS_BYTES, WEIGHTS_SHA256, WeightsError};
 
 /// Frames in a full segment: one second.
@@ -50,6 +50,17 @@ pub enum CodecError {
     /// The cancel flag was set.
     #[error("decoding was cancelled")]
     Cancelled,
+}
+
+/// Why `EnCodec` failed on a GPU.
+#[derive(Debug, Error)]
+pub enum DeviceCodecError<E> {
+    /// The input or output was refused, as on the CPU.
+    #[error(transparent)]
+    Codec(#[from] CodecError),
+    /// The device failed. Nothing falls back to the CPU.
+    #[error(transparent)]
+    Device(E),
 }
 
 /// The loaded decoder.

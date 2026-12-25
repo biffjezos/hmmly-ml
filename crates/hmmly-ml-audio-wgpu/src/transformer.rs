@@ -11,23 +11,8 @@ use hmmly_ml_audio::generate::{Engine, GenerateError, chunk_positions};
 use hmmly_ml_audio::model::{Block, EPS, Frame, ROPE_THETA, interleave};
 use hmmly_ml_llm_ops::{rope_apply_at, wgsl};
 
-use crate::gpu::{self, Gpu, Values, params};
+use crate::gpu::{self, ELEMENTS_PER_DISPATCH, Gpu, Values, WORK_PER_DISPATCH, params, pieces};
 use crate::shape;
-
-/// Multiplications one dispatch does, about, so that a browser's watchdog
-/// lets it finish.
-const WORK_PER_DISPATCH: usize = 1 << 27;
-/// Elements one elementwise dispatch changes.
-const ELEMENTS_PER_DISPATCH: usize = 1 << 20;
-
-/// The pieces of `rows` rows, each costing `cost` multiplications, that do
-/// about `budget` of them.
-fn pieces(rows: usize, cost: usize, budget: usize) -> impl Iterator<Item = [usize; 2]> {
-    let step = (budget / cost.max(1)).max(1);
-    (0..rows)
-        .step_by(step)
-        .map(move |first| [first, step.min(rows - first)])
-}
 
 struct Kernels {
     matmul: wgpu::ComputePipeline,
@@ -216,15 +201,10 @@ impl Core {
         x: &Values,
         w: &Values,
         y: &Values,
-        [rows, inner, cols]: [usize; 3],
+        sizes: [usize; 3],
     ) -> Result<(), ComputeError> {
-        for [first, count] in pieces(rows, inner.saturating_mul(cols), self.budget) {
-            let groups = shape::matmul([x.len, w.len, y.len], [first, count], inner, cols)?;
-            let p = params(&[first, count, inner, cols], 0.0)?;
-            self.gpu
-                .dispatch(&self.kernels.matmul, &p, &[(1, x), (2, w), (3, y)], groups);
-        }
-        Ok(())
+        self.gpu
+            .matmul(&self.kernels.matmul, self.budget, [x, w, y], sizes)
     }
 
     fn norm(&self, x: &Values, gain: &Values, y: &Values, rows: usize) -> Result<(), ComputeError> {
@@ -265,15 +245,8 @@ impl Core {
         Ok(())
     }
 
-    /// `x += y` over the first `len` values.
     fn add(&self, x: &Values, y: &Values, len: usize) -> Result<(), ComputeError> {
-        for [first, count] in pieces(len, 1, ELEMENTS_PER_DISPATCH) {
-            let groups = shape::elementwise(&[x.len, y.len], [first, count])?;
-            let p = params(&[first, count], 0.0)?;
-            self.gpu
-                .dispatch(&self.kernels.add, &p, &[(1, x), (2, y)], groups);
-        }
-        Ok(())
+        self.gpu.add(&self.kernels.add, x, y, len)
     }
 
     fn swiglu(&self, len: usize) -> Result<(), ComputeError> {
@@ -383,7 +356,7 @@ impl<'a> WgpuEngine<'a> {
     pub(crate) async fn on(gpu: Gpu, model: &'a MusicTransformer) -> Result<Self, ComputeError> {
         let core = gpu
             .clone()
-            .guarded(async move { Core::new(gpu, model) })
+            .guarded(|error| error, async move { Core::new(gpu, model) })
             .await?;
         Ok(Self { model, core })
     }
@@ -402,7 +375,7 @@ impl Engine for WgpuEngine<'_> {
         let core = &mut self.core;
         let model = self.model;
         let gpu = core.gpu.clone();
-        gpu.guarded(async {
+        gpu.guarded(Failure::from, async {
             let layout = model.layout();
             let mut input = match state {
                 None => layout.memory_bank.to_vec(),
@@ -426,7 +399,7 @@ impl Engine for WgpuEngine<'_> {
         let mut input = Vec::new();
         self.model.embed(&mut input, &[frame]);
         let gpu = self.core.gpu.clone();
-        gpu.guarded(self.core.run(&input))
+        gpu.guarded(Failure::from, self.core.run(&input))
             .await
             .map_err(|failure| failure.0)
     }
@@ -436,7 +409,7 @@ impl Engine for WgpuEngine<'_> {
             return Err(GenerateError::Engine("the row has the wrong length".into()));
         }
         let gpu = self.core.gpu.clone();
-        gpu.guarded(self.core.logits(row))
+        gpu.guarded(Failure::from, self.core.logits(row))
             .await
             .map_err(|failure| failure.0)
     }
