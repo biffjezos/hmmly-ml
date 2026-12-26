@@ -1,0 +1,29 @@
+[package]
+name = "hmmly-ml-llm-cuda"
+description = "The language model on NVIDIA cards: training."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hmmly-compute.workspace = true
+hmmly-compute-cuda.workspace = true
+hmmly-ml-cuda = { path = "../hmmly-ml-cuda" }
+hmmly-ml-llm = { path = "../hmmly-ml-llm" }
+hmmly-ml-ops = { path = "../hmmly-ml-ops" }
+cudarc = { workspace = true, features = ["nvrtc"] }
+thiserror.workspace = true
+
+# The workspace sets `unsafe_code = "forbid"`, which cannot be lowered in one
+# module, so this crate restates the workspace lints with
+# `unsafe_code = "deny"`. The single `unsafe` call, for the kernels of this
+# crate, is in `src/kernels.rs`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"

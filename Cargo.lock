@@ -561,6 +561,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmmly-ml-llm-cuda"
+version = "0.1.0"
+dependencies = [
+ "cudarc",
+ "hmmly-compute",
+ "hmmly-compute-cuda",
+ "hmmly-ml-cuda",
+ "hmmly-ml-llm",
+ "hmmly-ml-ops",
+ "thiserror",
+]
+
+[[package]]
 name = "hmmly-ml-llm-wgpu"
 version = "0.1.0"
 dependencies = [

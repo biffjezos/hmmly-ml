@@ -3,12 +3,13 @@
 
 use hmmly_ml_llm::config::LayerLayout;
 use hmmly_ml_llm::model::RMS_EPS;
+use hmmly_ml_llm::model::place::{self, ATTN_GAIN, GATE, MLP_GAIN, UP, WK, WO, WQ, WV};
 use hmmly_ml_ops::number::DType;
 use hmmly_ml_ops::{Activation, wgsl};
 use hmmly_ml_wgpu::{ELEMENTS_PER_DISPATCH, Values, padded, pieces, pipeline, shape, words};
 
 use crate::WgpuError;
-use crate::net::{ATTN_GAIN, Acts, GATE, MLP_GAIN, Net, Sizes, UP, WK, WO, WQ, WV};
+use crate::net::{Acts, Net, Sizes};
 
 struct Kernels {
     rms_norm_bwd: wgpu::ComputePipeline,
@@ -181,8 +182,18 @@ impl Pass<'_> {
         let Sizes { hidden, ffn, .. } = s;
         let wide = rows * hidden;
 
-        self.matrix(&back.dy, &acts.act, s.down(group), [hidden, ffn])?;
-        self.input(&back.dy, s.down(group), &back.d_act, [hidden, ffn])?;
+        self.matrix(
+            &back.dy,
+            &acts.act,
+            place::down(&s.config, group),
+            [hidden, ffn],
+        )?;
+        self.input(
+            &back.dy,
+            place::down(&s.config, group),
+            &back.d_act,
+            [hidden, ffn],
+        )?;
         let buffers: Vec<&Values> = [
             Some(&back.d_act),
             Some(&acts.gate),
@@ -198,24 +209,34 @@ impl Pass<'_> {
         self.matrix(
             &back.d_gate,
             &acts.normed2,
-            s.at(group, GATE),
+            place::at(&s.config, group, GATE),
             [ffn, hidden],
         )?;
         self.input(
             &back.d_gate,
-            s.at(group, GATE),
+            place::at(&s.config, group, GATE),
             &back.d_normed,
             [ffn, hidden],
         )?;
         if let Some(d_up) = &back.d_up {
-            self.matrix(d_up, &acts.normed2, s.at(group, UP), [ffn, hidden])?;
-            self.input(d_up, s.at(group, UP), &back.term, [ffn, hidden])?;
+            self.matrix(
+                d_up,
+                &acts.normed2,
+                place::at(&s.config, group, UP),
+                [ffn, hidden],
+            )?;
+            self.input(
+                d_up,
+                place::at(&s.config, group, UP),
+                &back.term,
+                [ffn, hidden],
+            )?;
             net.add(&back.d_normed, &back.term, wide)?;
         }
         self.norm(
             &back.d_normed,
             &acts.after,
-            s.at(group, MLP_GAIN),
+            place::at(&s.config, group, MLP_GAIN),
             &back.between,
         )?;
         net.add(&back.between, &back.dy, wide)
@@ -233,12 +254,12 @@ impl Pass<'_> {
         self.matrix(
             &back.between,
             &acts.attended,
-            s.at(group, WO),
+            place::at(&s.config, group, WO),
             [hidden, hidden],
         )?;
         self.input(
             &back.between,
-            s.at(group, WO),
+            place::at(&s.config, group, WO),
             &back.d_attended,
             [hidden, hidden],
         )?;
@@ -274,18 +295,43 @@ impl Pass<'_> {
         )?;
         net.rotate(&back.dq, [rows, heads.heads], 0, true)?;
         net.rotate(&back.dk, [rows, heads.kv_heads], 0, true)?;
-        self.matrix(&back.dq, &acts.normed1, s.at(group, WQ), [hidden, hidden])?;
-        self.matrix(&back.dk, &acts.normed1, s.at(group, WK), [kv, hidden])?;
-        self.matrix(&back.dv, &acts.normed1, s.at(group, WV), [kv, hidden])?;
-        self.input(&back.dq, s.at(group, WQ), &back.d_normed, [hidden, hidden])?;
+        self.matrix(
+            &back.dq,
+            &acts.normed1,
+            place::at(&s.config, group, WQ),
+            [hidden, hidden],
+        )?;
+        self.matrix(
+            &back.dk,
+            &acts.normed1,
+            place::at(&s.config, group, WK),
+            [kv, hidden],
+        )?;
+        self.matrix(
+            &back.dv,
+            &acts.normed1,
+            place::at(&s.config, group, WV),
+            [kv, hidden],
+        )?;
+        self.input(
+            &back.dq,
+            place::at(&s.config, group, WQ),
+            &back.d_normed,
+            [hidden, hidden],
+        )?;
         for (from, which) in [(&back.dk, WK), (&back.dv, WV)] {
-            self.input(from, s.at(group, which), &back.term, [kv, hidden])?;
+            self.input(
+                from,
+                place::at(&s.config, group, which),
+                &back.term,
+                [kv, hidden],
+            )?;
             net.add(&back.d_normed, &back.term, wide)?;
         }
         self.norm(
             &back.d_normed,
             &acts.input,
-            s.at(group, ATTN_GAIN),
+            place::at(&s.config, group, ATTN_GAIN),
             &back.dy,
         )?;
         net.add(&back.dy, &back.between, wide)

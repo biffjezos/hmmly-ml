@@ -13,6 +13,7 @@ members = [
     "crates/hmmly-ml-audio-wgpu",
     "crates/hmmly-ml-cuda",
     "crates/hmmly-ml-llm",
+    "crates/hmmly-ml-llm-cuda",
     "crates/hmmly-ml-llm-wgpu",
     "crates/hmmly-ml-ops",
     "crates/hmmly-ml-runtime",

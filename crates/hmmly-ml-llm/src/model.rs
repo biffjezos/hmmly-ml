@@ -260,6 +260,50 @@ fn check_tokens(tokens: &[u32], config: &ModelConfig) -> Result<(), ModelError> 
     check_vocabulary(tokens, config)
 }
 
+/// Where each tensor is among a model's, in the order of
+/// [`ModelWeights::tensors`] without the empty ones: the embeddings, each
+/// layer's, then the final norm's gain. For the trainers that keep one buffer
+/// per tensor.
+pub mod place {
+    use super::ModelConfig;
+
+    /// A layer's norm before the attention.
+    pub const ATTN_GAIN: usize = 0;
+    /// The query projection.
+    pub const WQ: usize = 1;
+    /// The key projection.
+    pub const WK: usize = 2;
+    /// The value projection.
+    pub const WV: usize = 3;
+    /// The attention's output projection.
+    pub const WO: usize = 4;
+    /// The norm before the feed-forward.
+    pub const MLP_GAIN: usize = 5;
+    /// The gate projection.
+    pub const GATE: usize = 6;
+    /// The up projection, there only when the activation is gated; the down
+    /// projection is always a layer's last.
+    pub const UP: usize = 7;
+
+    /// Tensors of one layer.
+    #[must_use]
+    pub fn per_layer(config: &ModelConfig) -> usize {
+        8 + usize::from(config.activation.is_gated())
+    }
+
+    /// The tensor `which` of the layer `group`.
+    #[must_use]
+    pub fn at(config: &ModelConfig, group: usize, which: usize) -> usize {
+        1 + group * per_layer(config) + which
+    }
+
+    /// The down projection of the layer `group`.
+    #[must_use]
+    pub fn down(config: &ModelConfig, group: usize) -> usize {
+        at(config, group, per_layer(config) - 1)
+    }
+}
+
 /// Refuses a token the model has no row for.
 ///
 /// # Errors
