@@ -343,15 +343,25 @@ impl Lstm {
         let mut hidden = zeroed_f32(size)?;
         let mut cell = zeroed_f32(size)?;
         let mut sums = zeroed_f32(gates)?;
+        // `[size, gates]`: a column per value of the previous output, so that
+        // its products with every gate are added side by side, in the order a
+        // gate at a time would add them.
+        let mut columns = zeroed_f32(square)?;
+        for (g, weights) in self.hidden.chunks_exact(size.max(1)).enumerate() {
+            for (j, &w) in weights.iter().enumerate() {
+                columns[j * gates + g] = w;
+            }
+        }
         let mut data = zeroed_f32(size * time)?;
         for t in 0..time {
-            for (g, (sum, weights)) in sums
-                .iter_mut()
-                .zip(self.hidden.chunks_exact(size.max(1)))
-                .enumerate()
-            {
-                let from_hidden: f32 = weights.iter().zip(&hidden).map(|(w, h)| w * h).sum();
-                *sum = from_input[g * time + t] + from_hidden + self.bias[g];
+            sums.fill(0.0);
+            for (column, &h) in columns.chunks_exact(gates.max(1)).zip(&hidden) {
+                for (sum, &w) in sums.iter_mut().zip(column) {
+                    *sum += w * h;
+                }
+            }
+            for (g, (sum, &bias)) in sums.iter_mut().zip(&self.bias).enumerate() {
+                *sum = from_input[g * time + t] + *sum + bias;
             }
             let (input_gate, rest) = sums.split_at(size);
             let (forget, rest) = rest.split_at(size);

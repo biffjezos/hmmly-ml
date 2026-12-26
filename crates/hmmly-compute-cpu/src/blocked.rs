@@ -37,17 +37,21 @@ pub(crate) struct Blocking {
     /// Length of `inner` handled per pass; the output is accumulated across
     /// passes in ascending order.
     kc: usize,
+    /// Columns of `B` packed at once; a multiple of `NR`.
+    nc: usize,
 }
 
 impl Blocking {
     /// The sizes `matmul_f32` uses.
-    pub(crate) const PRODUCTION: Self = Self::new(128, 256);
+    pub(crate) const PRODUCTION: Self = Self::new(128, 256, 512);
 
-    /// Block sizes; `mc` must be a non-zero multiple of `MR` and `kc` non-zero
-    /// (checked when a constant is built, so a wrong one does not compile).
-    pub(crate) const fn new(mc: usize, kc: usize) -> Self {
+    /// Block sizes; `mc` and `nc` must be non-zero multiples of `MR` and `NR`
+    /// and `kc` non-zero (checked when a constant is built, so a wrong one
+    /// does not compile).
+    pub(crate) const fn new(mc: usize, kc: usize, nc: usize) -> Self {
         assert!(mc > 0 && mc.is_multiple_of(MR) && kc > 0);
-        Self { mc, kc }
+        assert!(nc > 0 && nc.is_multiple_of(NR));
+        Self { mc, kc, nc }
     }
 }
 
@@ -215,31 +219,39 @@ fn band(
     let Blocking {
         mc: row_block,
         kc: k_block,
+        nc: col_block,
     } = blocking;
     let band_rows = rows.len();
     // Packing buffers sized for the largest block this band uses.
     let k_max = k_block.min(shape.inner);
     let rows_max = row_block.min(band_rows).next_multiple_of(MR);
     let mut a_pack = zeroed_f32(rows_max * k_max)?;
-    let mut b_pack = zeroed_f32(k_max * NR)?;
+    let cols_max = col_block.min(shape.cols).next_multiple_of(NR);
+    let mut b_pack = zeroed_f32(k_max * cols_max)?;
     for k0 in (0..shape.inner).step_by(k_block) {
         let kc = k_block.min(shape.inner - k0);
         for r0 in (0..band_rows).step_by(row_block) {
             let mc = row_block.min(band_rows - r0);
             pack_a(a, a_op, shape, (rows.start + r0, mc), (k0, kc), &mut a_pack);
-            for c0 in (0..shape.cols).step_by(NR) {
-                let nc = NR.min(shape.cols - c0);
-                pack_b(b, b_op, shape, (k0, kc), (c0, nc), &mut b_pack);
-                for i0 in (0..mc).step_by(MR) {
-                    let mr = MR.min(mc - i0);
-                    let panel = &a_pack[i0 * kc..(i0 + MR) * kc];
-                    let at = Tile {
-                        row: r0 + i0,
-                        col: c0,
-                        mr,
-                        nr: nc,
-                    };
-                    micro(panel, &b_pack[..kc * NR], at, shape.cols, out);
+            for first in (0..shape.cols).step_by(col_block) {
+                let width = col_block.min(shape.cols - first);
+                pack_b(b, b_op, shape, (k0, kc), (first, width), &mut b_pack);
+                for (packed, c0) in b_pack
+                    .chunks_exact(kc * NR)
+                    .zip((first..first + width).step_by(NR))
+                {
+                    let nc = NR.min(shape.cols - c0);
+                    for i0 in (0..mc).step_by(MR) {
+                        let mr = MR.min(mc - i0);
+                        let panel = &a_pack[i0 * kc..(i0 + MR) * kc];
+                        let at = Tile {
+                            row: r0 + i0,
+                            col: c0,
+                            mr,
+                            nr: nc,
+                        };
+                        micro(panel, packed, at, shape.cols, out);
+                    }
                 }
             }
         }
@@ -275,23 +287,37 @@ fn pack_a(
     }
 }
 
-/// Pack `nc` columns of `B` over `kc` values of `k`, `k`-major:
-/// `pack[k * NR + c]`. Columns past `nc` are zero.
+/// Pack `width` columns of `B` from `first` over `kc` values of `k` as panels
+/// of `NR` columns, `k`-major inside a panel:
+/// `pack[panel * kc * NR + k * NR + c]`. Columns past `width` are zero.
+///
+/// `B` is read a row at a time: going down a column first would touch a page
+/// per value of `k` for a wide matrix.
 fn pack_b(
     b: &[f32],
     op: Transpose,
     shape: MatmulShape,
     (k0, kc): (usize, usize),
-    (c0, nc): (usize, usize),
+    (first, width): (usize, usize),
     pack: &mut [f32],
 ) {
-    for (k, lane) in pack.chunks_exact_mut(NR).take(kc).enumerate() {
-        for (c, slot) in lane.iter_mut().enumerate() {
-            *slot = if c < nc {
-                b_at(b, op, shape, k0 + k, c0 + c)
-            } else {
-                0.0
-            };
+    let panels = width.div_ceil(NR);
+    for k in 0..kc {
+        for panel in 0..panels {
+            let c0 = panel * NR;
+            let n = NR.min(width - c0);
+            let lane = &mut pack[panel * kc * NR + k * NR..][..NR];
+            match op {
+                Transpose::No => {
+                    lane[..n].copy_from_slice(&b[(k0 + k) * shape.cols + first + c0..][..n]);
+                }
+                Transpose::Yes => {
+                    for (c, slot) in lane[..n].iter_mut().enumerate() {
+                        *slot = b_at(b, op, shape, k0 + k, first + c0 + c);
+                    }
+                }
+            }
+            lane[n..].fill(0.0);
         }
     }
 }
@@ -315,17 +341,29 @@ fn micro(a_panel: &[f32], b_panel: &[f32], at: Tile, ld: usize, out: &mut [f32])
     }
     let (a_lanes, _) = a_panel.as_chunks::<MR>();
     let (b_lanes, _) = b_panel.as_chunks::<NR>();
-    for (a_lane, b_lane) in a_lanes.iter().zip(b_lanes) {
-        for (line, &a_value) in acc.iter_mut().zip(a_lane) {
-            for (sum, &b_value) in line.iter_mut().zip(b_lane) {
-                *sum += a_value * b_value;
-            }
-        }
-    }
+    acc = add_products(acc, a_lanes, b_lanes);
     for (r, line) in acc.iter().enumerate().take(at.mr) {
         let from = (at.row + r) * ld + at.col;
         out[from..from + at.nr].copy_from_slice(&line[..at.nr]);
     }
+}
+
+/// The tile's sums plus the products of the packed lanes. The sums are passed
+/// and returned by value, so that they stay in registers.
+#[inline(never)]
+fn add_products(
+    mut acc: [[f32; NR]; MR],
+    a_lanes: &[[f32; MR]],
+    b_lanes: &[[f32; NR]],
+) -> [[f32; NR]; MR] {
+    for (a, b) in a_lanes.iter().zip(b_lanes) {
+        for r in 0..MR {
+            for c in 0..NR {
+                acc[r][c] += a[r] * b[c];
+            }
+        }
+    }
+    acc
 }
 
 /// Fewer than `MR` rows (the decode step has one): nothing to reuse `B`

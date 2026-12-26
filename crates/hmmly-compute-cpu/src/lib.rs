@@ -345,7 +345,7 @@ mod tests {
     }
 
     /// Small block sizes so a few rows and values already cross the borders.
-    const SMALL: blocked::Blocking = blocked::Blocking::new(8, 6);
+    const SMALL: blocked::Blocking = blocked::Blocking::new(8, 6, 16);
 
     /// The blocked kernel with explicit block sizes and thread limits.
     fn product_with(
