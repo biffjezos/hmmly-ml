@@ -28,6 +28,14 @@ pub enum ModelError {
         /// The configured vocabulary.
         vocab_size: usize,
     },
+    /// Training inputs and targets are not the same whole number of windows.
+    Batch,
+    /// A distillation teacher reads another vocabulary or a shorter window.
+    Teacher,
+    /// A training setting is out of range.
+    Settings,
+    /// The loss or the gradient is not finite; nothing was updated.
+    Diverged,
     /// An operation refused its input or could not allocate.
     Op(OpError),
     /// The rotary position embedding refused its input.
@@ -50,6 +58,20 @@ impl fmt::Display for ModelError {
             Self::Token { id, vocab_size } => {
                 write!(f, "token {id} is outside the vocabulary of {vocab_size}")
             }
+            Self::Batch => write!(
+                f,
+                "inputs and targets must be the same whole number of context windows"
+            ),
+            Self::Teacher => write!(
+                f,
+                "the teacher needs the student's vocabulary and at least its context"
+            ),
+            Self::Settings => write!(
+                f,
+                "the learning rate and weight decay must not be negative, beta2 must be in \
+                 [0, 1) and the gradient clip above 0"
+            ),
+            Self::Diverged => write!(f, "training diverged: the loss or gradient is not finite"),
             Self::Op(error) => write!(f, "{error}"),
             Self::Rope(error) => write!(f, "{error}"),
             Self::Activation(error) => write!(f, "{error}"),

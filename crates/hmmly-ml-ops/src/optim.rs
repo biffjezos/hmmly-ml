@@ -26,7 +26,17 @@ pub fn clip_factor(norm: f32, max_norm: f32) -> f32 {
 /// The norm of a gradient, summed in f64.
 #[must_use]
 pub fn grad_norm(gradient: &[f32]) -> f32 {
-    let squares: f64 = gradient.iter().map(|&g| f64::from(g) * f64::from(g)).sum();
+    grad_norm_of([gradient])
+}
+
+/// The norm of a gradient held in several tensors, as one vector.
+#[must_use]
+pub fn grad_norm_of<'a>(tensors: impl IntoIterator<Item = &'a [f32]>) -> f32 {
+    let squares: f64 = tensors
+        .into_iter()
+        .flatten()
+        .map(|&g| f64::from(g) * f64::from(g))
+        .sum();
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a norm in the gradient's type"
@@ -59,8 +69,37 @@ pub fn stored_second(dtype: DType, second: &[f32]) -> Cow<'_, [f32]> {
     }
 }
 
-/// The state of `AdamW` with `torch`'s default betas, epsilon and weight
-/// decay: the step count and the two moments.
+/// What a model chooses of `AdamW`; the first moment's decay and epsilon are
+/// `torch`'s. The default is `torch`'s too.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdamWSettings {
+    /// The decay of the second moment.
+    pub beta2: f32,
+    /// The decay of the weights per unit of learning rate.
+    pub weight_decay: f32,
+}
+
+impl Default for AdamWSettings {
+    fn default() -> Self {
+        Self {
+            beta2: ADAM_BETA2,
+            weight_decay: ADAM_WEIGHT_DECAY,
+        }
+    }
+}
+
+/// One tensor of a model in an `AdamW` step.
+#[derive(Debug)]
+pub struct AdamWPart<'a> {
+    /// The tensor.
+    pub weights: &'a mut [f32],
+    /// Its gradient.
+    pub gradient: &'a [f32],
+    /// Whether weight decay applies to it.
+    pub decay: bool,
+}
+
+/// The state of `AdamW`: the step count and the two moments.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdamW {
     /// Steps taken.
@@ -84,7 +123,7 @@ impl AdamW {
         })
     }
 
-    /// Takes one step on `weights`.
+    /// Takes one step on `weights`, with the default [`AdamWSettings`].
     ///
     /// # Errors
     /// [`OpError::ShapeMismatch`] if the lengths differ.
@@ -94,23 +133,64 @@ impl AdamW {
         gradient: &[f32],
         learning_rate: f32,
     ) -> Result<(), OpError> {
+        let part = AdamWPart {
+            weights,
+            gradient,
+            decay: true,
+        };
+        self.update_parts(&mut [part], learning_rate, AdamWSettings::default())
+    }
+
+    /// Takes one step on a model held in several tensors. The moments are one
+    /// vector, the tensors' values in the order given.
+    ///
+    /// # Errors
+    /// [`OpError::ShapeMismatch`] if a gradient's length is not its tensor's,
+    /// or the tensors together are not as long as the moments. Nothing has
+    /// changed then.
+    pub fn update_parts(
+        &mut self,
+        parts: &mut [AdamWPart<'_>],
+        learning_rate: f32,
+        settings: AdamWSettings,
+    ) -> Result<(), OpError> {
         let n = self.first.len();
-        if weights.len() != n || gradient.len() != n || self.second.len() != n {
+        let mut total = 0_usize;
+        for part in parts.iter() {
+            if part.weights.len() != part.gradient.len() {
+                return Err(OpError::ShapeMismatch);
+            }
+            total = total.saturating_add(part.weights.len());
+        }
+        if total != n || self.second.len() != n {
             return Err(OpError::ShapeMismatch);
         }
         self.step = self.step.saturating_add(1);
-        let [correct1, correct2] = bias_corrections(self.step);
-        let decay = 1.0 - learning_rate * ADAM_WEIGHT_DECAY;
-        for (((w, &g), m), v) in weights
-            .iter_mut()
-            .zip(gradient)
-            .zip(&mut self.first)
-            .zip(&mut self.second)
-        {
-            *m = ADAM_BETA1 * *m + (1.0 - ADAM_BETA1) * g;
-            *v = ADAM_BETA2 * *v + (1.0 - ADAM_BETA2) * g * g;
-            let denominator = (*v / correct2).sqrt() + ADAM_EPS;
-            *w = *w * decay - learning_rate * (*m / correct1) / denominator;
+        let beta2 = settings.beta2;
+        let [correct1, correct2] = corrections(self.step, [ADAM_BETA1, beta2]);
+        let mut first = self.first.as_mut_slice();
+        let mut second = self.second.as_mut_slice();
+        for part in parts {
+            let decay = if part.decay {
+                1.0 - learning_rate * settings.weight_decay
+            } else {
+                1.0
+            };
+            let (first_part, first_rest) = first.split_at_mut(part.weights.len());
+            let (second_part, second_rest) = second.split_at_mut(part.weights.len());
+            (first, second) = (first_rest, second_rest);
+            for (((w, &g), m), v) in part
+                .weights
+                .iter_mut()
+                .zip(part.gradient)
+                .zip(first_part)
+                .zip(second_part)
+            {
+                *m = ADAM_BETA1 * *m + (1.0 - ADAM_BETA1) * g;
+                *v = beta2 * *v + (1.0 - beta2) * g * g;
+                let denominator = (*v / correct2).sqrt() + ADAM_EPS;
+                *w = *w * decay - learning_rate * (*m / correct1) / denominator;
+            }
         }
         Ok(())
     }
@@ -138,8 +218,12 @@ impl AdamW {
 /// What the two moments are divided by at step `step`, counted from 1.
 #[must_use]
 pub fn bias_corrections(step: u64) -> [f32; 2] {
+    corrections(step, [ADAM_BETA1, ADAM_BETA2])
+}
+
+fn corrections(step: u64, betas: [f32; 2]) -> [f32; 2] {
     let power = i32::try_from(step).unwrap_or(i32::MAX);
-    [ADAM_BETA1, ADAM_BETA2].map(|beta| {
+    betas.map(|beta| {
         #[expect(clippy::cast_possible_truncation, reason = "corrections near one")]
         let correction = (1.0 - f64::from(beta).powi(power)) as f32;
         correction
@@ -158,6 +242,46 @@ mod tests {
         let mut short = [0.3, 0.4];
         clip_grad_norm(&mut short, 1.0);
         assert!((short[0] - 0.3).abs() < 1e-7 && (short[1] - 0.4).abs() < 1e-7);
+    }
+
+    #[test]
+    fn parts_step_as_one_vector_and_keep_their_decay() {
+        let (mut whole, mut parted) = (AdamW::new(3).unwrap(), AdamW::new(3).unwrap());
+        let mut weights = [1.0, -1.0, 2.0];
+        let gradient = [0.5, -0.25, 0.0];
+        let (mut head, mut tail) = ([1.0, -1.0], [2.0]);
+        let settings = AdamWSettings::default();
+        for _ in 0..3 {
+            whole.update(&mut weights, &gradient, 0.1).unwrap();
+            let mut parts = [
+                AdamWPart {
+                    weights: &mut head,
+                    gradient: &gradient[..2],
+                    decay: true,
+                },
+                AdamWPart {
+                    weights: &mut tail,
+                    gradient: &gradient[2..],
+                    decay: false,
+                },
+            ];
+            parted.update_parts(&mut parts, 0.1, settings).unwrap();
+        }
+        assert_eq!(whole, parted);
+        assert_eq!(
+            head.map(f32::to_bits),
+            [weights[0], weights[1]].map(f32::to_bits)
+        );
+        // No gradient and no decay: unmoved. With decay it shrinks.
+        assert!((tail[0] - 2.0).abs() < f32::EPSILON && weights[2] < 2.0);
+
+        let mut short = [AdamWPart {
+            weights: &mut tail,
+            gradient: &gradient[2..],
+            decay: true,
+        }];
+        assert!(parted.update_parts(&mut short, 0.1, settings).is_err());
+        assert_eq!(parted.step, 3);
     }
 
     #[test]
