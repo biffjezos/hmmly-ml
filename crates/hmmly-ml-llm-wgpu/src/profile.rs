@@ -12,6 +12,7 @@ use hmmly_ml_llm::bench::Clock;
 use hmmly_ml_llm::model::place::{self, ATTN_GAIN, GATE, WK, WQ};
 use hmmly_ml_llm::train::{StepReport, TrainConfig};
 use hmmly_ml_ops::number::DType;
+use hmmly_ml_wgpu::Stored;
 
 use crate::WgpuError;
 use crate::train::WgpuTrainer;
@@ -134,10 +135,9 @@ impl WgpuTrainer {
         self.ready(inputs, targets)?;
         let gpu = self.net.gpu.clone();
         gpu.guarded(WgpuError::Device, async {
-            let mut aside = self.spare_moments()?;
-            self.swap_moments(&mut aside);
+            let aside = self.set_aside()?;
             let timed = self.timed_untraced(inputs, targets, clock).await;
-            self.swap_moments(&mut aside);
+            self.put_back(aside);
             timed
         })
         .await
@@ -158,25 +158,36 @@ impl WgpuTrainer {
         }
         let gpu = self.net.gpu.clone();
         gpu.guarded(WgpuError::Device, async {
-            let mut aside = self.spare_moments()?;
-            self.swap_moments(&mut aside);
+            let aside = self.set_aside()?;
             let timed = self.time_kernels(reps.max(1), clock).await;
-            self.swap_moments(&mut aside);
+            self.put_back(aside);
             timed
         })
         .await
     }
 
-    /// Zero moments for every tensor.
-    fn spare_moments(&self) -> Result<Vec<[hmmly_ml_wgpu::Stored; 2]>, WgpuError> {
+    /// Swaps zeros in for the moments and returns the real ones. Until
+    /// [`Self::put_back`] has them again the trainer counts as broken, so
+    /// that a run that is dropped on the way cannot go on learning from
+    /// zeros.
+    fn set_aside(&mut self) -> Result<Vec<[Stored; 2]>, WgpuError> {
         let zeros = |len| self.net.gpu.stored_zeros(len, DType::F32);
-        self.params
+        let mut aside = self
+            .params
             .iter()
             .map(|param| Ok([zeros(param.m.len)?, zeros(param.v.len)?]))
-            .collect()
+            .collect::<Result<Vec<_>, WgpuError>>()?;
+        self.broken = true;
+        self.swap_moments(&mut aside);
+        Ok(aside)
     }
 
-    fn swap_moments(&mut self, aside: &mut [[hmmly_ml_wgpu::Stored; 2]]) {
+    fn put_back(&mut self, mut aside: Vec<[Stored; 2]>) {
+        self.swap_moments(&mut aside);
+        self.broken = false;
+    }
+
+    fn swap_moments(&mut self, aside: &mut [[Stored; 2]]) {
         for (param, [m, v]) in self.params.iter_mut().zip(aside) {
             std::mem::swap(&mut param.m, m);
             std::mem::swap(&mut param.v, v);

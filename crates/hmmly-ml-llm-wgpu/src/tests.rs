@@ -1,6 +1,7 @@
 //! The device against the CPU reference, on any adapter there is. One test,
 //! so that one device is at work at a time.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use hmmly_ml_llm::config::{LayerSharing, ModelConfig};
@@ -154,6 +155,16 @@ fn profiling(config: &ModelConfig) {
             close("weight after the timed runs", found, expected, 1e-6);
         }
     }
+
+    // A run that never ends, here by a clock that panics, leaves zeros for
+    // moments: the trainer refuses to go on.
+    let mut stops = || panic!("the clock stops");
+    let cut = catch_unwind(AssertUnwindSafe(|| {
+        block_on(timed.bench_step(&inputs, &targets, &mut stops))
+    }));
+    assert!(cut.is_err());
+    let refused = block_on(timed.train_step(&inputs, &targets, &train));
+    assert!(matches!(refused, Err(crate::WgpuError::Broken)));
 
     block_on(timed.set_teacher(&Teacher {
         weights: weights.clone(),
