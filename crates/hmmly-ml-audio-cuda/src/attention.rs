@@ -8,8 +8,8 @@ use cudarc::driver::PushKernelArg;
 use hmmly_compute::ComputeError;
 
 use crate::kernels::{In, Kernels, Out, Stored, launch, refused};
-use crate::precision::Cublas;
 use crate::shape;
+use hmmly_ml_cuda::Cublas;
 
 impl Kernels {
     /// [`Kernels::attention_backward`] as matrix products.

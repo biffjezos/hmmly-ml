@@ -8,19 +8,19 @@ use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_audio::artifact::MusicTransformer;
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, GeneratorConfig};
-use hmmly_ml_audio::model::next_state;
+use hmmly_ml_audio::model::{EPS, next_state};
 use hmmly_ml_audio::train::{
     Chunk, LossScale, TrainEngine, TrainError, batch_weights, check_chunk, counted,
     embedding_gradient, resumed, row_weights, targets, update_factor,
 };
-use hmmly_ml_ops::{AdamW, bias_corrections, stored_second};
+use hmmly_ml_ops::{ADAM_BETA2, ADAM_WEIGHT_DECAY, AdamW, bias_corrections, stored_second};
 
 use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
 use crate::kernels::{In, Kernels, Real, Step, Stored};
-use crate::precision::{Held, held, storage};
 use crate::shape::partial_sums;
 use hmmly_ml_audio::layout::{BlockRanges, Ranges};
+use hmmly_ml_cuda::{Held, held, storage};
 
 /// The buffers only the backward pass needs, sized like [`Work`]'s.
 struct Back<R> {
@@ -189,6 +189,7 @@ impl<R: Real> Pass<R> {
             &mut back.term.slice_mut(0..wide),
             rows,
             hidden,
+            EPS,
         )?;
         kernels.sum_rows(
             &back.term.slice(0..wide),
@@ -275,6 +276,7 @@ impl<R: Real> Pass<R> {
             &mut back.term.slice_mut(0..wide),
             rows,
             hidden,
+            EPS,
         )?;
         kernels.sum_rows(
             &back.term.slice(0..wide),
@@ -705,6 +707,8 @@ impl<'a, R: Real> Core<'a, R> {
             rate: learning_rate,
             clip: factor,
             correct: bias_corrections(step),
+            beta2: ADAM_BETA2,
+            decay: ADAM_WEIGHT_DECAY,
             number: step,
         };
         kernels

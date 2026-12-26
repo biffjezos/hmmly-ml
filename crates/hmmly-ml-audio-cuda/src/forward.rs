@@ -7,6 +7,7 @@ use hmmly_compute_cuda::CudaRuntime;
 
 use crate::kernels::{In, Kernels, Real, Stored};
 use hmmly_ml_audio::layout::BlockRanges;
+use hmmly_ml_audio::model::EPS;
 
 /// The model's sizes a pass needs.
 #[derive(Clone, Copy)]
@@ -126,6 +127,7 @@ pub(crate) fn attend<R: Real>(
         &mut s.n1.slice_mut(0..wide),
         rows,
         hidden,
+        EPS,
     )?;
     let n1 = s.n1.slice(0..wide);
     let mut queries = s.queries.slice_mut(0..wide);
@@ -172,6 +174,7 @@ pub(crate) fn feed_forward<R: Real>(
         &mut s.n2.slice_mut(0..wide),
         rows,
         hidden,
+        EPS,
     )?;
     let n2 = s.n2.slice(0..wide);
     let up_shape = [rows, hidden, ffn];

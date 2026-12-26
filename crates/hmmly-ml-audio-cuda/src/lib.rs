@@ -23,6 +23,7 @@ mod codec_kernels;
 mod engine;
 mod forward;
 mod kernels;
+#[cfg(test)]
 mod precision;
 mod shape;
 mod spectral;
@@ -30,6 +31,6 @@ mod train;
 
 pub use codec::{CudaEncodecDecoder, CudaEncodecEncoder};
 pub use engine::CudaEngine;
-pub use precision::Matmul;
+pub use hmmly_ml_cuda::Matmul;
 pub use spectral::SpectralEngine;
 pub use train::CudaTrainer;

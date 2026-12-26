@@ -514,6 +514,7 @@ dependencies = [
  "hmmly-compute-cublas",
  "hmmly-compute-cuda",
  "hmmly-ml-audio",
+ "hmmly-ml-cuda",
  "hmmly-ml-ops",
  "pollster",
  "thiserror",
@@ -534,6 +535,17 @@ dependencies = [
  "pollster",
  "thiserror",
  "wgpu",
+]
+
+[[package]]
+name = "hmmly-ml-cuda"
+version = "0.1.0"
+dependencies = [
+ "cudarc",
+ "hmmly-compute",
+ "hmmly-compute-cublas",
+ "hmmly-compute-cuda",
+ "hmmly-ml-ops",
 ]
 
 [[package]]
