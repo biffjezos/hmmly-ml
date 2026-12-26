@@ -10,12 +10,9 @@ use hmmly_ml_audio::artifact::MusicTransformer;
 use hmmly_ml_audio::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
 use hmmly_ml_audio::generate::{Engine, GenerateError, chunk_positions};
 use hmmly_ml_audio::model::{Block, EPS, Frame, ROPE_THETA, interleave};
-use hmmly_ml_ops::{rope_apply_at, wgsl};
+use hmmly_ml_ops::wgsl;
 
-use crate::gpu::{
-    self, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, WORK_PER_DISPATCH, params, pieces,
-};
-use crate::shape;
+use hmmly_ml_wgpu::{self as gpu, Gpu, Heads, Stored, Values, WORK_PER_DISPATCH};
 
 pub(crate) struct Kernels {
     /// Products with rows of the pass.
@@ -31,7 +28,7 @@ pub(crate) struct Kernels {
 
 impl Kernels {
     fn new(gpu: &Gpu, dtype: DType) -> Self {
-        let build = |source| gpu::pipeline(&gpu.device, source, "main");
+        let build = |source| gpu::pipeline(gpu.device(), source, "main");
         let plain = wgsl::with_format(wgsl::MATMUL, DType::F32);
         Self {
             matmul: build(&plain),
@@ -227,10 +224,7 @@ impl Pass {
         let dtype = config.precision.dtype();
         let sizes = Sizes::of(config);
         let head_dim = sizes.hidden / sizes.heads;
-        // The reference's own rotation of (1, 0) pairs.
-        let mut turns = [1.0, 0.0].repeat(sizes.rows * head_dim / 2);
-        rope_apply_at(&mut turns, sizes.rows, 1, head_dim, ROPE_THETA, 0, false)
-            .map_err(|error| ComputeError::Unsupported(error.to_string()))?;
+        let turns = gpu::turns(sizes.rows, head_dim, ROPE_THETA)?;
         Ok(Self {
             kernels: Kernels::new(&gpu, dtype),
             sizes,
@@ -256,13 +250,9 @@ impl Pass {
     }
 
     fn norm(&self, x: &Values, gain: &Stored, y: &Values, rows: usize) -> Result<(), ComputeError> {
-        let dim = self.sizes.hidden;
-        let groups = shape::rms_norm([x.len, gain.len, y.len], [0, rows], dim)?;
-        let p = params(&[0, rows, dim], EPS)?;
-        let storage = [(1, x), (2, &gain.words), (3, y)];
+        let sizes = [rows, self.sizes.hidden];
         self.gpu
-            .dispatch(&self.kernels.rms_norm, &p, &storage, groups);
-        Ok(())
+            .rms_norm(&self.kernels.rms_norm, [x, y], gain, sizes, EPS)
     }
 
     pub(crate) fn rotate(
@@ -273,33 +263,26 @@ impl Pass {
         inverse: bool,
     ) -> Result<(), ComputeError> {
         let Sizes { hidden, heads, .. } = self.sizes;
-        let head_dim = hidden / heads;
-        let turns = &self.turns;
-        let groups = shape::rope([x.len, turns.len], [0, rows], [heads, head_dim], past)?;
-        let p = params(&[0, rows, heads, head_dim, past, usize::from(inverse)], 0.0)?;
+        let sizes = [rows, heads, hidden / heads];
+        let buffers = [x, &self.turns];
         self.gpu
-            .dispatch(&self.kernels.rope, &p, &[(1, x), (2, turns)], groups);
-        Ok(())
+            .rope(&self.kernels.rope, buffers, sizes, past, inverse)
     }
 
     fn attention(&self, cache: &Cache, rows: usize, past: usize) -> Result<(), ComputeError> {
         let Sizes { hidden, heads, .. } = self.sizes;
-        let head_dim = hidden / heads;
         let (q, out) = (&self.work.queries, &self.work.attended);
-        let (keys, values) = (&cache.keys, &cache.values);
-        let cost = hidden.saturating_mul(2 * (past + rows));
-        for [first, count] in pieces(rows, cost, self.budget) {
-            let lens = [q.len, keys.len, values.len, out.len];
-            let groups = shape::attention(lens, [first, count], past, [heads, head_dim])?;
-            let p = params(
-                &[first, count, past, heads, heads, head_dim, past + rows],
-                0.0,
-            )?;
-            let storage = [(1, q), (2, keys), (3, values), (4, out)];
-            self.gpu
-                .dispatch(&self.kernels.attention, &p, &storage, groups);
-        }
-        Ok(())
+        let buffers = [q, &cache.keys, &cache.values, out];
+        let heads = Heads {
+            heads,
+            kv_heads: heads,
+            head_dim: hidden / heads,
+            // Every position.
+            window: past + rows,
+        };
+        let kernel = &self.kernels.attention;
+        self.gpu
+            .attention(kernel, self.budget, buffers, None, [rows, past], heads)
     }
 
     pub(crate) fn add(&self, x: &Values, y: &Values, len: usize) -> Result<(), ComputeError> {
@@ -310,14 +293,8 @@ impl Pass {
         let Work {
             gate, up, gated, ..
         } = &self.work;
-        for [first, count] in pieces(len, 1, ELEMENTS_PER_DISPATCH) {
-            let groups = shape::elementwise(&[gate.len, up.len, gated.len], [first, count])?;
-            let p = params(&[first, count], 0.0)?;
-            let storage = [(1, gate), (2, up), (3, gated)];
-            self.gpu
-                .dispatch(&self.kernels.swiglu, &p, &storage, groups);
-        }
-        Ok(())
+        self.gpu
+            .elementwise(&self.kernels.swiglu, &[gate, up, gated], len)
     }
 
     /// One block over the `rows` rows of `x`, which come after `past`
@@ -552,7 +529,7 @@ mod tests {
     use pollster::block_on;
 
     use super::*;
-    use crate::test_device::gpu;
+    use hmmly_ml_wgpu::test_device::gpu;
 
     #[test]
     fn the_shared_kernels_are_valid_wgsl() {

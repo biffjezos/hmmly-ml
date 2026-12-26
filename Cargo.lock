@@ -529,6 +529,7 @@ dependencies = [
  "hmmly-compute-wgpu",
  "hmmly-ml-audio",
  "hmmly-ml-ops",
+ "hmmly-ml-wgpu",
  "naga",
  "pollster",
  "thiserror",
@@ -545,6 +546,20 @@ dependencies = [
  "hmmly-tokenizer",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "hmmly-ml-llm-wgpu"
+version = "0.1.0"
+dependencies = [
+ "hmmly-compute",
+ "hmmly-compute-wgpu",
+ "hmmly-ml-llm",
+ "hmmly-ml-ops",
+ "hmmly-ml-wgpu",
+ "pollster",
+ "thiserror",
+ "wgpu",
 ]
 
 [[package]]
@@ -603,6 +618,18 @@ dependencies = [
  "hmmly-ml-session",
  "rusqlite",
  "serde_json",
+]
+
+[[package]]
+name = "hmmly-ml-wgpu"
+version = "0.1.0"
+dependencies = [
+ "hmmly-compute",
+ "hmmly-compute-wgpu",
+ "hmmly-ml-ops",
+ "hmmly-ml-wgpu",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]

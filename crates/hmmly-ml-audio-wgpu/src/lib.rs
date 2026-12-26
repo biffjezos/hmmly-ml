@@ -8,12 +8,9 @@
 
 pub mod check;
 mod codec;
-mod gpu;
 pub mod memory;
 mod shape;
 mod spectral;
-#[cfg(test)]
-mod test_device;
 mod train;
 mod transformer;
 

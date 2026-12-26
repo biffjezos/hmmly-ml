@@ -4,8 +4,8 @@
 
 use hmmly_ml_ops::number::DType;
 use hmmly_ml_ops::{
-    Activation, AttentionShape, HeadLayout, Rng, attention_bwd, attention_fwd, attention_step,
-    distill_loss, wgsl,
+    Activation, AttentionGrad, AttentionShape, HeadLayout, Rng, attention_bwd, attention_fwd,
+    attention_step, cross_entropy, distill_loss, wgsl,
 };
 use pollster::block_on;
 
@@ -177,7 +177,7 @@ fn attention(gpu: &Device) {
         wgsl::ATTENTION,
         &params,
         &mut buffers,
-        groups(heads, 8, rows, 4),
+        groups(heads, 1, rows, 1),
     );
     close("attention", &buffers[3], &out);
 
@@ -217,6 +217,8 @@ fn attention(gpu: &Device) {
     close("dk", &buffers[5], &grad.dk);
     close("dv", &buffers[6], &grad.dv);
 
+    cached(gpu, shape, [&q, &k, &v, &d_out], (&out, &probs), &grad);
+
     // The ring holds the last `window` rows, the oldest not first.
     let (width, row) = (kv_heads * head_dim, heads * head_dim);
     let ring = |all: &[f32]| {
@@ -237,9 +239,131 @@ fn attention(gpu: &Device) {
         wgsl::ATTENTION,
         &params,
         &mut buffers,
-        groups(heads, 8, 1, 4),
+        groups(heads, 1, 1, 1),
     );
     close("decode", &buffers[3], &expected);
+}
+
+/// The same three with the table of weights kept, laid out as the reference's
+/// but by row first.
+fn cached(
+    gpu: &Device,
+    shape: AttentionShape,
+    [q, k, v, d_out]: [&[f32]; 4],
+    (out, probs): (&[f32], &[f32]),
+    grad: &AttentionGrad,
+) {
+    let AttentionShape {
+        t_len: rows,
+        window,
+        layout,
+    } = shape;
+    let HeadLayout {
+        heads,
+        kv_heads,
+        head_dim,
+    } = layout;
+    let band = window.min(rows);
+    let kept: Vec<f32> = (0..rows)
+        .flat_map(|row| (0..heads).map(move |head| (head * rows + row) * band))
+        .flat_map(|at| probs[at..at + band].to_vec())
+        .collect();
+    let entries = rows * heads * band;
+
+    let params = words(&[0, rows, 0, heads, kv_heads, head_dim, window, band]);
+    let mut buffers = [
+        floats(q),
+        floats(k),
+        floats(v),
+        zeros(out.len()),
+        zeros(entries),
+    ];
+    let groups_of = groups(heads, 1, rows, 1);
+    gpu.run(wgsl::ATTENTION_CACHED, &params, &mut buffers, groups_of);
+    close("cached attention", &buffers[3], out);
+    let table = buffers[4].clone();
+    close("table", &table, &kept);
+
+    let params = words(&[0, rows, heads, kv_heads, head_dim, window, band]);
+    let mut buffers = [
+        floats(k),
+        floats(v),
+        table.clone(),
+        floats(d_out),
+        zeros(entries),
+        zeros(q.len()),
+    ];
+    gpu.run(wgsl::ATTENTION_DQ_CACHED, &params, &mut buffers, groups_of);
+    close("cached dq", &buffers[5], &grad.dq);
+    let params = words(&[0, rows, rows, heads, kv_heads, head_dim, window, band]);
+    let mut buffers = [
+        floats(q),
+        table,
+        buffers[4].clone(),
+        floats(d_out),
+        zeros(k.len()),
+        zeros(k.len()),
+    ];
+    let groups_of = groups(kv_heads, 1, rows, 1);
+    gpu.run(wgsl::ATTENTION_DKV_CACHED, &params, &mut buffers, groups_of);
+    close("cached dk", &buffers[4], &grad.dk);
+    close("cached dv", &buffers[5], &grad.dv);
+}
+
+/// A window and a head wider than one pass over the keys and one feature to
+/// an invocation.
+fn long_attention(gpu: &Device) {
+    let (rows, head_dim) = (300, 70);
+    let layout = HeadLayout {
+        heads: 1,
+        kv_heads: 1,
+        head_dim,
+    };
+    let shape = AttentionShape {
+        t_len: rows,
+        window: rows,
+        layout,
+    };
+    let len = rows * head_dim;
+    let (q, k, v) = (values(12, len), values(13, len), values(14, len));
+    let (out, _) = attention_fwd(&q, &k, &v, shape).unwrap();
+    let params = words(&[0, rows, 0, 1, 1, head_dim, rows]);
+    let mut buffers = [floats(&q), floats(&k), floats(&v), zeros(len)];
+    gpu.run(
+        wgsl::ATTENTION,
+        &params,
+        &mut buffers,
+        groups(1, 1, rows, 1),
+    );
+    close("long attention", &buffers[3], &out);
+}
+
+fn cross(gpu: &Device) {
+    let (rows, vocab) = (5, 700);
+    let logits = values(15, rows * vocab);
+    let targets: Vec<u32> = vec![0, 699, 256, 3, 511];
+    let (loss, grad) = cross_entropy(&logits, &targets, rows, vocab).unwrap();
+    let targets: Vec<f32> = targets
+        .iter()
+        .map(|&t| f32::from(u16::try_from(t).unwrap()))
+        .collect();
+    let mut buffers = [
+        floats(&logits),
+        floats(&targets),
+        floats(&[0.2; 5]),
+        zeros(rows * vocab),
+        zeros(rows),
+    ];
+    let params = words(&[0, rows, vocab]);
+    gpu.run(
+        wgsl::CROSS_ENTROPY,
+        &params,
+        &mut buffers,
+        groups(rows, 1, 1, 1),
+    );
+    close("cross entropy gradient", &buffers[3], &grad);
+    let total: f32 = read(&buffers[4]).iter().sum();
+    assert!((total - loss).abs() <= TOLERANCE, "{total} {loss}");
 }
 
 fn activations(gpu: &Device) {
@@ -311,7 +435,7 @@ fn distillation(gpu: &Device) {
         zeros(len),
         zeros(rows),
     ];
-    gpu.run(wgsl::DISTILL, &params, &mut buffers, groups(rows, 64, 1, 1));
+    gpu.run(wgsl::DISTILL, &params, &mut buffers, groups(rows, 1, 1, 1));
     close("distill gradient", &buffers[4], &grad);
     let total: f32 = read(&buffers[5]).iter().sum();
     assert!((total - loss).abs() <= TOLERANCE, "{total} {loss}");
@@ -361,6 +485,8 @@ fn embedding(gpu: &Device) {
 fn the_kernels_agree_with_the_reference() {
     let gpu = Device::new();
     attention(&gpu);
+    long_attention(&gpu);
+    cross(&gpu);
     activations(&gpu);
     distillation(&gpu);
     embedding(&gpu);

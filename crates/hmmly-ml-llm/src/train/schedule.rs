@@ -8,6 +8,10 @@
     reason = "step counts as fractions of a run; a float cast saturates"
 )]
 
+use hmmly_ml_ops::AdamWSettings;
+
+use crate::model::ModelError;
+
 /// The shape a learning-rate schedule takes across a run, once warmup is
 /// done. Orthogonal to `TrainConfig::plateau_scale`: a caller decides
 /// separately whether to *also* apply reactive plateau cuts on top of
@@ -114,6 +118,27 @@ impl Default for TrainConfig {
 }
 
 impl TrainConfig {
+    /// The optimizer's settings, if every setting of a step at the rate `lr`
+    /// is in range.
+    ///
+    /// # Errors
+    /// [`ModelError::Settings`].
+    pub fn optimizer_settings(&self, lr: f32) -> Result<AdamWSettings, ModelError> {
+        let at_least_zero = |value: f32| value.is_finite() && value >= 0.0;
+        if !at_least_zero(lr)
+            || !at_least_zero(self.weight_decay)
+            || !(0.0..1.0).contains(&self.beta2)
+            || self.grad_clip.is_nan()
+            || self.grad_clip <= 0.0
+        {
+            return Err(ModelError::Settings);
+        }
+        Ok(AdamWSettings {
+            beta2: self.beta2,
+            weight_decay: self.weight_decay,
+        })
+    }
+
     /// Warmup length for a plan of `total_steps`: 2% of the plan, clamped
     /// between 10 and 200 steps and never more than half the plan itself.
     /// Shared by every place that sets or restores `total_steps`, so a

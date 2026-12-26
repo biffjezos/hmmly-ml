@@ -221,6 +221,13 @@ pub fn bias_corrections(step: u64) -> [f32; 2] {
     corrections(step, [ADAM_BETA1, ADAM_BETA2])
 }
 
+/// [`bias_corrections`] for a second beta of the caller's, as
+/// [`AdamW::update_parts`] divides.
+#[must_use]
+pub fn bias_corrections_for(step: u64, beta2: f32) -> [f32; 2] {
+    corrections(step, [ADAM_BETA1, beta2])
+}
+
 fn corrections(step: u64, betas: [f32; 2]) -> [f32; 2] {
     let power = i32::try_from(step).unwrap_or(i32::MAX);
     betas.map(|beta| {

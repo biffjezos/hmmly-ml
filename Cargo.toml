@@ -12,11 +12,13 @@ members = [
     "crates/hmmly-ml-audio-cuda",
     "crates/hmmly-ml-audio-wgpu",
     "crates/hmmly-ml-llm",
+    "crates/hmmly-ml-llm-wgpu",
     "crates/hmmly-ml-ops",
     "crates/hmmly-ml-runtime",
     "crates/hmmly-ml-server",
     "crates/hmmly-ml-session",
     "crates/hmmly-ml-store-sqlite",
+    "crates/hmmly-ml-wgpu",
 ]
 
 [workspace.package]
