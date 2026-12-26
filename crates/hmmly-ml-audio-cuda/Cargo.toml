@@ -12,6 +12,7 @@ hmmly-compute.workspace = true
 hmmly-compute-cublas.workspace = true
 hmmly-compute-cuda.workspace = true
 hmmly-ml-audio = { path = "../hmmly-ml-audio" }
+hmmly-ml-cuda = { path = "../hmmly-ml-cuda" }
 hmmly-ml-ops = { path = "../hmmly-ml-ops" }
 cudarc = { workspace = true, features = ["nvrtc"] }
 hmmly-audio.workspace = true
@@ -22,7 +23,8 @@ pollster.workspace = true
 
 # The workspace sets `unsafe_code = "forbid"`, which cannot be lowered in one
 # module, so this crate restates the workspace lints with
-# `unsafe_code = "deny"`. The single `unsafe` call is in `src/kernels.rs`.
+# `unsafe_code = "deny"`. The single `unsafe` call, for the kernels of this crate, is in
+# `src/kernels.rs`.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "deny"
