@@ -539,6 +539,7 @@ dependencies = [
 name = "hmmly-ml-llm"
 version = "0.1.0"
 dependencies = [
+ "hmmly-compute-cpu",
  "hmmly-ml-ops",
  "hmmly-tokenizer",
 ]
