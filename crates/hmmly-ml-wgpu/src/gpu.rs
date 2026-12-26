@@ -292,6 +292,13 @@ impl Gpu {
         Ok(buffer)
     }
 
+    /// Writes integers to the start of `to`.
+    pub fn write_words(&self, to: &Values, values: &[usize]) -> Result<(), ComputeError> {
+        within(to.len, 0, values.len())?;
+        self.write_bytes(&to.buffer, 0, &words(values)?);
+        Ok(())
+    }
+
     /// The values of `stored`, widened.
     pub async fn download_stored(&self, stored: &Stored) -> Result<Vec<f32>, ComputeError> {
         // The words' bits arrive unchanged through the floats.

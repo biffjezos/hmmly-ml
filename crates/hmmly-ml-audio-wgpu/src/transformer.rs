@@ -272,22 +272,18 @@ impl Pass {
 
     fn attention(&self, cache: &Cache, rows: usize, past: usize) -> Result<(), ComputeError> {
         let Sizes { hidden, heads, .. } = self.sizes;
-        let head_dim = hidden / heads;
         let (q, out) = (&self.work.queries, &self.work.attended);
-        let (keys, values) = (&cache.keys, &cache.values);
-        let cost = hidden.saturating_mul(2 * (past + rows));
-        for [first, count] in pieces(rows, cost, self.budget) {
-            let lens = [q.len, keys.len, values.len, out.len];
-            let groups = shape::attention(lens, [first, count], past, [heads, heads, head_dim])?;
-            let p = params(
-                &[first, count, past, heads, heads, head_dim, past + rows],
-                0.0,
-            )?;
-            let storage = [(1, q), (2, keys), (3, values), (4, out)];
-            self.gpu
-                .dispatch(&self.kernels.attention, &p, &storage, groups);
-        }
-        Ok(())
+        let buffers = [q, &cache.keys, &cache.values, out];
+        let heads = Heads {
+            heads,
+            kv_heads: heads,
+            head_dim: hidden / heads,
+            // Every position.
+            window: past + rows,
+        };
+        let kernel = &self.kernels.attention;
+        self.gpu
+            .attention(kernel, self.budget, buffers, None, [rows, past], heads)
     }
 
     pub(crate) fn add(&self, x: &Values, y: &Values, len: usize) -> Result<(), ComputeError> {

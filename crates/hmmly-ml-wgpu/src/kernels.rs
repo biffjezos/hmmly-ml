@@ -253,4 +253,137 @@ impl Gpu {
         }
         Ok(())
     }
+
+    /// [`wgsl::ATTENTION`](hmmly_ml_ops::wgsl::ATTENTION) of the `rows` rows
+    /// after `past` cached ones, in pieces of about `budget` multiplications.
+    /// With `table`, the kernel is
+    /// [`wgsl::ATTENTION_CACHED`](hmmly_ml_ops::wgsl::ATTENTION_CACHED).
+    pub fn attention(
+        &self,
+        kernel: &wgpu::ComputePipeline,
+        budget: usize,
+        [q, keys, values, out]: [&Values; 4],
+        table: Option<&Values>,
+        [rows, past]: [usize; 2],
+        heads: Heads,
+    ) -> Result<(), ComputeError> {
+        let Heads {
+            heads,
+            kv_heads,
+            head_dim,
+            window,
+        } = heads;
+        let band = shape::band(window, past + rows);
+        let cost = heads.saturating_mul(head_dim).saturating_mul(2 * band);
+        for [first, count] in pieces(rows, cost, budget) {
+            let lens = [q.len, keys.len, values.len, out.len];
+            let shape = [heads, kv_heads, head_dim];
+            let groups = shape::attention(lens, [first, count], past, shape)?;
+            let p = words(&[first, count, past, heads, kv_heads, head_dim, window, band])?;
+            let mut storage = vec![(1, q), (2, keys), (3, values), (4, out)];
+            if let Some(table) = table {
+                let wide: [usize; 2] = [q.len, out.len];
+                let narrow = [keys.len, values.len];
+                let buffers: [&[usize]; 3] = [&wide, &narrow, &[table.len]];
+                shape::attention_cached(buffers, [first, count], [rows, band], shape)?;
+                storage.push((5, table));
+            }
+            self.dispatch(kernel, &p, &storage, groups);
+        }
+        Ok(())
+    }
+
+    /// [`wgsl::ATTENTION_DQ_CACHED`](hmmly_ml_ops::wgsl::ATTENTION_DQ_CACHED)
+    /// over `rows` rows.
+    pub fn attention_dq_cached(
+        &self,
+        kernel: &wgpu::ComputePipeline,
+        budget: usize,
+        [keys, values, table, d_out, d_scores, dq]: [&Values; 6],
+        rows: usize,
+        heads: Heads,
+    ) -> Result<(), ComputeError> {
+        let Heads {
+            heads,
+            kv_heads,
+            head_dim,
+            window,
+        } = heads;
+        let band = shape::band(window, rows);
+        let cost = heads.saturating_mul(head_dim).saturating_mul(3 * band);
+        for [first, count] in pieces(rows, cost, budget) {
+            let buffers: [&[usize]; 3] = [
+                &[d_out.len, dq.len],
+                &[keys.len, values.len],
+                &[table.len, d_scores.len],
+            ];
+            let shape = [heads, kv_heads, head_dim];
+            let groups = shape::attention_cached(buffers, [first, count], [rows, band], shape)?;
+            let p = words(&[first, count, heads, kv_heads, head_dim, window, band])?;
+            let storage = [
+                (1, keys),
+                (2, values),
+                (3, table),
+                (4, d_out),
+                (5, d_scores),
+                (6, dq),
+            ];
+            self.dispatch(kernel, &padded(p), &storage, groups);
+        }
+        Ok(())
+    }
+
+    /// [`wgsl::ATTENTION_DKV_CACHED`](hmmly_ml_ops::wgsl::ATTENTION_DKV_CACHED),
+    /// after [`Self::attention_dq_cached`].
+    pub fn attention_dkv_cached(
+        &self,
+        kernel: &wgpu::ComputePipeline,
+        budget: usize,
+        [q, table, d_out, d_scores, dk, dv]: [&Values; 6],
+        rows: usize,
+        heads: Heads,
+    ) -> Result<(), ComputeError> {
+        let Heads {
+            heads,
+            kv_heads,
+            head_dim,
+            window,
+        } = heads;
+        let band = shape::band(window, rows);
+        let cost = heads.saturating_mul(head_dim).saturating_mul(2 * band);
+        for [first, count] in pieces(rows, cost, budget) {
+            let buffers: [&[usize]; 3] = [
+                &[q.len, d_out.len],
+                &[dk.len, dv.len],
+                &[table.len, d_scores.len],
+            ];
+            let shape = [heads, kv_heads, head_dim];
+            shape::attention_cached(buffers, [first, count], [rows, band], shape)?;
+            let p = words(&[first, count, rows, heads, kv_heads, head_dim, window, band])?;
+            let storage = [
+                (1, q),
+                (2, table),
+                (3, d_scores),
+                (4, d_out),
+                (5, dk),
+                (6, dv),
+            ];
+            let groups = [shape::int(kv_heads)?, shape::int(count)?];
+            self.dispatch(kernel, &p, &storage, groups);
+        }
+        Ok(())
+    }
+}
+
+/// The attention heads of a model.
+#[derive(Debug, Clone, Copy)]
+pub struct Heads {
+    /// Query heads.
+    pub heads: usize,
+    /// Key and value heads.
+    pub kv_heads: usize,
+    /// Values of one head.
+    pub head_dim: usize,
+    /// Positions a row sees, itself included.
+    pub window: usize,
 }

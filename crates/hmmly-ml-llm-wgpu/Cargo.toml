@@ -1,0 +1,24 @@
+[package]
+name = "hmmly-ml-llm-wgpu"
+description = "The language model on Vulkan, Metal, DX12 and WebGPU: training and decoding."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hmmly-compute.workspace = true
+hmmly-compute-wgpu.workspace = true
+hmmly-ml-llm = { path = "../hmmly-ml-llm" }
+hmmly-ml-ops = { path = "../hmmly-ml-ops" }
+hmmly-ml-wgpu = { path = "../hmmly-ml-wgpu" }
+hmmly-tokenizer.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+hmmly-ml-wgpu = { path = "../hmmly-ml-wgpu", features = ["test-device"] }
+pollster.workspace = true
+
+[lints]
+workspace = true

@@ -549,6 +549,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmmly-ml-llm-wgpu"
+version = "0.1.0"
+dependencies = [
+ "hmmly-compute",
+ "hmmly-compute-wgpu",
+ "hmmly-ml-llm",
+ "hmmly-ml-ops",
+ "hmmly-ml-wgpu",
+ "hmmly-tokenizer",
+ "pollster",
+ "thiserror",
+ "wgpu",
+]
+
+[[package]]
 name = "hmmly-ml-ops"
 version = "0.1.0"
 dependencies = [
