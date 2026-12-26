@@ -4,11 +4,14 @@
 //! [`config`] describes a model's shape and estimates what it costs;
 //! [`model`] holds its weights and runs it on the CPU, forward, backward and
 //! token by token; [`train`] trains them there
-//! and [`checkpoint`] stores them.
+//! [`checkpoint`] stores them,
+//! [`generate`] writes text and [`eval`] measures it.
 //!
 //! Taken over from scriptonait's `llm-core`.
 
 pub mod checkpoint;
 pub mod config;
+pub mod eval;
+pub mod generate;
 pub mod model;
 pub mod train;

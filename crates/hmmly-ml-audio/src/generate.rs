@@ -8,7 +8,7 @@
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hmmly_ml_ops::Rng;
+use hmmly_ml_ops::{Rng, SampleFilter};
 
 use crate::artifact::MusicTransformer;
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, FRAME_RATE, GeneratorConfig};
@@ -240,29 +240,19 @@ fn sample(
     top_k: usize,
     rng: &mut Rng,
 ) -> Result<u16, GenerateError> {
+    // The model forbids no token, so minus infinity is a fault too.
     if logits.iter().any(|l| !l.is_finite()) {
         return Err(GenerateError::NotFinite);
     }
-    let mut order: Vec<(u16, f32)> = (0..).zip(logits.iter().copied()).collect();
-    // Highest first; equal scores keep the order of their ids.
-    order.sort_by(|a, b| b.1.total_cmp(&a.1));
-    if top_k > 0 {
-        order.truncate(top_k);
-    }
-    let highest = order[0].1;
-    for (_, score) in &mut order {
-        *score = ((*score - highest) / temperature).exp();
-    }
-    let total: f32 = order.iter().map(|(_, p)| p).sum();
-    let mut draw = rng.next_f32() * total;
-    for &(id, p) in &order {
-        draw -= p;
-        if draw < 0.0 {
-            return Ok(id);
-        }
-    }
-    // Rounding can leave a sliver: it belongs to the most likely token.
-    Ok(order[0].0)
+    let filter = SampleFilter {
+        temperature,
+        top_k,
+        ..SampleFilter::default()
+    };
+    hmmly_ml_ops::sample(logits, &filter, rng)
+        .ok()
+        .and_then(|index| u16::try_from(index).ok())
+        .ok_or(GenerateError::NotFinite)
 }
 
 #[cfg(test)]

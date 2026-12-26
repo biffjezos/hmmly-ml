@@ -19,6 +19,7 @@ pub mod number;
 mod optim;
 mod rng;
 mod rope;
+mod sample;
 mod softmax;
 pub mod wgsl;
 
@@ -38,6 +39,7 @@ pub use optim::{
 };
 pub use rng::Rng;
 pub use rope::{ROPE_MAX_POSITIONS, RopeError, rope_apply, rope_apply_at};
+pub use sample::{SampleError, SampleFilter, sample};
 
 /// Helpers shared by the gradient checks of every module.
 #[cfg(test)]
