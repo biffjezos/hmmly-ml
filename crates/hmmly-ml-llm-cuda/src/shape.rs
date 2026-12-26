@@ -10,7 +10,7 @@ use hmmly_ml_cuda::shape::{BadShape, holds, int, per_element};
 use hmmly_ml_ops::wgsl::MAX_HEAD_DIM;
 
 /// Lanes of a warp.
-const WARP: usize = 32;
+pub(crate) const WARP: usize = 32;
 
 /// Threads of an attention block. Each warp works alone, so a smaller block
 /// only finishes its slowest warp sooner.
