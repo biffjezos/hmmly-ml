@@ -15,6 +15,16 @@ pub fn size(dtype: DType) -> usize {
     }
 }
 
+/// The format's name in a `safetensors` header.
+#[must_use]
+pub fn safetensors_name(dtype: DType) -> &'static str {
+    match dtype {
+        DType::F32 => "F32",
+        DType::F16 => "F16",
+        DType::Bf16 => "BF16",
+    }
+}
+
 /// Appends `value`, rounded to nearest, in little-endian order.
 pub fn encode(dtype: DType, value: f32, out: &mut Vec<u8>) {
     match dtype {

@@ -5,7 +5,7 @@
 use std::io::{Read, Write};
 
 use hmmly_ml_ops::AdamW;
-use hmmly_ml_ops::number::{DType, size};
+use hmmly_ml_ops::number::{DType, safetensors_name, size};
 use hmmly_ml_ops::stored_second;
 use serde::Deserialize;
 
@@ -33,14 +33,6 @@ struct Metadata {
     second_sha256: String,
 }
 
-fn name(dtype: DType) -> &'static str {
-    match dtype {
-        DType::F32 => "F32",
-        DType::F16 => "F16",
-        DType::Bf16 => "BF16",
-    }
-}
-
 /// Writes `state` in `dtype`. `weights_sha256` names what it belongs to.
 ///
 /// # Errors
@@ -52,7 +44,7 @@ pub fn save(
     mut sink: impl Write,
 ) -> Result<(), StreamError> {
     let second = stored_second(dtype, &state.second);
-    let name = name(dtype);
+    let name = safetensors_name(dtype);
     let bytes = state.first.len() * size(dtype);
     let header = serde_json::json!({
         "__metadata__": {

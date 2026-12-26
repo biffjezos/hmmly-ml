@@ -5,6 +5,7 @@
 
 use std::io::{Read, Write};
 
+use hmmly_ml_ops::number::safetensors_name;
 use hmmly_ml_ops::number::{round, size};
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +77,7 @@ impl MusicTransformer {
     pub fn save(&self, mut sink: impl Write) -> Result<(), ArtifactError> {
         let count = self.weights.len();
         let precision = self.config.precision;
-        let (dtype, name) = (precision.dtype(), precision.tensor_name());
+        let (dtype, name) = (precision.dtype(), safetensors_name(precision.dtype()));
         let manifest = Manifest {
             format: "safetensors".to_owned(),
             format_version: FORMAT_VERSION,
@@ -381,7 +382,7 @@ fn check(manifest: &Manifest, tensor: &Tensor) -> Result<usize, ArtifactError> {
         ),
         (manifest.tensor_name == TENSOR_NAME, "tensor_name"),
         (
-            manifest.tensor_dtype == precision.tensor_name(),
+            manifest.tensor_dtype == safetensors_name(precision.dtype()),
             "tensor_dtype",
         ),
         (manifest.tensor_shape == [count], "tensor_shape"),
@@ -393,7 +394,7 @@ fn check(manifest: &Manifest, tensor: &Tensor) -> Result<usize, ArtifactError> {
                 .is_none_or(|s| s.is_finite() && s > 0.0),
             "decode_scale",
         ),
-        (tensor.dtype == precision.tensor_name(), "dtype"),
+        (tensor.dtype == safetensors_name(precision.dtype()), "dtype"),
         (tensor.shape == [count], "shape"),
         (tensor.data_offsets == [0, bytes], "data_offsets"),
     ];

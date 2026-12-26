@@ -88,15 +88,6 @@ impl Precision {
             Self::Bfloat16 => DType::Bf16,
         }
     }
-
-    /// The format's name in a safetensors file.
-    pub(crate) fn tensor_name(self) -> &'static str {
-        match self {
-            Self::Float32 => "F32",
-            Self::Float16 => "F16",
-            Self::Bfloat16 => "BF16",
-        }
-    }
 }
 
 /// The sizes of a model, which its creator states. None has a default.
