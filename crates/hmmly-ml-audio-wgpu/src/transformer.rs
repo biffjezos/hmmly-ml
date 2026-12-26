@@ -12,10 +12,10 @@ use hmmly_ml_audio::generate::{Engine, GenerateError, chunk_positions};
 use hmmly_ml_audio::model::{Block, EPS, Frame, ROPE_THETA, interleave};
 use hmmly_ml_ops::{rope_apply_at, wgsl};
 
-use crate::gpu::{
-    self, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, WORK_PER_DISPATCH, params, pieces,
-};
 use crate::shape;
+use hmmly_ml_wgpu::{
+    self as gpu, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, WORK_PER_DISPATCH, params, pieces,
+};
 
 pub(crate) struct Kernels {
     /// Products with rows of the pass.
@@ -31,7 +31,7 @@ pub(crate) struct Kernels {
 
 impl Kernels {
     fn new(gpu: &Gpu, dtype: DType) -> Self {
-        let build = |source| gpu::pipeline(&gpu.device, source, "main");
+        let build = |source| gpu::pipeline(gpu.device(), source, "main");
         let plain = wgsl::with_format(wgsl::MATMUL, DType::F32);
         Self {
             matmul: build(&plain),
@@ -552,7 +552,7 @@ mod tests {
     use pollster::block_on;
 
     use super::*;
-    use crate::test_device::gpu;
+    use hmmly_ml_wgpu::test_device::gpu;
 
     #[test]
     fn the_shared_kernels_are_valid_wgsl() {

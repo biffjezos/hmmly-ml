@@ -23,12 +23,13 @@ use hmmly_ml_ops::{
     wgsl,
 };
 
-use crate::gpu::{
-    self, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, padded, params, per_word, pieces, words,
-};
 use crate::memory::{STRETCH, training_bytes};
 use crate::shape;
 use crate::transformer::{Cache, Pass, Sizes, Weights};
+use hmmly_ml_wgpu::{
+    self as gpu, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, padded, params, per_word, pieces,
+    words,
+};
 
 struct Kernels {
     rms_norm_bwd: wgpu::ComputePipeline,
@@ -44,7 +45,7 @@ struct Kernels {
 
 impl Kernels {
     fn new(gpu: &Gpu, dtype: DType) -> Self {
-        let build = |source| gpu::pipeline(&gpu.device, source, "main");
+        let build = |source| gpu::pipeline(gpu.device(), source, "main");
         Self {
             rms_norm_bwd: build(&wgsl::with_format(wgsl::RMS_NORM_BWD, dtype)),
             sum_rows: build(wgsl::SUM_ROWS),
@@ -980,7 +981,7 @@ mod tests {
     use pollster::block_on;
 
     use super::*;
-    use crate::test_device::gpu;
+    use hmmly_ml_wgpu::test_device::gpu;
 
     #[test]
     fn training_agrees_with_the_cpu() {

@@ -1,6 +1,6 @@
 //! A device for tests, software rendering included, so that the kernels run
-//! where there is no GPU. It exists only in this crate's own tests: the
-//! library opens devices through `hmmly-compute-wgpu`, which refuses software
+//! where there is no GPU. It exists only behind the `test-device`
+//! feature: the library opens devices through `hmmly-compute-wgpu`, which refuses software
 //! adapters.
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -14,7 +14,7 @@ static FREED: Condvar = Condvar::new();
 
 /// The one test that may drive a device. Mesa's software Vulkan has crashed
 /// with several devices at work at once, and uses every core for one anyway.
-pub(crate) struct Turn(());
+struct Turn(());
 
 impl Turn {
     fn take() -> Self {
@@ -41,17 +41,13 @@ impl Drop for Turn {
 ///
 /// Waits until no other test holds a device, so a test must drop one before
 /// it asks for the next.
-pub(crate) fn gpu() -> Gpu {
+#[must_use]
+pub fn gpu() -> Gpu {
     let turn = Arc::new(Turn::take());
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .expect("a Vulkan, Metal or DX12 adapter; on Linux, install mesa-vulkan-drivers");
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
         .expect("a device of the adapter");
-    Gpu {
-        device,
-        queue,
-        made: Arc::default(),
-        _turn: Some(turn),
-    }
+    Gpu::of(device, queue, Some(turn))
 }

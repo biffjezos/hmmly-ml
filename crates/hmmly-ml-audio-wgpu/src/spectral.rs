@@ -7,8 +7,8 @@ use hmmly_compute::ComputeError;
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_audio::spectral::{DeviceSpectralError, Engine, Frames, Model, SpectralError};
 
-use crate::gpu::{self, Gpu};
 use crate::shape;
+use hmmly_ml_wgpu::{self as gpu, Gpu};
 
 /// Frame values one dispatch of training reads, about.
 const VALUES_PER_DISPATCH: usize = 1 << 19;
@@ -69,7 +69,7 @@ impl SpectralEngine {
         let build = gpu.clone();
         gpu.guarded(DeviceSpectralError::Device, async move {
             let source = include_str!("../kernels/spectral.wgsl");
-            let pipeline = |entry| gpu::pipeline(&build.device, source, entry);
+            let pipeline = |entry| gpu::pipeline(build.device(), source, entry);
             Ok(Self {
                 mean_add: pipeline("mean_add"),
                 transitions: pipeline("transitions"),
@@ -295,7 +295,7 @@ mod tests {
     use pollster::block_on;
 
     use super::*;
-    use crate::test_device::gpu;
+    use hmmly_ml_wgpu::test_device::gpu;
 
     static RUN: AtomicBool = AtomicBool::new(false);
 

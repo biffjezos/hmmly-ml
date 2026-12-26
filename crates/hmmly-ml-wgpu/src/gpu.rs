@@ -2,7 +2,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use hmmly_compute::{ComputeError, DType};
@@ -22,7 +23,7 @@ fn bytes_of(values: &[f32]) -> Vec<u8> {
 
 /// The bytes of a kernel's parameters: up to seven integers, and a float in
 /// the eighth word.
-pub(crate) fn params(ints: &[usize], float: f32) -> Result<Vec<u8>, ComputeError> {
+pub fn params(ints: &[usize], float: f32) -> Result<Vec<u8>, ComputeError> {
     let mut bytes = words(ints)?;
     bytes.resize(28.max(bytes.len()), 0);
     bytes.extend_from_slice(&float.to_le_bytes());
@@ -30,7 +31,7 @@ pub(crate) fn params(ints: &[usize], float: f32) -> Result<Vec<u8>, ComputeError
 }
 
 /// Integers as a kernel's parameters.
-pub(crate) fn words(ints: &[usize]) -> Result<Vec<u8>, ComputeError> {
+pub fn words(ints: &[usize]) -> Result<Vec<u8>, ComputeError> {
     let mut bytes = Vec::with_capacity(48);
     for &value in ints {
         let value = u32::try_from(value)
@@ -41,13 +42,15 @@ pub(crate) fn words(ints: &[usize]) -> Result<Vec<u8>, ComputeError> {
 }
 
 /// A uniform struct's size is a multiple of 16.
-pub(crate) fn padded(mut bytes: Vec<u8>) -> Vec<u8> {
+#[must_use]
+pub fn padded(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes.resize(bytes.len().next_multiple_of(16), 0);
     bytes
 }
 
 /// A compute pipeline for `entry` of `source`.
-pub(crate) fn pipeline(device: &wgpu::Device, source: &str, entry: &str) -> wgpu::ComputePipeline {
+#[must_use]
+pub fn pipeline(device: &wgpu::Device, source: &str, entry: &str) -> wgpu::ComputePipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(entry),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -64,7 +67,7 @@ pub(crate) fn pipeline(device: &wgpu::Device, source: &str, entry: &str) -> wgpu
 
 /// The pieces of `rows` rows, each costing `cost` multiplications, that do
 /// about `budget` of them.
-pub(crate) fn pieces(rows: usize, cost: usize, budget: usize) -> impl Iterator<Item = [usize; 2]> {
+pub fn pieces(rows: usize, cost: usize, budget: usize) -> impl Iterator<Item = [usize; 2]> {
     let step = (budget / cost.max(1)).max(1);
     (0..rows)
         .step_by(step)
@@ -73,9 +76,9 @@ pub(crate) fn pieces(rows: usize, cost: usize, budget: usize) -> impl Iterator<I
 
 /// Multiplications one dispatch does, about, so that a browser's watchdog
 /// lets it finish.
-pub(crate) const WORK_PER_DISPATCH: usize = 1 << 27;
+pub const WORK_PER_DISPATCH: usize = 1 << 27;
 /// Elements one elementwise dispatch changes.
-pub(crate) const ELEMENTS_PER_DISPATCH: usize = 1 << 20;
+pub const ELEMENTS_PER_DISPATCH: usize = 1 << 20;
 
 /// Refuses `len` values from the `at`th on of a buffer of `held`.
 fn within(held: usize, at: usize, len: usize) -> Result<(), ComputeError> {
@@ -90,56 +93,136 @@ fn within(held: usize, at: usize, len: usize) -> Result<(), ComputeError> {
 /// Values a buffer holds in the format of the model, packed as
 /// [`wgsl::with_format`] reads them.
 #[derive(Clone)]
-pub(crate) struct Stored {
+pub struct Stored {
     /// The words that hold them.
-    pub(crate) words: Values,
+    pub words: Values,
     /// How many there are.
-    pub(crate) len: usize,
-    pub(crate) dtype: DType,
+    pub len: usize,
+    /// The format they are held in.
+    pub dtype: DType,
 }
 
 /// The values of `dtype` one word holds.
-pub(crate) fn per_word(dtype: DType) -> usize {
+#[must_use]
+pub fn per_word(dtype: DType) -> usize {
     4 / size(dtype)
 }
 
 /// The words that hold `len` values of `dtype`.
-pub(crate) fn words_of(len: usize, dtype: DType) -> usize {
+#[must_use]
+pub fn words_of(len: usize, dtype: DType) -> usize {
     len.div_ceil(per_word(dtype))
 }
 
-/// A device and its queue.
+/// A device and its queue. Clones share both, and what is waiting to be
+/// submitted.
 #[derive(Clone)]
-pub(crate) struct Gpu {
-    pub(crate) device: wgpu::Device,
-    pub(crate) queue: wgpu::Queue,
-    /// Bytes of the storage buffers made, for the memory estimates' test.
-    #[cfg(test)]
-    pub(crate) made: Arc<std::sync::atomic::AtomicU64>,
-    /// Held until the last clone of a test's device is dropped.
-    #[cfg(test)]
-    pub(crate) _turn: Option<Arc<crate::test_device::Turn>>,
+pub struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    batch: Arc<Mutex<Batch>>,
+    made: Arc<AtomicU64>,
+    /// Kept until the last clone is dropped.
+    _guard: Option<Guard>,
 }
+
+/// Something that lives as long as a [`Gpu`].
+type Guard = Arc<dyn std::any::Any + Send + Sync>;
+
+/// Commands not yet submitted, and the uniform buffers they bind, which are
+/// written again after the next submission.
+struct Batch {
+    encoder: Option<wgpu::CommandEncoder>,
+    dispatches: usize,
+    limit: usize,
+    uniforms: Vec<wgpu::Buffer>,
+}
+
+/// The bytes of a kernel's parameters, at most.
+const UNIFORM_BYTES: u64 = 64;
 
 /// A storage buffer and the number of values it holds. A clone is the same
 /// buffer.
 #[derive(Clone)]
-pub(crate) struct Values {
+pub struct Values {
     buffer: wgpu::Buffer,
-    pub(crate) len: usize,
+    /// The values it holds, as the checks of [`crate::shape`] count them.
+    pub len: usize,
 }
 
 impl Gpu {
     /// The device and queue of `device`.
-    pub(crate) fn new(device: &WgpuDevice) -> Self {
+    #[must_use]
+    pub fn new(device: &WgpuDevice) -> Self {
+        Self::of(device.device().clone(), device.queue().clone(), None)
+    }
+
+    pub(crate) fn of(device: wgpu::Device, queue: wgpu::Queue, guard: Option<Guard>) -> Self {
+        let batch = Batch {
+            encoder: None,
+            dispatches: 0,
+            limit: 1,
+            uniforms: Vec::new(),
+        };
         Self {
-            device: device.device().clone(),
-            queue: device.queue().clone(),
-            #[cfg(test)]
+            device,
+            queue,
+            batch: Arc::new(Mutex::new(batch)),
             made: Arc::default(),
-            #[cfg(test)]
-            _turn: None,
+            _guard: guard,
         }
+    }
+
+    /// Submits up to `dispatches` dispatches together instead of each by
+    /// itself. A submission costs about as much as a small dispatch, and one
+    /// that runs too long is stopped by the system.
+    pub fn set_batch(&self, dispatches: usize) {
+        let mut batch = self.batch();
+        self.submit(&mut batch);
+        batch.limit = dispatches.max(1);
+    }
+
+    /// The device, to compile pipelines on.
+    #[must_use]
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// Counts the bytes of the storage buffers made, for as long as it is
+    /// held, whether the device still is or not.
+    #[must_use]
+    pub fn made(&self) -> Arc<AtomicU64> {
+        self.made.clone()
+    }
+
+    fn batch(&self) -> MutexGuard<'_, Batch> {
+        self.batch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn submit(&self, batch: &mut Batch) {
+        if let Some(encoder) = batch.encoder.take() {
+            self.queue.submit([encoder.finish()]);
+        }
+        batch.dispatches = 0;
+    }
+
+    /// Submits what is waiting.
+    pub fn flush(&self) {
+        self.submit(&mut self.batch());
+    }
+
+    fn encoder<'a>(&self, batch: &'a mut Batch) -> &'a mut wgpu::CommandEncoder {
+        batch.encoder.get_or_insert_with(|| {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None })
+        })
+    }
+
+    /// A write to the queue runs before the next submission, so what waits
+    /// goes first.
+    fn write_bytes(&self, to: &wgpu::Buffer, at: u64, bytes: &[u8]) {
+        self.flush();
+        self.queue.write_buffer(to, at, bytes);
     }
 
     fn buffer(&self, bytes: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -153,7 +236,7 @@ impl Gpu {
 
     /// A storage buffer of `len` zeros, which the device must be able to
     /// bind whole.
-    pub(crate) fn zeros(&self, len: usize) -> Result<Values, ComputeError> {
+    pub fn zeros(&self, len: usize) -> Result<Values, ComputeError> {
         let limits = self.device.limits();
         let bytes = len as u64 * 4;
         if len == 0
@@ -167,9 +250,7 @@ impl Gpu {
         let usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
-        #[cfg(test)]
-        self.made
-            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        self.made.fetch_add(bytes, Ordering::Relaxed);
         Ok(Values {
             buffer: self.buffer(bytes, usage),
             len,
@@ -177,14 +258,14 @@ impl Gpu {
     }
 
     /// A storage buffer holding `values`.
-    pub(crate) fn upload(&self, values: &[f32]) -> Result<Values, ComputeError> {
+    pub fn upload(&self, values: &[f32]) -> Result<Values, ComputeError> {
         let buffer = self.zeros(values.len())?;
         self.write(&buffer, values)?;
         Ok(buffer)
     }
 
     /// A buffer of zeros for `len` values of `dtype`.
-    pub(crate) fn stored_zeros(&self, len: usize, dtype: DType) -> Result<Stored, ComputeError> {
+    pub fn stored_zeros(&self, len: usize, dtype: DType) -> Result<Stored, ComputeError> {
         Ok(Stored {
             words: self.zeros(words_of(len, dtype))?,
             len,
@@ -193,30 +274,26 @@ impl Gpu {
     }
 
     /// A buffer holding `values` rounded to `dtype`.
-    pub(crate) fn upload_stored(
-        &self,
-        values: &[f32],
-        dtype: DType,
-    ) -> Result<Stored, ComputeError> {
+    pub fn upload_stored(&self, values: &[f32], dtype: DType) -> Result<Stored, ComputeError> {
         let stored = self.stored_zeros(values.len(), dtype)?;
         let mut bytes = Vec::with_capacity(stored.words.len * 4);
         for &value in values {
             encode(dtype, value, &mut bytes);
         }
         bytes.resize(stored.words.len * 4, 0);
-        self.queue.write_buffer(&stored.words.buffer, 0, &bytes);
+        self.write_bytes(&stored.words.buffer, 0, &bytes);
         Ok(stored)
     }
 
     /// A buffer of integers.
-    pub(crate) fn upload_words(&self, values: &[usize]) -> Result<Values, ComputeError> {
+    pub fn upload_words(&self, values: &[usize]) -> Result<Values, ComputeError> {
         let buffer = self.zeros(values.len())?;
-        self.queue.write_buffer(&buffer.buffer, 0, &words(values)?);
+        self.write_bytes(&buffer.buffer, 0, &words(values)?);
         Ok(buffer)
     }
 
     /// The values of `stored`, widened.
-    pub(crate) async fn download_stored(&self, stored: &Stored) -> Result<Vec<f32>, ComputeError> {
+    pub async fn download_stored(&self, stored: &Stored) -> Result<Vec<f32>, ComputeError> {
         // The words' bits arrive unchanged through the floats.
         let words = self.download(&stored.words).await?;
         let bytes = bytes_of(&words);
@@ -228,25 +305,19 @@ impl Gpu {
     }
 
     /// Writes `values` to the start of `to`.
-    pub(crate) fn write(&self, to: &Values, values: &[f32]) -> Result<(), ComputeError> {
+    pub fn write(&self, to: &Values, values: &[f32]) -> Result<(), ComputeError> {
         self.write_at(to, 0, values)
     }
 
     /// Writes `values` to `to`, from its `at`th on.
-    pub(crate) fn write_at(
-        &self,
-        to: &Values,
-        at: usize,
-        values: &[f32],
-    ) -> Result<(), ComputeError> {
+    pub fn write_at(&self, to: &Values, at: usize, values: &[f32]) -> Result<(), ComputeError> {
         within(to.len, at, values.len())?;
-        self.queue
-            .write_buffer(&to.buffer, at as u64 * 4, &bytes_of(values));
+        self.write_bytes(&to.buffer, at as u64 * 4, &bytes_of(values));
         Ok(())
     }
 
     /// Copies the first `len` values of `from` to `to`, from its `at`th on.
-    pub(crate) fn copy(
+    pub fn copy(
         &self,
         from: &Values,
         to: &Values,
@@ -257,7 +328,7 @@ impl Gpu {
     }
 
     /// Copies `len` values from one place of a buffer to one of another.
-    pub(crate) fn copy_range(
+    pub fn copy_range(
         &self,
         (from, start): (&Values, usize),
         (to, at): (&Values, usize),
@@ -265,42 +336,42 @@ impl Gpu {
     ) -> Result<(), ComputeError> {
         within(from.len, start, len)?;
         within(to.len, at, len)?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        encoder.copy_buffer_to_buffer(
+        let mut batch = self.batch();
+        self.encoder(&mut batch).copy_buffer_to_buffer(
             &from.buffer,
             start as u64 * 4,
             &to.buffer,
             at as u64 * 4,
             len as u64 * 4,
         );
-        self.queue.submit([encoder.finish()]);
+        self.close(&mut batch);
         Ok(())
     }
 
     /// Sets all of `values` to zero.
-    pub(crate) fn clear(&self, values: &Values) {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        encoder.clear_buffer(&values.buffer, 0, None);
-        self.queue.submit([encoder.finish()]);
+    pub fn clear(&self, values: &Values) {
+        let mut batch = self.batch();
+        self.encoder(&mut batch)
+            .clear_buffer(&values.buffer, 0, None);
+        self.close(&mut batch);
     }
 
     /// Runs `groups` workgroups of `pipeline` with the uniform `params` and
     /// the storage buffers, bound from binding 1 on.
-    pub(crate) fn dispatch(
+    pub fn dispatch(
         &self,
         pipeline: &wgpu::ComputePipeline,
         params: &[u8],
         storage: &[(u32, &Values)],
         [x, y]: [u32; 2],
     ) {
-        let uniform = self.buffer(
-            params.len() as u64,
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        );
+        let mut batch = self.batch();
+        let slot = batch.dispatches;
+        if slot == batch.uniforms.len() {
+            let usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+            batch.uniforms.push(self.buffer(UNIFORM_BYTES, usage));
+        }
+        let uniform = batch.uniforms[slot].clone();
         self.queue.write_buffer(&uniform, 0, params);
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
@@ -319,25 +390,32 @@ impl Gpu {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
+            let encoder = self.encoder(&mut batch);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(x, y, 1);
         }
-        self.queue.submit([encoder.finish()]);
+        batch.dispatches += 1;
+        self.close(&mut batch);
+    }
+
+    /// Submits the batch once it is full. A copy or a clear counts as none,
+    /// and goes along with the dispatch after it.
+    fn close(&self, batch: &mut Batch) {
+        if batch.limit == 1 || batch.dispatches >= batch.limit {
+            self.submit(batch);
+        }
     }
 
     /// The values of `values`, once the device has computed them.
-    pub(crate) async fn download(&self, values: &Values) -> Result<Vec<f32>, ComputeError> {
+    pub async fn download(&self, values: &Values) -> Result<Vec<f32>, ComputeError> {
         self.download_first(values, values.len).await
     }
 
     /// The first `len` of `values`.
-    pub(crate) async fn download_first(
+    pub async fn download_first(
         &self,
         values: &Values,
         len: usize,
@@ -352,11 +430,12 @@ impl Gpu {
             bytes,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        encoder.copy_buffer_to_buffer(&values.buffer, 0, &staging, 0, bytes);
-        self.queue.submit([encoder.finish()]);
+        {
+            let mut batch = self.batch();
+            self.encoder(&mut batch)
+                .copy_buffer_to_buffer(&values.buffer, 0, &staging, 0, bytes);
+            self.submit(&mut batch);
+        }
 
         let mapped = Signal::default();
         let signal = mapped.clone();
@@ -389,7 +468,7 @@ impl Gpu {
 
     /// `y[rows, cols] = x[rows, inner] * w[cols, inner]^T` with the shared
     /// kernel `matmul`, in pieces of about `budget` multiplications.
-    pub(crate) fn matmul(
+    pub fn matmul(
         &self,
         matmul: &wgpu::ComputePipeline,
         budget: usize,
@@ -401,7 +480,7 @@ impl Gpu {
 
     /// [`Self::matmul`], reading `x` as `[inner, rows]` or `w` as
     /// `[inner, cols]` where `transposed` says so.
-    pub(crate) fn product(
+    pub fn product(
         &self,
         matmul: &wgpu::ComputePipeline,
         budget: usize,
@@ -421,7 +500,7 @@ impl Gpu {
     }
 
     /// `x += y` over the first `len` values with the shared kernel `add`.
-    pub(crate) fn add(
+    pub fn add(
         &self,
         add: &wgpu::ComputePipeline,
         x: &Values,
@@ -438,7 +517,7 @@ impl Gpu {
 
     /// Runs `work` and turns a validation or memory error of the device into
     /// an error, instead of wgpu's panic.
-    pub(crate) async fn guarded<T, E>(
+    pub async fn guarded<T, E>(
         &self,
         device: impl FnOnce(ComputeError) -> E,
         work: impl Future<Output = Result<T, E>>,
@@ -446,6 +525,7 @@ impl Gpu {
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let result = work.await;
+        self.flush();
         let invalid = validation.pop().await;
         let exhausted = memory.pop().await;
         if let Some(error) = invalid.or(exhausted) {

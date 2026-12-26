@@ -9,8 +9,8 @@ use hmmly_ml_audio::config::{CODEBOOK_SIZE, ConfigError, GeneratorConfig};
 use hmmly_ml_audio::generate::chunk_positions;
 use hmmly_ml_audio::layout::Ranges;
 
-use crate::gpu::words_of;
 use crate::train::fields;
+use hmmly_ml_wgpu::words_of;
 
 /// Elements one partial sum of squares covers.
 pub(crate) const STRETCH: usize = 4096;
@@ -111,8 +111,8 @@ mod tests {
     use pollster::block_on;
 
     use super::*;
-    use crate::test_device::gpu;
     use crate::{WgpuEngine, WgpuTrainer};
+    use hmmly_ml_wgpu::test_device::gpu;
 
     #[test]
     fn the_estimates_are_what_the_device_is_asked_for() {
@@ -121,7 +121,7 @@ mod tests {
                 let model = model(case, precision).unwrap();
                 let config = model.config().clone();
                 let device = gpu();
-                let made = device.made.clone();
+                let made = device.made();
                 let engine = block_on(WgpuEngine::on(device, &model)).unwrap();
                 assert_eq!(
                     made.load(Ordering::Relaxed),
@@ -131,7 +131,7 @@ mod tests {
                 );
                 drop(engine);
                 let device = gpu();
-                let made = device.made.clone();
+                let made = device.made();
                 let trainer = block_on(WgpuTrainer::on(device, model, None)).unwrap();
                 assert_eq!(
                     made.load(Ordering::Relaxed),

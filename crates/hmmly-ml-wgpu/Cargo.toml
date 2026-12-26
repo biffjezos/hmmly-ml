@@ -1,0 +1,25 @@
+[package]
+name = "hmmly-ml-wgpu"
+description = "Buffers, checked dispatches and reading back of the shared kernels on wgpu."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# A device for tests, software adapters included. Only for dev-dependencies.
+test-device = ["dep:pollster"]
+
+[dependencies]
+hmmly-compute.workspace = true
+hmmly-compute-wgpu.workspace = true
+hmmly-ml-ops = { path = "../hmmly-ml-ops" }
+pollster = { workspace = true, optional = true }
+wgpu.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true
+hmmly-ml-wgpu = { path = ".", features = ["test-device"] }
+
+[lints]
+workspace = true

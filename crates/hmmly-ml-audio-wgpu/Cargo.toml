@@ -13,10 +13,12 @@ hmmly-compute.workspace = true
 hmmly-compute-wgpu.workspace = true
 hmmly-ml-audio = { path = "../hmmly-ml-audio" }
 hmmly-ml-ops = { path = "../hmmly-ml-ops" }
+hmmly-ml-wgpu = { path = "../hmmly-ml-wgpu" }
 thiserror.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
+hmmly-ml-wgpu = { path = "../hmmly-ml-wgpu", features = ["test-device"] }
 naga = { version = "31", features = ["wgsl-in"] }
 pollster.workspace = true
 

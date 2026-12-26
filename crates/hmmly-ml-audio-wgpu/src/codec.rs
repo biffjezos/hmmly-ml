@@ -14,10 +14,10 @@ use hmmly_ml_audio::codec::{
 use hmmly_ml_audio::model::Frame;
 use hmmly_ml_ops::wgsl;
 
-use crate::gpu::{
-    self, ELEMENTS_PER_DISPATCH, Gpu, Values, WORK_PER_DISPATCH, padded, pieces, words,
-};
 use crate::shape;
+use hmmly_ml_wgpu::{
+    self as gpu, ELEMENTS_PER_DISPATCH, Gpu, Values, WORK_PER_DISPATCH, padded, pieces, words,
+};
 
 /// Values one block of a sum adds.
 const SUMMED: usize = 256;
@@ -111,8 +111,8 @@ fn times(a: usize, b: usize) -> Result<usize, ComputeError> {
 impl Device {
     fn new(gpu: Gpu) -> Self {
         let source = include_str!("../kernels/encodec.wgsl");
-        let own = |entry| gpu::pipeline(&gpu.device, source, entry);
-        let shared = |source| gpu::pipeline(&gpu.device, source, "main");
+        let own = |entry| gpu::pipeline(gpu.device(), source, entry);
+        let shared = |source| gpu::pipeline(gpu.device(), source, "main");
         let pipelines = Pipelines {
             matmul: shared(&wgsl::with_format(wgsl::MATMUL, DType::F32)),
             add: shared(wgsl::ADD),
@@ -642,7 +642,7 @@ mod tests {
     use pollster::block_on;
 
     use super::*;
-    use crate::test_device::gpu;
+    use hmmly_ml_wgpu::test_device::gpu;
 
     #[test]
     fn the_kernels_are_valid_wgsl() {

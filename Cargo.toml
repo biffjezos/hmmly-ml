@@ -17,6 +17,7 @@ members = [
     "crates/hmmly-ml-server",
     "crates/hmmly-ml-session",
     "crates/hmmly-ml-store-sqlite",
+    "crates/hmmly-ml-wgpu",
 ]
 
 [workspace.package]
