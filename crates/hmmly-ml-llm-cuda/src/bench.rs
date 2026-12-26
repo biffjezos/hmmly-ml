@@ -1,4 +1,5 @@
-//! Times the kernels a card runs, on the shapes a model uses.
+//! Times the kernels a card runs, on the shapes a model uses, in the shape
+//! every backend reports in ([`BenchResult`]).
 //!
 //! Nothing here runs unless asked to. The caller stores the result and later
 //! picks the matrix product's tile with [`Options`](crate::Options), so the
@@ -9,7 +10,7 @@
 use std::time::Instant;
 
 use cudarc::driver::CudaSlice;
-use hmmly_compute::ComputeError;
+use hmmly_compute::{BenchResult, ComputeError, median_ms};
 use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_cuda::{Matmul, Stored, variants_for};
 use hmmly_ml_ops::{
@@ -45,26 +46,6 @@ pub struct AttentionCase {
     pub window: usize,
 }
 
-/// One timed kernel on one shape.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Timing {
-    /// `linear_fwd`, `attention_fwd` or `attention_bwd`.
-    pub id: &'static str,
-    /// The tile, for the matrix product.
-    pub variant: Option<&'static str>,
-    /// The case in words.
-    pub shape: String,
-    /// The median time of one launch.
-    pub median_ms: f64,
-    /// Work per second, in `unit`.
-    pub rate: f64,
-    /// `GFLOP/s` or `Mrows/s`.
-    pub unit: &'static str,
-    /// The largest difference from the CPU reference. A tile that is fast and
-    /// wrong must not be picked.
-    pub max_error: f32,
-}
-
 /// Rows of a projection checked against the reference: every tile column, and
 /// cheap on the CPU.
 const CHECKED_ROWS: usize = 8;
@@ -84,16 +65,13 @@ fn pattern(count: usize, salt: u32) -> Vec<f32> {
         .collect()
 }
 
+/// The largest difference, or NaN if any value is: a kernel that writes NaN
+/// does not match.
 fn largest_difference(got: &[f32], want: &[f32]) -> f32 {
     got.iter()
         .zip(want)
         .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f32::max)
-}
-
-fn median(mut times: Vec<f64>) -> f64 {
-    times.sort_by(f64::total_cmp);
-    times[times.len() / 2]
+        .fold(0.0, |most, d| if d > most || d.is_nan() { d } else { most })
 }
 
 fn failed(error: impl std::fmt::Display) -> ComputeError {
@@ -129,11 +107,15 @@ fn time_launches(
         kernels.stream.synchronize().map_err(failed)?;
         times.push(start.elapsed().as_secs_f64() * 1000.0 / f64::from(LAUNCHES_PER_RUN));
     }
-    Ok(median(times))
+    median_ms(&times).ok_or_else(|| failed("the timer gave no time"))
 }
 
 #[expect(clippy::cast_precision_loss, reason = "a rate to a few digits")]
-fn bench_linear(kernels: &Kernels, case: GemmCase, runs: usize) -> Result<Timing, ComputeError> {
+fn bench_linear(
+    kernels: &Kernels,
+    case: GemmCase,
+    runs: usize,
+) -> Result<BenchResult, ComputeError> {
     let GemmCase {
         rows,
         input,
@@ -159,14 +141,18 @@ fn bench_linear(kernels: &Kernels, case: GemmCase, runs: usize) -> Result<Timing
         linear_fwd(&x_host[..checked * input], &w_host, checked, input, output).map_err(failed)?;
     let got = download(kernels, &y)?;
     let flops = 2.0 * (rows * input * output) as f64;
-    Ok(Timing {
-        id: "linear_fwd",
-        variant: Some(kernels.variant()),
-        shape: format!("{rows}x{input}x{output}"),
-        median_ms,
-        rate: flops / 1e9 / (median_ms / 1000.0),
-        unit: "GFLOP/s",
-        max_error: largest_difference(&got[..checked * output], &want),
+    let shape = format!("{rows}x{input}x{output}");
+    Ok(BenchResult {
+        variant: Some(kernels.variant().to_owned()),
+        max_error: Some(largest_difference(&got[..checked * output], &want)),
+        ..BenchResult::new(
+            "cuda",
+            "linear_fwd",
+            shape,
+            flops / 1e9,
+            "GFLOP/s",
+            median_ms,
+        )
     })
 }
 
@@ -176,7 +162,7 @@ fn bench_attention(
     kernels: &Kernels,
     case: AttentionCase,
     runs: usize,
-) -> Result<[Timing; 2], ComputeError> {
+) -> Result<[BenchResult; 2], ComputeError> {
     let AttentionCase {
         rows,
         heads,
@@ -237,14 +223,10 @@ fn bench_attention(
         .max(largest_difference(&download(kernels, &dv)?, &gradients.dv));
 
     let words = format!("t{rows} h{heads}/{kv_heads} d{head_dim} w{window}");
-    let timing = |id, median_ms: f64, max_error| Timing {
-        id,
-        variant: None,
-        shape: words.clone(),
-        median_ms,
-        rate: (rows * heads) as f64 / 1e6 / (median_ms / 1000.0),
-        unit: "Mrows/s",
-        max_error,
+    let work = (rows * heads) as f64 / 1e6;
+    let timing = |id, median_ms, max_error| BenchResult {
+        max_error: Some(max_error),
+        ..BenchResult::new("cuda", id, words.clone(), work, "Mrows/s", median_ms)
     };
     Ok([
         timing("attention_fwd", forward_ms, forward_error),
@@ -264,7 +246,7 @@ pub fn bench_device(
     attention: &[AttentionCase],
     runs: usize,
     progress: &mut dyn FnMut(usize, usize, &str),
-) -> Result<Vec<Timing>, ComputeError> {
+) -> Result<Vec<BenchResult>, ComputeError> {
     let tiles = variants_for(runtime.class()?);
     let total = tiles.len() * gemm.len() + attention.len();
     let mut done = 0;
@@ -312,7 +294,7 @@ mod tests {
     fn the_difference_check_sees_a_wrong_result() {
         assert!(largest_difference(&[1.0, 2.0], &[1.0, 2.0]) <= 0.0);
         assert!(largest_difference(&[1.0, 2.5], &[1.0, 2.0]) > 0.4);
-        assert!((median(vec![3.0, 1.0, 2.0]) - 2.0).abs() < 1e-12);
+        assert!(largest_difference(&[f32::NAN, 2.0], &[1.0, 2.0]).is_nan());
     }
 
     #[test]
@@ -332,7 +314,7 @@ mod tests {
             window: 32,
         }];
         for timing in bench_device(&runtime, &gemm, &attention, 1, &mut |_, _, _| {}).unwrap() {
-            assert!(timing.max_error < 1e-2, "{timing:?}");
+            assert!(timing.max_error.is_some_and(|e| e < 1e-2), "{timing:?}");
         }
     }
 }

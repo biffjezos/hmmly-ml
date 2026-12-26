@@ -9,6 +9,7 @@
 //!
 //! Taken over from scriptonait's `llm-core`.
 
+pub mod bench;
 pub mod checkpoint;
 pub mod config;
 pub mod eval;

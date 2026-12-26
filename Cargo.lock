@@ -552,6 +552,7 @@ dependencies = [
 name = "hmmly-ml-llm"
 version = "0.1.0"
 dependencies = [
+ "hmmly-compute",
  "hmmly-compute-cpu",
  "hmmly-ml-artifact",
  "hmmly-ml-ops",
