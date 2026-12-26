@@ -1,12 +1,13 @@
 [package]
 name = "hmmly-ml-llm"
-description = "Decoder-only transformer language models: configuration and size estimates"
+description = "Decoder-only transformer language models: configuration, weights and the CPU reference path"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+hmmly-compute-cpu.workspace = true
 hmmly-ml-ops.workspace = true
 hmmly-tokenizer.workspace = true
 

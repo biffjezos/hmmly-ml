@@ -1,8 +1,11 @@
 //! Decoder-only transformer language models (a small Llama/Gemma-style
 //! architecture) on the reference numerics of `hmmly-ml-ops`.
 //!
-//! [`config`] describes a model's shape and estimates what it costs.
+//! [`config`] describes a model's shape and estimates what it costs;
+//! [`model`] holds its weights and runs it on the CPU, forward, backward and
+//! token by token.
 //!
 //! Taken over from scriptonait's `llm-core`.
 
 pub mod config;
+pub mod model;
