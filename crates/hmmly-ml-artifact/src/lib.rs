@@ -131,6 +131,27 @@ impl ModelArtifact {
     /// Fails if the header exceeds [`MAX_HEADER_BYTES`], so that everything
     /// `encode` produces can be read back by [`ModelArtifact::decode`].
     pub fn encode(&self) -> Result<Vec<u8>, ArtifactError> {
+        let prefix = self.prefix()?;
+        let mut out = Vec::with_capacity(prefix.len() + self.payload.len());
+        out.extend_from_slice(&prefix);
+        out.extend_from_slice(&self.payload);
+        Ok(out)
+    }
+
+    /// [`ModelArtifact::encode`] in the payload's own buffer: no second copy
+    /// of the payload if it was built with room to spare for the header.
+    ///
+    /// # Errors
+    /// As [`ModelArtifact::encode`].
+    pub fn into_bytes(self) -> Result<Vec<u8>, ArtifactError> {
+        let prefix = self.prefix()?;
+        let mut out = self.payload;
+        out.splice(0..0, prefix);
+        Ok(out)
+    }
+
+    /// What comes before the payload.
+    fn prefix(&self) -> Result<Vec<u8>, ArtifactError> {
         let header =
             serde_json::to_vec(&self.header).map_err(|e| ArtifactError::Header(e.to_string()))?;
         if header.len() > MAX_HEADER_BYTES {
@@ -138,12 +159,11 @@ impl ModelArtifact {
         }
         let header_len = u32::try_from(header.len())
             .map_err(|_| ArtifactError::Malformed("header too large"))?;
-        let mut out = Vec::with_capacity(12 + header.len() + self.payload.len());
+        let mut out = Vec::with_capacity(12 + header.len());
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&header_len.to_le_bytes());
         out.extend_from_slice(&header);
-        out.extend_from_slice(&self.payload);
         Ok(out)
     }
 
@@ -191,7 +211,9 @@ mod tests {
     #[test]
     fn roundtrip() {
         let a = sample();
-        assert_eq!(ModelArtifact::decode(&a.encode().unwrap()).unwrap(), a);
+        let bytes = a.encode().unwrap();
+        assert_eq!(ModelArtifact::decode(&bytes).unwrap(), a);
+        assert_eq!(a.into_bytes().unwrap(), bytes);
     }
 
     #[test]

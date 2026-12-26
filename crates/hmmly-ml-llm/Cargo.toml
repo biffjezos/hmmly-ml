@@ -8,8 +8,11 @@ publish.workspace = true
 
 [dependencies]
 hmmly-compute-cpu.workspace = true
+hmmly-ml-artifact.workspace = true
 hmmly-ml-ops.workspace = true
 hmmly-tokenizer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lib]
 crate-type = ["rlib"]
