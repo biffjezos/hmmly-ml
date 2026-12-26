@@ -131,7 +131,9 @@ impl<'a> WgpuDecoder<'a> {
         for depth in 0..self.layout.depth() {
             let (keys, values) = &self.caches[depth];
             let attend = Attend::After(keys, values, position);
-            net.layer(self.layout.group(depth), acts, &acts.input, 1, attend)?;
+            let group = self.layout.group(depth);
+            net.add_ple(group, &self.id, &acts.input)?;
+            net.layer(group, acts, &acts.input, 1, attend)?;
         }
         net.head(&acts.input, &self.normed, &self.scores, 1)
     }

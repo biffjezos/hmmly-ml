@@ -125,4 +125,13 @@ fn the_device_agrees_with_the_cpu() {
         training(&config);
         decoding(&config);
     }
+    // Per-layer embeddings are written with, not trained.
+    let with_ple = ModelConfig {
+        use_ple: true,
+        ..config(Activation::GeGlu)
+    };
+    decoding(&with_ple);
+    let weights = ModelWeights::init(&with_ple, 3).unwrap();
+    let refused = block_on(WgpuTrainer::on(gpu(), with_ple, &weights, None, 0, 5));
+    assert!(matches!(refused, Err(crate::WgpuError::Unsupported(_))));
 }

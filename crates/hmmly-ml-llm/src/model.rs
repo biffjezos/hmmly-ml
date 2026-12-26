@@ -288,19 +288,26 @@ pub mod place {
     /// Tensors of one layer.
     #[must_use]
     pub fn per_layer(config: &ModelConfig) -> usize {
-        8 + usize::from(config.activation.is_gated())
+        8 + usize::from(config.activation.is_gated()) + usize::from(config.use_ple)
+    }
+
+    /// The per-layer embeddings of the layer `group`, its first tensor, if the
+    /// model has them.
+    #[must_use]
+    pub fn ple(config: &ModelConfig, group: usize) -> Option<usize> {
+        config.use_ple.then(|| 1 + group * per_layer(config))
     }
 
     /// The tensor `which` of the layer `group`.
     #[must_use]
     pub fn at(config: &ModelConfig, group: usize, which: usize) -> usize {
-        1 + group * per_layer(config) + which
+        1 + group * per_layer(config) + usize::from(config.use_ple) + which
     }
 
     /// The down projection of the layer `group`.
     #[must_use]
     pub fn down(config: &ModelConfig, group: usize) -> usize {
-        at(config, group, per_layer(config) - 1)
+        group * per_layer(config) + per_layer(config)
     }
 }
 

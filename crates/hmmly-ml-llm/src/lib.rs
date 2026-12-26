@@ -13,5 +13,6 @@ pub mod checkpoint;
 pub mod config;
 pub mod eval;
 pub mod generate;
+pub mod gpu;
 pub mod model;
 pub mod train;
