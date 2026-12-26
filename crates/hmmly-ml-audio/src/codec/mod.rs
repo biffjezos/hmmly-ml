@@ -19,11 +19,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use hmmly_audio::encodec::{Frame as AudioFrame, STRIDE, overlap_add};
-use hmmly_audio::{AudioError, MAX_DURATION_SECONDS, Planar};
+use hmmly_audio::{AudioError, Planar};
 use hmmly_compute::ComputeError;
 use thiserror::Error;
 
-use crate::config::{CODEBOOK_SIZE, CODEBOOKS, FRAME_RATE};
+use crate::config::{CODEBOOK_SIZE, CODEBOOKS};
 use crate::model::Frame;
 pub use encoder::EncodecEncoder;
 pub use net::{DecoderNet, Down, EncoderNet, Ops, Residual, Up};
@@ -176,9 +176,8 @@ pub trait SegmentDecoder {
     /// before every segment.
     ///
     /// # Errors
-    /// [`DeviceCodecError`] for a `scale` that is not positive, a song longer
-    /// than `hmmly-audio` accepts, a cancelled run, or as
-    /// [`Self::decode_segment`].
+    /// [`DeviceCodecError`] for a `scale` that is not positive, a cancelled run,
+    /// or as [`Self::decode_segment`].
     async fn decode(
         &self,
         frames: &[Frame],
@@ -188,7 +187,6 @@ pub trait SegmentDecoder {
         if !(scale.is_finite() && scale > 0.0) {
             return Err(CodecError::Segment("scale").into());
         }
-        check_length(frames.len())?;
         let mut segments = Vec::new();
         for (index, frames) in frames.chunks(SEGMENT_FRAMES).enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -196,7 +194,7 @@ pub trait SegmentDecoder {
             }
             let [left, right] = self.decode_segment(frames).await?;
             segments.push(AudioFrame {
-                offset: index * STRIDE,
+                offset: index as u64 * STRIDE as u64,
                 scale,
                 samples: Planar::from_channels(vec![left, right]).map_err(CodecError::from)?,
             });
@@ -248,15 +246,6 @@ impl SegmentDecoder for EncodecDecoder {
     }
 }
 
-/// Refuses, before any work, a song that could not be joined afterwards.
-fn check_length(frames: usize) -> Result<(), CodecError> {
-    let limit = u64::from(MAX_DURATION_SECONDS) * u64::from(FRAME_RATE);
-    if u64::try_from(frames).map_or(true, |frames| frames > limit) {
-        return Err(AudioError::TooLong.into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,12 +273,5 @@ mod tests {
         assert!(refused(0.0, &go));
         assert!(refused(f32::NAN, &go));
         assert!(refused(2.0, &AtomicBool::new(true)));
-    }
-
-    #[test]
-    fn an_hour_is_the_longest_song() {
-        let hour = 3_600 * 150;
-        assert!(check_length(hour).is_ok());
-        assert!(check_length(hour + 1).is_err());
     }
 }
