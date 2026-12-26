@@ -270,6 +270,16 @@ impl ModelWeights {
             .chain(std::iter::once(&mut self.final_norm_gain))
     }
 
+    /// Whether weight decay applies to each of [`ModelWeights::tensors`], in
+    /// their order: to matrices and embedding tables, not to the norm gains,
+    /// which start at 1 and would only be shrunk.
+    pub fn decays(&self) -> impl Iterator<Item = bool> {
+        let layer = [true, false, true, true, true, true, false, true, true, true];
+        std::iter::once(true)
+            .chain(self.layers.iter().flat_map(move |_| layer))
+            .chain(std::iter::once(false))
+    }
+
     /// Scalar values held.
     #[must_use]
     pub fn param_count(&self) -> usize {

@@ -3,9 +3,10 @@
 //!
 //! [`config`] describes a model's shape and estimates what it costs;
 //! [`model`] holds its weights and runs it on the CPU, forward, backward and
-//! token by token.
+//! token by token; [`train`] trains them there.
 //!
 //! Taken over from scriptonait's `llm-core`.
 
 pub mod config;
 pub mod model;
+pub mod train;

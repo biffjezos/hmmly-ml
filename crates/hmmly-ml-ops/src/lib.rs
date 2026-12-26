@@ -33,8 +33,8 @@ pub use hmmly_compute_cpu::OpError;
 pub use linear::{linear_bwd, linear_fwd};
 pub use loss::{LossError, argmax, cross_entropy, distill_loss};
 pub use optim::{
-    ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY, AdamW, bias_corrections, clip_factor,
-    clip_grad_norm, grad_norm, stored_second,
+    ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY, AdamW, AdamWPart, AdamWSettings,
+    bias_corrections, clip_factor, clip_grad_norm, grad_norm, grad_norm_of, stored_second,
 };
 pub use rng::Rng;
 pub use rope::{ROPE_MAX_POSITIONS, RopeError, rope_apply, rope_apply_at};
