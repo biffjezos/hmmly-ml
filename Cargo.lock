@@ -555,6 +555,9 @@ dependencies = [
  "hmmly-compute",
  "hmmly-compute-cpu",
  "hmmly-random",
+ "naga",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]

@@ -291,7 +291,10 @@ impl Pass {
         for [first, count] in pieces(rows, cost, self.budget) {
             let lens = [q.len, keys.len, values.len, out.len];
             let groups = shape::attention(lens, [first, count], past, [heads, head_dim])?;
-            let p = params(&[first, count, past, heads, heads, head_dim], 0.0)?;
+            let p = params(
+                &[first, count, past, heads, heads, head_dim, past + rows],
+                0.0,
+            )?;
             let storage = [(1, q), (2, keys), (3, values), (4, out)];
             self.gpu
                 .dispatch(&self.kernels.attention, &p, &storage, groups);

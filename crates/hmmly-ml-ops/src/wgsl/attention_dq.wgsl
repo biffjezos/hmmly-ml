@@ -6,7 +6,9 @@ struct Params {
     first: u32,
     count: u32,
     heads: u32,
+    kv_heads: u32,
     head_dim: u32,
+    window: u32,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -26,11 +28,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let width = p.heads * p.head_dim;
     let at = row * width + head * p.head_dim;
     let scale = inverseSqrt(f32(p.head_dim));
+    let key_width = p.kv_heads * p.head_dim;
+    let kv_head = head / (p.heads / p.kv_heads);
+    let lowest = row + 1u - min(p.window, row + 1u);
 
     var high = -3.0e38;
     var total = 0.0;
-    for (var s = 0u; s <= row; s++) {
-        let other = s * width + head * p.head_dim;
+    for (var s = lowest; s <= row; s++) {
+        let other = s * key_width + kv_head * p.head_dim;
         var score = 0.0;
         for (var d = 0u; d < p.head_dim; d++) {
             score += q[at + d] * keys[other + d];
@@ -47,8 +52,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         centre += out[at + d] * d_out[at + d];
         acc[d] = 0.0;
     }
-    for (var s = 0u; s <= row; s++) {
-        let other = s * width + head * p.head_dim;
+    for (var s = lowest; s <= row; s++) {
+        let other = s * key_width + kv_head * p.head_dim;
         var score = 0.0;
         var pull = 0.0;
         for (var d = 0u; d < p.head_dim; d++) {

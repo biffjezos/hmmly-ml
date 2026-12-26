@@ -562,7 +562,7 @@ impl Core {
                 back.dq.len,
             ];
             let groups = shape::attention_dq(lens, [first, count], [heads, head_dim])?;
-            let p = padded(words(&[first, count, heads, head_dim])?);
+            let p = padded(words(&[first, count, heads, heads, head_dim, rows])?);
             let storage = [
                 (1, q),
                 (2, &cache.keys),
@@ -587,7 +587,7 @@ impl Core {
                 back.dv.len,
             ];
             let groups = shape::attention_dkv(lens, [first, count], rows, [heads, head_dim])?;
-            let p = padded(words(&[first, count, rows, heads, head_dim])?);
+            let p = padded(words(&[first, count, rows, heads, heads, head_dim, rows])?);
             let storage = [
                 (1, q),
                 (2, &cache.keys),
