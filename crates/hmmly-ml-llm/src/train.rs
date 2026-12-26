@@ -8,9 +8,7 @@ mod schedule;
 #[cfg(test)]
 mod tests;
 
-use hmmly_ml_ops::{
-    AdamW, AdamWPart, AdamWSettings, Rng, clip_factor, cross_entropy, distill_loss, grad_norm_of,
-};
+use hmmly_ml_ops::{AdamW, AdamWPart, Rng, clip_factor, cross_entropy, distill_loss, grad_norm_of};
 
 pub use schedule::{ScheduleKind, TrainConfig, WSD_DECAY_FRACTION};
 
@@ -31,23 +29,6 @@ pub struct StepReport {
     pub tokens: usize,
 }
 
-/// The optimizer's settings, if every setting of the step is in range.
-fn settings(train: &TrainConfig, lr: f32) -> Result<AdamWSettings, ModelError> {
-    let at_least_zero = |value: f32| value.is_finite() && value >= 0.0;
-    if !at_least_zero(lr)
-        || !at_least_zero(train.weight_decay)
-        || !(0.0..1.0).contains(&train.beta2)
-        || train.grad_clip.is_nan()
-        || train.grad_clip <= 0.0
-    {
-        return Err(ModelError::Settings);
-    }
-    Ok(AdamWSettings {
-        beta2: train.beta2,
-        weight_decay: train.weight_decay,
-    })
-}
-
 /// A frozen model the student learns from beside the real next token (see
 /// [`distill_loss`]).
 pub struct Teacher {
@@ -60,6 +41,31 @@ pub struct Teacher {
     pub alpha: f32,
     /// Softens both distributions; above 0.
     pub temperature: f32,
+}
+
+impl Teacher {
+    /// Refuses a teacher that cannot teach `student`.
+    ///
+    /// # Errors
+    /// [`ModelError::Teacher`] if it cannot read the student's windows,
+    /// [`ModelError::Shape`] for weights that are not its shape, or bad
+    /// distillation settings.
+    pub fn check(&self, student: &ModelConfig) -> Result<(), ModelError> {
+        if self.config.vocab_size != student.vocab_size
+            || self.config.context_len < student.context_len
+        {
+            return Err(ModelError::Teacher);
+        }
+        validate_distillation(self.alpha, self.temperature)?;
+        self.weights.check(&self.config)
+    }
+}
+
+/// What draws the depth of a recurrent core, the same for every trainer of a
+/// run with `seed`.
+#[must_use]
+pub fn depth_rng(seed: u64) -> Rng {
+    Rng::seed_from_u64(seed ^ 0xA5A5_A5A5_A5A5_A5A5)
 }
 
 /// A model in training on the CPU.
@@ -111,7 +117,7 @@ impl Trainer {
             config,
             weights,
             optimizer,
-            rng: Rng::seed_from_u64(seed ^ 0xA5A5_A5A5_A5A5_A5A5),
+            rng: depth_rng(seed),
             teacher: None,
             step,
         })
@@ -125,13 +131,7 @@ impl Trainer {
     /// [`ModelError::Shape`] for weights that are not its shape, or bad
     /// distillation settings.
     pub fn set_teacher(&mut self, teacher: Teacher) -> Result<(), ModelError> {
-        if teacher.config.vocab_size != self.config.vocab_size
-            || teacher.config.context_len < self.config.context_len
-        {
-            return Err(ModelError::Teacher);
-        }
-        validate_distillation(teacher.alpha, teacher.temperature)?;
-        teacher.weights.check(&teacher.config)?;
+        teacher.check(&self.config)?;
         self.teacher = Some(teacher);
         Ok(())
     }
@@ -187,7 +187,7 @@ impl Trainer {
             return Err(ModelError::Batch);
         }
         let lr = train.lr_at(self.step);
-        let settings = settings(train, lr)?;
+        let settings = train.optimizer_settings(lr)?;
         let depth = self.config.sample_core_loops(&mut self.rng);
         let layout = self.config.layer_layout(depth);
         self.gradients.tensors_mut().for_each(|t| t.fill(0.0));

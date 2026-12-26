@@ -2,6 +2,7 @@
 //!
 //! A [`Decoder`] holds a model that has read some tokens and gives the logits
 //! of the next one; [`CpuDecoder`] is the reference, a GPU backend another.
+//! One that reads synchronously is also [`Advance`].
 //! [`Generation`] samples from any of them, turns the tokens into text and
 //! decides when to stop.
 
@@ -17,7 +18,7 @@ use std::sync::Arc;
 use hmmly_ml_ops::{Rng, SampleFilter, sample};
 use hmmly_tokenizer::{EOS, Tokenizer};
 
-pub use decoder::{CpuDecoder, Decoder};
+pub use decoder::{Advance, CpuDecoder, Decoder};
 pub use error::GenerateError;
 pub use length::LengthGuard;
 pub use text::take_complete_chars;
@@ -133,8 +134,19 @@ pub enum StopReason {
     Caller,
 }
 
+/// What [`Generation::pick`] chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    /// A token for the decoder to read, then [`Generation::accept`].
+    Token(u32),
+    /// The text has ended: what was still pending, and why.
+    End(String, StopReason),
+}
+
 /// One text being written. A host that must yield between tokens calls
-/// [`Generation::step`]; others call [`Generation::run`].
+/// [`Generation::step`]; others call [`Generation::run`]. With a decoder that
+/// reads asynchronously: [`Generation::pick`], advance
+/// [`Generation::decoder_mut`], [`Generation::accept`].
 pub struct Generation<'a, D> {
     decoder: D,
     tokenizer: &'a Tokenizer,
@@ -180,29 +192,41 @@ impl<'a, D: Decoder> Generation<'a, D> {
         })
     }
 
-    /// Writes one token. Returns the text it completed and, once the
-    /// generation has ended, why; further calls return that and no text.
+    /// Chooses the next token, without reading it.
     ///
     /// # Errors
-    /// A token the model or the vocabulary refuses.
-    pub fn step(&mut self) -> Result<(String, Option<StopReason>), GenerateError> {
-        if self.stopped.is_some() {
-            return Ok((String::new(), self.stopped));
+    /// Logits without a distribution.
+    pub fn pick(&mut self) -> Result<Pick, GenerateError> {
+        if let Some(reason) = self.stopped {
+            return Ok(Pick::End(String::new(), reason));
         }
         if self.tokens.len() >= self.max_tokens {
-            return Ok(self.end(String::new(), StopReason::Budget));
+            return Ok(self.finish(StopReason::Budget));
         }
         let token =
             self.sampling
                 .pick(self.decoder.logits(), self.decoder.tokens(), &mut self.rng)?;
         if token == EOS {
-            return Ok(self.end(String::new(), StopReason::EndOfText));
+            return Ok(self.finish(StopReason::EndOfText));
         }
+        Ok(Pick::Token(token))
+    }
+
+    /// The decoder, to read the picked token with.
+    pub fn decoder_mut(&mut self) -> &mut D {
+        &mut self.decoder
+    }
+
+    /// Writes the picked `token`, which the decoder has read. Returns as
+    /// [`Generation::step`].
+    ///
+    /// # Errors
+    /// A token outside the vocabulary.
+    pub fn accept(&mut self, token: u32) -> Result<(String, Option<StopReason>), GenerateError> {
         let bytes = self
             .tokenizer
             .piece(token)
             .ok_or(GenerateError::Vocabulary)?;
-        self.decoder.advance(token)?;
         self.tokens.push(token);
         self.pending.extend_from_slice(bytes);
         let piece = take_complete_chars(&mut self.pending);
@@ -213,39 +237,17 @@ impl<'a, D: Decoder> Generation<'a, D> {
         Ok((piece, None))
     }
 
+    fn finish(&mut self, reason: StopReason) -> Pick {
+        let (rest, _) = self.end(String::new(), reason);
+        Pick::End(rest, reason)
+    }
+
     /// Stops the generation, and returns the text that was still pending.
     pub fn cancel(&mut self) -> String {
         if self.stopped.is_some() {
             return String::new();
         }
         self.end(String::new(), StopReason::Caller).0
-    }
-
-    /// Writes until the text ends. `on_piece` gets each new piece and the
-    /// words so far; `false` stops.
-    ///
-    /// # Errors
-    /// As [`Generation::step`].
-    pub fn run(
-        &mut self,
-        mut on_piece: impl FnMut(&str, usize) -> bool,
-    ) -> Result<StopReason, GenerateError> {
-        loop {
-            let (piece, stopped) = self.step()?;
-            if let Some(reason) = stopped {
-                if !piece.is_empty() {
-                    on_piece(&piece, self.words());
-                }
-                return Ok(reason);
-            }
-            if !on_piece(&piece, self.words()) {
-                let rest = self.cancel();
-                if !rest.is_empty() {
-                    on_piece(&rest, self.words());
-                }
-                return Ok(StopReason::Caller);
-            }
-        }
     }
 
     /// The text written so far, without the prompt.
@@ -277,5 +279,49 @@ impl<'a, D: Decoder> Generation<'a, D> {
         self.text.push_str(&piece);
         self.stopped = Some(reason);
         (piece, self.stopped)
+    }
+}
+
+impl<D: Advance> Generation<'_, D> {
+    /// Writes one token. Returns the text it completed and, once the
+    /// generation has ended, why; further calls return that and no text.
+    ///
+    /// # Errors
+    /// A token the model or the vocabulary refuses.
+    pub fn step(&mut self) -> Result<(String, Option<StopReason>), GenerateError> {
+        match self.pick()? {
+            Pick::End(rest, reason) => Ok((rest, Some(reason))),
+            Pick::Token(token) => {
+                self.decoder.advance(token)?;
+                self.accept(token)
+            }
+        }
+    }
+
+    /// Writes until the text ends. `on_piece` gets each new piece and the
+    /// words so far; `false` stops.
+    ///
+    /// # Errors
+    /// As [`Generation::step`].
+    pub fn run(
+        &mut self,
+        mut on_piece: impl FnMut(&str, usize) -> bool,
+    ) -> Result<StopReason, GenerateError> {
+        loop {
+            let (piece, stopped) = self.step()?;
+            if let Some(reason) = stopped {
+                if !piece.is_empty() {
+                    on_piece(&piece, self.words());
+                }
+                return Ok(reason);
+            }
+            if !on_piece(&piece, self.words()) {
+                let rest = self.cancel();
+                if !rest.is_empty() {
+                    on_piece(&rest, self.words());
+                }
+                return Ok(StopReason::Caller);
+            }
+        }
     }
 }

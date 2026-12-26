@@ -12,7 +12,10 @@ pub trait Decoder {
 
     /// The tokens in the context.
     fn tokens(&self) -> &[u32];
+}
 
+/// A [`Decoder`] that reads a token without waiting.
+pub trait Advance: Decoder {
     /// Reads one more token.
     ///
     /// # Errors
@@ -71,7 +74,9 @@ impl Decoder for CpuDecoder<'_> {
     fn tokens(&self) -> &[u32] {
         self.cache.tokens()
     }
+}
 
+impl Advance for CpuDecoder<'_> {
     fn advance(&mut self, token: u32) -> Result<(), ModelError> {
         if self.cache.position() >= self.config.context_len {
             let tokens = self.cache.tokens();
