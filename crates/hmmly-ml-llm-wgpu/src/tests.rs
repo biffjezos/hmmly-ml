@@ -2,6 +2,7 @@
 //! so that one device is at work at a time.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::time::Instant;
 
 use hmmly_ml_llm::config::{LayerSharing, ModelConfig};
@@ -12,7 +13,7 @@ use hmmly_ml_ops::Activation;
 use hmmly_ml_wgpu::test_device::gpu;
 use pollster::block_on;
 
-use crate::{WgpuDecoder, WgpuTrainer};
+use crate::{WgpuDecoder, WgpuModel, WgpuTrainer};
 
 /// A small model with grouped queries, a window and a repeated core.
 fn config(activation: Activation) -> ModelConfig {
@@ -178,25 +179,28 @@ fn profiling(config: &ModelConfig) {
     assert_eq!(timed.allocated_bytes(), held);
 }
 
-/// Past the end of the context, so that the cache is rebuilt.
+/// Past the end of the context, so that the cache is rebuilt. Twice on one
+/// uploaded model, the second time over what the first left in it.
 fn decoding(config: &ModelConfig) {
-    let weights = ModelWeights::init(config, 8).unwrap();
-    let prompt = [97, 98, 99];
-    let mut cpu = CpuDecoder::new(&weights, config, &prompt, None).unwrap();
-    let mut device = block_on(WgpuDecoder::on(gpu(), &weights, config, &prompt, None)).unwrap();
-    for token in (100..115).map(Some).chain([None]) {
-        assert_eq!(cpu.tokens(), device.tokens());
-        for (&found, &expected) in device.logits().iter().zip(cpu.logits()) {
-            close(
-                &format!("logit at {} {token:?}", cpu.tokens().len()),
-                found,
-                expected,
-                1e-3,
-            );
+    let weights = Arc::new(ModelWeights::init(config, 8).unwrap());
+    let mut model = block_on(WgpuModel::on(gpu(), weights.clone(), *config)).unwrap();
+    for prompt in [[97, 98, 99].as_slice(), &[104, 101]] {
+        let mut cpu = CpuDecoder::new(&weights, config, prompt, None).unwrap();
+        let mut device = block_on(WgpuDecoder::new(&mut model, prompt, None)).unwrap();
+        for token in (100..115).map(Some).chain([None]) {
+            assert_eq!(cpu.tokens(), device.tokens());
+            for (&found, &expected) in device.logits().iter().zip(cpu.logits()) {
+                close(
+                    &format!("logit at {} {token:?}", cpu.tokens().len()),
+                    found,
+                    expected,
+                    1e-3,
+                );
+            }
+            let Some(token) = token else { break };
+            cpu.advance(token).unwrap();
+            block_on(device.advance(token)).unwrap();
         }
-        let Some(token) = token else { break };
-        cpu.advance(token).unwrap();
-        block_on(device.advance(token)).unwrap();
     }
 }
 

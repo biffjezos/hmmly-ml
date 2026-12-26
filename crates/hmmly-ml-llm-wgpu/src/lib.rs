@@ -1,5 +1,5 @@
 //! The language model of `hmmly-ml-llm` on Vulkan, Metal, DX12 and WebGPU:
-//! [`WgpuTrainer`] and [`WgpuDecoder`], checked against the CPU reference.
+//! [`WgpuTrainer`], and [`WgpuModel`] with its [`WgpuDecoder`], checked against the CPU reference.
 //! The arithmetic and the stored weights are `f32`. Models with per-layer
 //! embeddings are written with and not trained, and nothing stands in for what
 //! is not supported.
@@ -13,7 +13,7 @@ mod profile;
 mod tests;
 mod train;
 
-pub use decode::WgpuDecoder;
+pub use decode::{WgpuDecoder, WgpuModel};
 pub use error::WgpuError;
 pub use profile::{KernelTiming, PhaseTimings, StepProfile};
 pub use train::WgpuTrainer;
