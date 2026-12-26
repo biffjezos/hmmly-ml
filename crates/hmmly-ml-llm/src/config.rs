@@ -199,6 +199,10 @@ pub enum ConfigError {
         /// The configured depth.
         num_layers: usize,
     },
+    /// The weight on a distillation teacher is not from 0 to 1.
+    TeacherWeight,
+    /// The distillation temperature is not a finite number above 0.
+    Temperature,
 }
 
 impl std::fmt::Display for ConfigError {
@@ -231,6 +235,8 @@ impl std::fmt::Display for ConfigError {
             ConfigError::TooSmall { field, min } => {
                 write!(f, "{field} must be at least {min}")
             }
+            ConfigError::TeacherWeight => write!(f, "teacher weight must be from 0 to 1"),
+            ConfigError::Temperature => write!(f, "temperature must be a finite number above 0"),
             ConfigError::RopeTheta => write!(f, "rope_theta must be a finite number above 1"),
             ConfigError::TooLarge {
                 training_bytes,
@@ -284,6 +290,22 @@ pub const MAX_AUTO_VOCAB_SIZE: usize = 32768;
 
 /// `RoPE` frequency base used unless a config says otherwise.
 pub const DEFAULT_ROPE_THETA: f32 = 10000.0;
+
+/// The distillation settings a trainer checks before it accepts a teacher:
+/// the weight on the teacher is a share, and the softening temperature is
+/// positive.
+///
+/// # Errors
+/// [`ConfigError::TeacherWeight`] or [`ConfigError::Temperature`].
+pub fn validate_distillation(alpha: f32, temperature: f32) -> Result<(), ConfigError> {
+    if !(0.0..=1.0).contains(&alpha) {
+        return Err(ConfigError::TeacherWeight);
+    }
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return Err(ConfigError::Temperature);
+    }
+    Ok(())
+}
 
 /// The depth-position-to-weight-group mapping for one forward, decode or
 /// backward call, from [`ModelConfig::layer_layout`].
@@ -762,6 +784,24 @@ mod tests {
         }
         assert_eq!(ModelConfig::default().sample_core_loops(&mut rng), None);
     }
+    #[test]
+    fn distillation_settings_are_a_share_and_a_positive_temperature() {
+        assert_eq!(validate_distillation(0.0, 1.0), Ok(()));
+        assert_eq!(validate_distillation(1.0, 0.5), Ok(()));
+        for alpha in [-0.1, 1.1, f32::NAN] {
+            assert_eq!(
+                validate_distillation(alpha, 1.0),
+                Err(ConfigError::TeacherWeight)
+            );
+        }
+        for temperature in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(
+                validate_distillation(0.5, temperature),
+                Err(ConfigError::Temperature)
+            );
+        }
+    }
+
     #[test]
     fn default_config_is_valid() {
         assert!(ModelConfig::default().validate().is_ok());
