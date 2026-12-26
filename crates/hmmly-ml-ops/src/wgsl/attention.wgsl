@@ -1,7 +1,9 @@
 // Causal attention of the rows [past + first, past + first + count) against
 // the caches, as `attention_step`: one pass with a running maximum, so that
-// no table of scores is kept. Query head h reads key head
-// h / (heads / kv_heads).
+// no table of scores is kept. Each row sees itself and the window - 1 rows
+// before it. Query head h reads key head h / (heads / kv_heads). With one row
+// and past one less than the cached keys, this is a decode step, in whatever
+// order a ring holds the keys, since all of them are in the window.
 struct Params {
     first: u32,
     count: u32,
@@ -9,6 +11,7 @@ struct Params {
     heads: u32,
     kv_heads: u32,
     head_dim: u32,
+    window: u32,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -33,7 +36,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var high = -3.0e38;
     var total = 0.0;
-    for (var s = 0u; s <= p.past + row; s++) {
+    let newest = p.past + row;
+    for (var s = newest + 1u - min(p.window, newest + 1u); s <= newest; s++) {
         let other = s * width + kv_head * p.head_dim;
         var score = 0.0;
         for (var d = 0u; d < p.head_dim; d++) {

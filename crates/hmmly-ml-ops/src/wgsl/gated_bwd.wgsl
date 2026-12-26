@@ -1,4 +1,4 @@
-// The gradients of out = silu(gate) * up at gate and up.
+// The gradients of out = gate_value(gate) * up at gate and up.
 struct Params {
     first: u32,
     count: u32,
@@ -15,9 +15,6 @@ struct Params {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.count) { return; }
     let i = p.first + id.x;
-    let x = gate[i];
-    // As in the forward kernel, the exponential must not overflow.
-    let s = 1.0 / (1.0 + exp(min(-x, 80.0)));
-    d_gate[i] = dy[i] * up[i] * (s + x * s * (1.0 - s));
-    d_up[i] = dy[i] * x * s;
+    d_gate[i] = dy[i] * up[i] * gate_slope(gate[i]);
+    d_up[i] = dy[i] * gate_value(gate[i]);
 }

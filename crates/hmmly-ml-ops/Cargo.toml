@@ -15,5 +15,10 @@ hmmly-random.workspace = true
 [lib]
 crate-type = ["rlib"]
 
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }
+pollster.workspace = true
+wgpu = { workspace = true, features = ["vulkan", "metal", "dx12"] }
+
 [lints]
 workspace = true

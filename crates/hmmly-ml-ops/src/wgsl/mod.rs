@@ -5,7 +5,7 @@
 //! the `first` parameter.
 //!
 //! [`MATMUL`]'s `w`, the gains of [`RMS_NORM`] and [`RMS_NORM_BWD`], what
-//! [`LOAD`] reads and what [`ADAMW`] updates are `array<u32>` in the format the
+//! [`LOAD`] and [`GATHER`] read and what [`ADAMW`] updates are `array<u32>` in the format the
 //! source is completed for by [`with_format`]. The arithmetic is `f32`.
 
 use crate::number::DType;
@@ -62,14 +62,20 @@ pub const RMS_NORM: &str = include_str!("rms_norm.wgsl");
 /// sine of each position and pair, `[positions, head_dim / 2, 2]`, as the
 /// caller computed them with [`crate::rope_apply_at`].
 pub const ROPE: &str = include_str!("rope.wgsl");
-/// Causal attention of the rows after `past` cached positions, one (head,
+/// Causal attention of the rows after `past` cached positions within a
+/// sliding window, one (head,
 /// row) to a thread, workgroup `(8, 4)`. Parameters: first row, rows, past,
-/// heads, key heads, head width (at most [`MAX_HEAD_DIM`]); then queries, key cache, value
-/// cache, output.
+/// heads, key heads, head width (at most [`MAX_HEAD_DIM`]), window (at least
+/// every position for none); then queries, key cache, value cache, output.
 pub const ATTENTION: &str = attention!("attention.wgsl");
 /// `out = silu(gate) * up`, workgroup 64. Parameters: first, count; then
 /// `gate`, `up`, `out`.
-pub const SWIGLU: &str = include_str!("swiglu.wgsl");
+pub const SWIGLU: &str = concat!(include_str!("swish.wgsl"), include_str!("gated.wgsl"));
+/// `out = gelu(gate) * up`, bound as [`SWIGLU`].
+pub const GEGLU: &str = concat!(include_str!("gelu.wgsl"), include_str!("gated.wgsl"));
+/// `out = relu(gate)^2`, workgroup 64. Parameters: first, count; then `gate`,
+/// `out`.
+pub const SQUARED_RELU: &str = include_str!("squared_relu.wgsl");
 /// `x += y`, workgroup 64. Parameters: first, count; then `x`, `y`.
 pub const ADD: &str = include_str!("add.wgsl");
 /// The gradient at the input of [`RMS_NORM`], and in `per_row` each row's
@@ -82,7 +88,25 @@ pub const RMS_NORM_BWD: &str = include_str!("rms_norm_bwd.wgsl");
 pub const SUM_ROWS: &str = include_str!("sum_rows.wgsl");
 /// The gradients of [`SWIGLU`] at `gate` and `up`, workgroup 64. Parameters:
 /// first, count; then `dy`, `gate`, `up`, `d_gate`, `d_up`.
-pub const SWIGLU_BWD: &str = include_str!("swiglu_bwd.wgsl");
+pub const SWIGLU_BWD: &str = concat!(include_str!("swish.wgsl"), include_str!("gated_bwd.wgsl"));
+/// The gradients of [`GEGLU`], bound as [`SWIGLU_BWD`].
+pub const GEGLU_BWD: &str = concat!(include_str!("gelu.wgsl"), include_str!("gated_bwd.wgsl"));
+/// The gradient of [`SQUARED_RELU`]. Parameters: first, count; then `dy`,
+/// `gate`, `d_gate`.
+pub const SQUARED_RELU_BWD: &str = include_str!("squared_relu_bwd.wgsl");
+/// As [`CROSS_ENTROPY`] for [`crate::distill_loss`]. Parameters: first row,
+/// rows, vocabulary, then as `f32` alpha and temperature; then `logits`, the
+/// teacher's logits, `targets`, `weights`, `d_logits`, `losses`.
+pub const DISTILL: &str = include_str!("distill.wgsl");
+/// An embedding's lookup, `out[row] = table[ids[row]]`, one element to a
+/// thread, workgroup 64. Parameters: first element, count, width; then the
+/// stored table, `ids` (`u32`), `out`.
+pub const GATHER: &str = include_str!("gather.wgsl");
+/// The gradient of [`GATHER`], added to the table's, one element to a thread,
+/// workgroup 64. Parameters: first element, count, width; then `dy`, the
+/// distinct ids, the offsets of each one's positions (one more than the ids),
+/// the positions, the table's gradient. All ids are `u32`.
+pub const SCATTER_ADD: &str = include_str!("scatter_add.wgsl");
 /// Each row's weighted cross entropy against its target and the gradient at
 /// its logits, one row to a thread, workgroup 64. Parameters: first row,
 /// rows, vocabulary; then `logits`, `targets` and `weights` (`f32`, one per
@@ -90,13 +114,14 @@ pub const SWIGLU_BWD: &str = include_str!("swiglu_bwd.wgsl");
 pub const CROSS_ENTROPY: &str = include_str!("cross_entropy.wgsl");
 /// The gradient at the queries of causal self-attention, one (head, row) to a
 /// thread, workgroup `(8, 4)`; each row's `(high, total, centre)` is left for
-/// [`ATTENTION_DKV`]. Parameters: first row, rows, heads, head width (at most
-/// [`MAX_HEAD_DIM`]); then queries, keys, values, the forward output, the gradient at it,
+/// [`ATTENTION_DKV`]. Parameters: first row, rows, heads, key heads, head
+/// width (at most [`MAX_HEAD_DIM`]), window; then queries, keys, values, the forward output, the gradient at it,
 /// `stats[rows, heads, 3]`, `dq`.
 pub const ATTENTION_DQ: &str = attention!("attention_dq.wgsl");
-/// The gradients at the keys and values, one (head, key row) to a thread,
+/// The gradients at the keys and values, one (key head, key row) to a thread,
 /// workgroup `(8, 4)`, after [`ATTENTION_DQ`] has run for every row.
-/// Parameters: first key row, count, rows, heads, head width; then queries,
+/// Parameters: first key row, count, rows, heads, key heads, head width,
+/// window; then queries,
 /// keys, values, the gradient at the output, `stats`, `dk`, `dv`.
 pub const ATTENTION_DKV: &str = attention!("attention_dkv.wgsl");
 /// One [`crate::AdamW`] step with the gradient times `clip` and the rounding of
