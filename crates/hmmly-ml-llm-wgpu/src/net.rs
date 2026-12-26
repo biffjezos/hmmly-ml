@@ -1,6 +1,7 @@
 //! The model on the device and its forward pass.
 
 use hmmly_ml_llm::config::ModelConfig;
+use hmmly_ml_llm::model::place::{self, ATTN_GAIN, GATE, MLP_GAIN, UP, WK, WO, WQ, WV};
 use hmmly_ml_llm::model::{ModelWeights, RMS_EPS};
 use hmmly_ml_ops::number::DType;
 use hmmly_ml_ops::{Activation, wgsl};
@@ -14,18 +15,6 @@ use crate::WgpuError;
 /// Dispatches sent to the device together.
 const DISPATCHES_PER_SUBMIT: usize = 32;
 
-/// The places of a layer's tensors among its own, in the file's order. The up
-/// projection is there only when the activation is gated; the down projection
-/// is always the last.
-pub(crate) const ATTN_GAIN: usize = 0;
-pub(crate) const WQ: usize = 1;
-pub(crate) const WK: usize = 2;
-pub(crate) const WV: usize = 3;
-pub(crate) const WO: usize = 4;
-pub(crate) const MLP_GAIN: usize = 5;
-pub(crate) const GATE: usize = 6;
-pub(crate) const UP: usize = 7;
-
 /// What a model's buffers and dispatches are sized by.
 #[derive(Clone, Copy)]
 pub(crate) struct Sizes {
@@ -35,6 +24,8 @@ pub(crate) struct Sizes {
     pub(crate) vocab: usize,
     pub(crate) heads: Heads,
     pub(crate) gated: bool,
+    /// The model's shape, for where its tensors are.
+    pub(crate) config: ModelConfig,
 }
 
 impl Sizes {
@@ -60,21 +51,8 @@ impl Sizes {
                 window: config.effective_window(),
             },
             gated: config.activation.is_gated(),
+            config: *config,
         })
-    }
-
-    /// Tensors of one layer.
-    pub(crate) fn per_layer(self) -> usize {
-        8 + usize::from(self.gated)
-    }
-
-    /// The index of a layer's tensor among the model's.
-    pub(crate) fn at(self, group: usize, which: usize) -> usize {
-        1 + group * self.per_layer() + which
-    }
-
-    pub(crate) fn down(self, group: usize) -> usize {
-        self.at(group, self.per_layer() - 1)
     }
 }
 
@@ -314,10 +292,30 @@ impl Net {
         let narrow = [rows, hidden, kv];
         let wide = rows * hidden;
 
-        self.norm(&acts.input, s.at(group, ATTN_GAIN), &acts.normed1, rows)?;
-        self.matmul(&acts.normed1, s.at(group, WQ), &acts.q, square)?;
-        self.matmul(&acts.normed1, s.at(group, WK), &acts.k, narrow)?;
-        self.matmul(&acts.normed1, s.at(group, WV), &acts.v, narrow)?;
+        self.norm(
+            &acts.input,
+            place::at(&s.config, group, ATTN_GAIN),
+            &acts.normed1,
+            rows,
+        )?;
+        self.matmul(
+            &acts.normed1,
+            place::at(&s.config, group, WQ),
+            &acts.q,
+            square,
+        )?;
+        self.matmul(
+            &acts.normed1,
+            place::at(&s.config, group, WK),
+            &acts.k,
+            narrow,
+        )?;
+        self.matmul(
+            &acts.normed1,
+            place::at(&s.config, group, WV),
+            &acts.v,
+            narrow,
+        )?;
         self.rotate(&acts.q, [rows, heads.heads], past, false)?;
         self.rotate(&acts.k, [rows, heads.kv_heads], past, false)?;
         let (keys, values, table) = match attend {
@@ -337,18 +335,38 @@ impl Net {
         let buffers = [&acts.q, keys, values, &acts.attended];
         self.gpu
             .attention(kernel, self.budget, buffers, table, [rows, past], heads)?;
-        self.matmul(&acts.attended, s.at(group, WO), &self.tmp, square)?;
+        self.matmul(
+            &acts.attended,
+            place::at(&s.config, group, WO),
+            &self.tmp,
+            square,
+        )?;
         self.gpu.copy(&acts.input, &acts.after, 0, wide)?;
         self.add(&acts.after, &self.tmp, wide)?;
 
-        self.norm(&acts.after, s.at(group, MLP_GAIN), &acts.normed2, rows)?;
+        self.norm(
+            &acts.after,
+            place::at(&s.config, group, MLP_GAIN),
+            &acts.normed2,
+            rows,
+        )?;
         let up = [rows, hidden, ffn];
-        self.matmul(&acts.normed2, s.at(group, GATE), &acts.gate, up)?;
+        self.matmul(
+            &acts.normed2,
+            place::at(&s.config, group, GATE),
+            &acts.gate,
+            up,
+        )?;
         if let Some(values) = &acts.up {
-            self.matmul(&acts.normed2, s.at(group, UP), values, up)?;
+            self.matmul(&acts.normed2, place::at(&s.config, group, UP), values, up)?;
         }
         self.activate(acts, rows * ffn)?;
-        self.matmul(&acts.act, s.down(group), &self.tmp, [rows, ffn, hidden])?;
+        self.matmul(
+            &acts.act,
+            place::down(&s.config, group),
+            &self.tmp,
+            [rows, ffn, hidden],
+        )?;
         self.gpu.copy(&acts.after, out, 0, wide)?;
         self.add(out, &self.tmp, wide)
     }
