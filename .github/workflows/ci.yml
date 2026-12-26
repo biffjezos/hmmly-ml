@@ -27,7 +27,7 @@ jobs:
       - run: cargo test --workspace --all-features --locked
       # The browser build of the model code and the wgpu device.
       - run: rustup target add wasm32-unknown-unknown
-      - run: cargo check -p hmmly-ml-audio-wgpu --target wasm32-unknown-unknown --locked
+      - run: cargo check -p hmmly-ml-audio-wgpu -p hmmly-ml-llm-wgpu --target wasm32-unknown-unknown --locked
       - run: cargo doc --workspace --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: "-D warnings"

@@ -91,7 +91,7 @@ fn within(held: usize, at: usize, len: usize) -> Result<(), ComputeError> {
 }
 
 /// Values a buffer holds in the format of the model, packed as
-/// [`wgsl::with_format`] reads them.
+/// [`wgsl::with_format`](hmmly_ml_ops::wgsl::with_format) reads them.
 #[derive(Clone)]
 pub struct Stored {
     /// The words that hold them.

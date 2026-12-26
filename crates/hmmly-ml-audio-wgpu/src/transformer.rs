@@ -12,8 +12,7 @@ use hmmly_ml_audio::generate::{Engine, GenerateError, chunk_positions};
 use hmmly_ml_audio::model::{Block, EPS, Frame, ROPE_THETA, interleave};
 use hmmly_ml_ops::wgsl;
 
-use crate::shape;
-use hmmly_ml_wgpu::{self as gpu, Gpu, Stored, Values, WORK_PER_DISPATCH, params, pieces};
+use hmmly_ml_wgpu::{self as gpu, Gpu, Heads, Stored, Values, WORK_PER_DISPATCH};
 
 pub(crate) struct Kernels {
     /// Products with rows of the pass.
