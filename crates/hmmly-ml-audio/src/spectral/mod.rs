@@ -15,14 +15,8 @@ use serde::{Deserialize, Serialize};
 
 /// The one sample rate, of the frames and of the audio made from them.
 pub const SAMPLE_RATE: u32 = 22_050;
-/// Most values in a frame.
-pub const MAX_BINS: usize = 2049;
-/// Most transitions a model keeps.
-pub const MAX_TRANSITIONS: usize = 8192;
-/// Most frames in one training batch.
-pub const MAX_FRAMES: usize = 50_000;
-/// Fewest and most frames generated at once.
-const GENERATED_FRAMES: (usize, usize) = (8, 110_000);
+/// Fewest frames generated at once.
+const GENERATED_FRAMES: usize = 8;
 /// Most frames a batch turns into transitions, roughly: a longer batch is
 /// sampled at a stride.
 const SAMPLED_PAIRS: usize = 4096;
@@ -67,14 +61,14 @@ pub trait Engine {
 pub enum SpectralError {
     /// The preprocessing is not one this model supports.
     #[error(
-        "unsupported preprocessing: 22050 Hz, a power-of-two FFT size from 256 to 4096 and a hop of a quarter of it are required"
+        "unsupported preprocessing: 22050 Hz, a power-of-two FFT size of at least 256 and a hop of a quarter of it are required"
     )]
     Preprocessing,
-    /// The bytes are not 2 to [`MAX_FRAMES`] whole frames of finite values.
-    #[error("not between 2 and 50000 whole frames of finite values")]
+    /// The bytes are not at least 2 whole frames of finite values.
+    #[error("not at least 2 whole frames of finite values")]
     Frames,
     /// A model cannot hold frames of this many values.
-    #[error("a frame has 2 to 2049 values")]
+    #[error("a frame has at least 2 values")]
     Bins,
     /// The model has learned as many frames as it can count.
     #[error("the model cannot count more training frames")]
@@ -88,8 +82,8 @@ pub enum SpectralError {
     /// The model's frames are too short to make audio from.
     #[error("the model's frames are too short to make audio from")]
     TooShort,
-    /// The audio could not be allocated.
-    #[error("not enough memory for the audio")]
+    /// What was asked for could not be allocated.
+    #[error("not enough memory")]
     Memory,
     /// The cancel flag was set.
     #[error("cancelled")]
@@ -116,7 +110,7 @@ impl Preprocessing {
     /// makes [`SAMPLE_RATE`] audio with a hop of a quarter window.
     pub fn bins(&self) -> Result<usize, SpectralError> {
         if self.sample_rate != SAMPLE_RATE
-            || !(256..=4096).contains(&self.fft_size)
+            || self.fft_size < 256
             || !self.fft_size.is_power_of_two()
             || self.hop_size != self.fft_size / 4
         {
@@ -137,8 +131,8 @@ impl Frames {
     /// Frames from little-endian `f32`, one frame after the other.
     ///
     /// # Errors
-    /// [`SpectralError`] for unsupported preprocessing or bytes that are not
-    /// 2 to [`MAX_FRAMES`] whole frames of finite values.
+    /// [`SpectralError`] for unsupported preprocessing, bytes that are not at
+    /// least 2 whole frames of finite values, or frames that cannot be held.
     pub fn from_le_bytes(
         bytes: &[u8],
         preprocessing: &Preprocessing,
@@ -146,13 +140,13 @@ impl Frames {
         let bins = preprocessing.bins()?;
         let (values, rest) = bytes.as_chunks::<4>();
         let count = values.len() / bins;
-        if !rest.is_empty()
-            || !values.len().is_multiple_of(bins)
-            || !(2..=MAX_FRAMES).contains(&count)
-        {
+        if !rest.is_empty() || !values.len().is_multiple_of(bins) || count < 2 {
             return Err(SpectralError::Frames);
         }
-        let values: Vec<f32> = values.iter().map(|v| f32::from_le_bytes(*v)).collect();
+        let mut floats =
+            hmmly_compute_cpu::reserve_f32(values.len()).map_err(|_| SpectralError::Memory)?;
+        floats.extend(values.iter().map(|v| f32::from_le_bytes(*v)));
+        let values = floats;
         if values.iter().any(|v| !v.is_finite()) {
             return Err(SpectralError::Frames);
         }
@@ -194,7 +188,7 @@ pub struct Model {
 pub struct Sampling {
     /// Frames between the first frames of two sampled pairs.
     pub stride: usize,
-    /// Transitions the batch adds; zero once the model is full.
+    /// Transitions the batch adds.
     pub pairs: usize,
 }
 
@@ -202,18 +196,19 @@ impl Model {
     /// A model that has learned nothing, of frames of `bins` values.
     ///
     /// # Errors
-    /// [`SpectralError::Id`] or [`SpectralError::Bins`].
+    /// [`SpectralError::Id`], [`SpectralError::Bins`] or
+    /// [`SpectralError::Memory`].
     pub fn new(model_id: &str, bins: usize) -> Result<Self, SpectralError> {
         if !crate::stream::valid_id(model_id) {
             return Err(SpectralError::Id);
         }
-        if !(2..=MAX_BINS).contains(&bins) {
+        if bins < 2 {
             return Err(SpectralError::Bins);
         }
         Ok(Self {
             id: model_id.to_owned(),
             version: 0,
-            mean: vec![0.0; bins],
+            mean: hmmly_compute_cpu::zeroed_f32(bins).map_err(|_| SpectralError::Memory)?,
             transitions: Vec::new(),
             frames_learned: 0,
         })
@@ -272,11 +267,13 @@ impl Model {
     /// to [`Model::learn`].
     ///
     /// # Errors
-    /// [`SpectralError::TooManyFrames`] past `i32::MAX` frames in all.
+    /// [`SpectralError::TooManyFrames`] past `i32::MAX` frames in all, and
+    /// [`SpectralError::Memory`].
     pub fn prepare(&mut self, frames: &Frames) -> Result<Sampling, SpectralError> {
         if self.bins() != frames.bins {
             self.version = 0;
-            self.mean = vec![0.0; frames.bins];
+            self.mean =
+                hmmly_compute_cpu::zeroed_f32(frames.bins).map_err(|_| SpectralError::Memory)?;
             self.transitions = Vec::new();
             self.frames_learned = 0;
         }
@@ -289,8 +286,7 @@ impl Model {
             return Err(SpectralError::TooManyFrames);
         }
         let stride = (count / SAMPLED_PAIRS).max(1);
-        let room = MAX_TRANSITIONS.saturating_sub(self.transitions.len() / self.bins());
-        let pairs = (count - 1).div_ceil(stride).min(room);
+        let pairs = (count - 1).div_ceil(stride);
         Ok(Sampling { stride, pairs })
     }
 
@@ -299,7 +295,8 @@ impl Model {
     ///
     /// # Errors
     /// [`SpectralError::Frames`] if a length is not the model's or a value is
-    /// not finite; the model is unchanged.
+    /// not finite, [`SpectralError::Memory`] if the model cannot grow; the
+    /// model is unchanged.
     pub fn learn(
         &mut self,
         count: usize,
@@ -309,11 +306,13 @@ impl Model {
         let bins = self.bins();
         if mean.len() != bins
             || !transitions.len().is_multiple_of(bins)
-            || self.transitions.len() + transitions.len() > MAX_TRANSITIONS * bins
             || mean.iter().chain(transitions).any(|v| !v.is_finite())
         {
             return Err(SpectralError::Frames);
         }
+        self.transitions
+            .try_reserve(transitions.len())
+            .map_err(|_| SpectralError::Memory)?;
         self.mean = mean;
         self.transitions.extend_from_slice(transitions);
         self.frames_learned += count;
@@ -326,7 +325,8 @@ impl Model {
     /// # Errors
     /// [`SpectralError::Untrained`] before any training;
     /// [`SpectralError::TooShort`] for a frame of fewer than three values,
-    /// which a file may state and no training here makes.
+    /// which a file may state and no training here makes;
+    /// [`SpectralError::Memory`] for a length that cannot be addressed.
     pub fn synthesis(&self, seconds: f32) -> Result<Synthesis, SpectralError> {
         if self.frames_learned == 0 {
             return Err(SpectralError::Untrained);
@@ -343,12 +343,16 @@ impl Model {
             reason = "saturates, and the result is clamped"
         )]
         let wanted = (seconds * SAMPLE_RATE as f32) as usize / hop;
-        let frames = wanted.clamp(GENERATED_FRAMES.0, GENERATED_FRAMES.1);
+        let frames = wanted.max(GENERATED_FRAMES);
+        let samples = frames.checked_mul(hop).and_then(|n| n.checked_add(nfft));
+        let (Some(samples), Some(_)) = (samples, frames.checked_mul(self.bins())) else {
+            return Err(SpectralError::Memory);
+        };
         Ok(Synthesis {
             frames,
             nfft,
             hop,
-            samples: frames * hop + nfft,
+            samples,
         })
     }
 }
@@ -414,23 +418,27 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_is_sampled_within_the_room_left() {
+    fn a_model_grows_with_every_batch() {
         let mut model = Model::new("m", 129).unwrap();
         let frames = Frames::from_le_bytes(&bytes(&[0.5; 129 * 10]), &preprocessing()).unwrap();
-        assert_eq!(
-            model.prepare(&frames),
-            Ok(Sampling {
-                stride: 1,
-                pairs: 9
-            })
-        );
-        model.transitions = vec![0.0; (MAX_TRANSITIONS - 4) * 129];
-        assert_eq!(model.prepare(&frames).unwrap().pairs, 4);
-        model.transitions = vec![0.0; MAX_TRANSITIONS * 129];
-        assert_eq!(model.prepare(&frames).unwrap().pairs, 0);
+        let sampled = Sampling {
+            stride: 1,
+            pairs: 9,
+        };
+        assert_eq!(model.prepare(&frames), Ok(sampled));
+        model.transitions = vec![0.0; 10_000 * 129];
+        assert_eq!(model.prepare(&frames), Ok(sampled));
         model.frames_learned = i32::MAX as usize - 9;
         assert_eq!(model.prepare(&frames), Err(SpectralError::TooManyFrames));
-        assert!(Model::new("m", 1).is_err() && Model::new("m", 2050).is_err());
+        assert!(Model::new("m", 1).is_err() && Model::new("m", 8193).is_ok());
         assert!(Model::new("../m", 129).is_err());
+    }
+
+    #[test]
+    fn what_cannot_be_held_is_an_error() {
+        assert_eq!(Model::new("m", usize::MAX), Err(SpectralError::Memory));
+        let mut model = Model::new("m", 129).unwrap();
+        model.frames_learned = 2;
+        assert_eq!(model.synthesis(f32::MAX), Err(SpectralError::Memory));
     }
 }

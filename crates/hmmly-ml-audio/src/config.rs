@@ -20,17 +20,6 @@ pub const FRAME_RATE: u32 = 150;
 /// Sample rate of the decoded stereo audio.
 pub const SAMPLE_RATE: u32 = 48_000;
 
-/// Most transformer layers.
-pub const MAX_LAYERS: usize = 48;
-/// Widest model.
-pub const MAX_HIDDEN_SIZE: usize = 4096;
-/// Most frames of context: two minutes.
-pub const MAX_CONTEXT_FRAMES: usize = 18_000;
-/// Most memory tokens.
-pub const MAX_MEMORY_TOKENS: usize = 4096;
-/// Most parameters: 520 MB of `f32` weights.
-pub const MAX_PARAMETERS: u64 = 130_000_000;
-
 /// The numeric type the weights are stored in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,8 +145,8 @@ pub enum ConfigError {
     /// A size is outside its range.
     #[error("{0} is out of range")]
     OutOfRange(&'static str),
-    /// The model has more than [`MAX_PARAMETERS`] parameters.
-    #[error("the model has too many parameters")]
+    /// The model's sizes do not fit the numbers they are counted in.
+    #[error("the model is too large to address")]
     TooLarge,
 }
 
@@ -195,7 +184,17 @@ impl GeneratorConfig {
     pub fn parameter_count(&self) -> Result<u64, ConfigError> {
         self.check_fixed_fields()?;
         self.check_sizes()?;
-        // Every factor is bounded above, so nothing here can overflow u64.
+        self.count().ok_or(ConfigError::TooLarge)
+    }
+
+    /// The number of parameters; `None` if it, the bytes of its weights or the
+    /// positions of a chunk overflow.
+    fn count(&self) -> Option<u64> {
+        // The history, the memory tokens, the start token and the new frames.
+        self.context_frames
+            .checked_mul(2)?
+            .checked_add(self.memory_tokens)?
+            .checked_add(1)?;
         let [d, f, layers, memory] = [
             self.hidden_size,
             self.feed_forward_size,
@@ -203,13 +202,15 @@ impl GeneratorConfig {
             self.memory_tokens,
         ]
         .map(|v| v as u64);
-        let tables = 2 * CODEBOOKS as u64 * CODEBOOK_SIZE as u64 * d;
-        let block = 4 * d * d + 3 * d * f + 2 * d;
-        let total = tables + (layers + 1) * block + memory * d;
-        if total > MAX_PARAMETERS {
-            return Err(ConfigError::TooLarge);
-        }
-        Ok(total)
+        let tables = (2 * CODEBOOKS as u64 * CODEBOOK_SIZE as u64).checked_mul(d)?;
+        let block = (d.checked_mul(d)?.checked_mul(4)?)
+            .checked_add(d.checked_mul(f)?.checked_mul(3)?)?
+            .checked_add(d.checked_mul(2)?)?;
+        let total = (layers.checked_add(1)?.checked_mul(block)?)
+            .checked_add(tables)?
+            .checked_add(memory.checked_mul(d)?)?;
+        total.checked_mul(4)?;
+        Some(total)
     }
 
     fn check_fixed_fields(&self) -> Result<(), ConfigError> {
@@ -239,11 +240,8 @@ impl GeneratorConfig {
                 Err(ConfigError::OutOfRange(field))
             }
         };
-        range((1..=MAX_LAYERS).contains(&self.layers), "layers")?;
-        range(
-            (2..=MAX_HIDDEN_SIZE).contains(&self.hidden_size),
-            "hidden_size",
-        )?;
+        range(self.layers >= 1, "layers")?;
+        range(self.hidden_size >= 2, "hidden_size")?;
         range(
             self.attention_heads != 0
                 && self.hidden_size.is_multiple_of(self.attention_heads)
@@ -251,21 +249,15 @@ impl GeneratorConfig {
             "attention_heads",
         )?;
         range(
-            (self.hidden_size..=self.hidden_size * 8).contains(&self.feed_forward_size),
+            self.feed_forward_size >= self.hidden_size,
             "feed_forward_size",
         )?;
-        range(
-            (1..=MAX_CONTEXT_FRAMES).contains(&self.context_frames),
-            "context_frames",
-        )?;
+        range(self.context_frames >= 1, "context_frames")?;
         range(
             (1..=self.context_frames).contains(&self.chunk_frames),
             "chunk_frames",
         )?;
-        range(
-            (1..=MAX_MEMORY_TOKENS).contains(&self.memory_tokens),
-            "memory_tokens",
-        )
+        range(self.memory_tokens >= 1, "memory_tokens")
     }
 }
 
@@ -337,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_preset_fits_the_parameter_limit() {
+    fn the_parameters_of_the_largest_preset() {
         // 8 tables of 1024 x 768, 13 blocks and a 256 x 768 memory bank.
         let block = 4 * 768 * 768 + 3 * 768 * 3072 + 2 * 768;
         let expected = 8 * 1024 * 768 + 13 * block + 256 * 768;
@@ -347,16 +339,13 @@ mod tests {
     #[test]
     fn sizes_out_of_range_and_foreign_codecs_are_refused() {
         type Change = fn(&mut GeneratorConfig);
-        let cases: [(Change, &str); 10] = [
-            (|c| c.layers = usize::MAX, "layers"),
-            (|c| c.hidden_size = usize::MAX, "hidden_size"),
+        let cases: [(Change, &str); 7] = [
+            (|c| c.layers = 0, "layers"),
             (|c| c.attention_heads = 0, "attention_heads"),
             (|c| c.attention_heads = 768, "attention_heads"),
-            (|c| c.feed_forward_size = usize::MAX, "feed_forward_size"),
-            (|c| c.context_frames = 18_001, "context_frames"),
+            (|c| c.feed_forward_size = 767, "feed_forward_size"),
             (|c| c.chunk_frames = 0, "chunk_frames"),
             (|c| c.chunk_frames = 4501, "chunk_frames"),
-            (|c| c.memory_tokens = 4097, "memory_tokens"),
             (|c| c.memory_tokens = 0, "memory_tokens"),
         ];
         for (change, field) in cases {
@@ -373,8 +362,26 @@ mod tests {
             config.parameter_count(),
             Err(ConfigError::Unsupported("codec_id"))
         );
+    }
+
+    #[test]
+    fn a_model_of_any_size_is_counted_until_the_numbers_run_out() {
+        type Change = fn(&mut GeneratorConfig);
         let mut config = base();
-        config.layers = 48;
-        assert_eq!(config.parameter_count(), Err(ConfigError::TooLarge));
+        config.layers = 500;
+        config.context_frames = 1_000_000;
+        config.memory_tokens = 100_000;
+        assert!(config.parameter_count().is_ok());
+        let cases: [Change; 4] = [
+            |c| c.layers = usize::MAX,
+            |c| c.context_frames = usize::MAX,
+            |c| c.memory_tokens = usize::MAX,
+            |c| c.feed_forward_size = usize::MAX,
+        ];
+        for change in cases {
+            let mut config = base();
+            change(&mut config);
+            assert_eq!(config.parameter_count(), Err(ConfigError::TooLarge));
+        }
     }
 }

@@ -13,8 +13,18 @@ use hmmly_ml_ops::number::size;
 pub fn training_bytes(config: &GeneratorConfig) -> Result<u64, ConfigError> {
     let (weights, tokens) = (weight_bytes(config)?, tokens(config));
     let (d, f) = (config.hidden_size as u64, config.feed_forward_size as u64);
-    let activations = tokens * (6 * d + 3 * f) * 4 * 2 + config.layers as u64 * tokens * d * 4;
-    Ok(weights * 4 + activations + attention_bytes(config) * 2 + 1_200_000_000)
+    let widest = d.saturating_mul(6).saturating_add(f.saturating_mul(3));
+    let activations = product(&[tokens, widest, 8]).saturating_add(product(&[
+        config.layers as u64,
+        tokens,
+        d,
+        4,
+    ]));
+    Ok(weights
+        .saturating_mul(4)
+        .saturating_add(activations)
+        .saturating_add(attention_bytes(config).saturating_mul(2))
+        .saturating_add(1_200_000_000))
 }
 
 /// The estimated GPU memory in bytes for generation, including the `EnCodec`
@@ -23,16 +33,21 @@ pub fn training_bytes(config: &GeneratorConfig) -> Result<u64, ConfigError> {
 /// # Errors
 /// If the configuration is refused.
 pub fn generation_bytes(config: &GeneratorConfig) -> Result<u64, ConfigError> {
-    let cache = config.layers as u64
-        * 2
-        * tokens(config)
-        * config.hidden_size as u64
-        * size(config.precision.dtype()) as u64;
-    Ok(weight_bytes(config)? + cache + attention_bytes(config) + 800_000_000)
+    let cache = product(&[
+        config.layers as u64,
+        2,
+        tokens(config),
+        config.hidden_size as u64,
+        size(config.precision.dtype()) as u64,
+    ]);
+    Ok(weight_bytes(config)?
+        .saturating_add(cache)
+        .saturating_add(attention_bytes(config))
+        .saturating_add(800_000_000))
 }
 
 fn weight_bytes(config: &GeneratorConfig) -> Result<u64, ConfigError> {
-    // `parameter_count` checks the bounds that keep these products small.
+    // `parameter_count` checks that the weights' bytes fit.
     Ok(config.parameter_count()? * size(config.precision.dtype()) as u64)
 }
 
@@ -42,7 +57,14 @@ fn tokens(config: &GeneratorConfig) -> u64 {
 
 /// Attention workspace for the worst case of a full score matrix.
 fn attention_bytes(config: &GeneratorConfig) -> u64 {
-    tokens(config).pow(2) * config.attention_heads as u64 * 4
+    let tokens = tokens(config);
+    product(&[tokens, tokens, config.attention_heads as u64, 4])
+}
+
+/// The product, or the largest number if it is more: such a model fits no
+/// card.
+fn product(factors: &[u64]) -> u64 {
+    factors.iter().fold(1, |all, &f| all.saturating_mul(f))
 }
 
 #[cfg(test)]

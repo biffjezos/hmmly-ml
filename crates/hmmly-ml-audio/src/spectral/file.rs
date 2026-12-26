@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-use super::{MAX_BINS, MAX_TRANSITIONS, Model};
+use super::Model;
 use crate::config::Precision;
 use crate::stream::{
     ArtifactError, Tensor, end, read_header_bytes, read_values, valid_id, write_header,
@@ -94,15 +94,24 @@ pub(crate) fn load_after_header(
     if !valid_id(&manifest.model_id) {
         return Err(ArtifactError::Manifest("model_id"));
     }
-    if !(2..=MAX_BINS).contains(&bins) {
+    if bins < 2 {
         return Err(ArtifactError::Manifest("bins"));
     }
     let rows = match header.transitions.shape[..] {
-        [rows, width] if width == bins as u64 && rows <= MAX_TRANSITIONS as u64 => rows,
+        [rows, width] if width == bins as u64 => rows,
         _ => return Err(ArtifactError::Manifest("shape")),
     };
-    let rows = usize::try_from(rows).map_err(|_| ArtifactError::Memory)?;
-    let mean_bytes = bins as u64 * 4;
+    // Both shapes are a file's word: the sizes they claim must be countable.
+    let values = usize::try_from(rows)
+        .ok()
+        .and_then(|rows| rows.checked_mul(bins))
+        .ok_or(ArtifactError::Memory)?;
+    let ends = (bins as u64).checked_mul(4).zip(
+        (values as u64)
+            .checked_add(bins as u64)
+            .and_then(|n| n.checked_mul(4)),
+    );
+    let (mean_bytes, end_byte) = ends.ok_or(ArtifactError::Memory)?;
     let fields = [
         (header.mean.shape == [bins as u64], "shape"),
         (
@@ -111,7 +120,7 @@ pub(crate) fn load_after_header(
         ),
         (header.mean.data_offsets == [0, mean_bytes], "data_offsets"),
         (
-            header.transitions.data_offsets == [mean_bytes, mean_bytes * (rows as u64 + 1)],
+            header.transitions.data_offsets == [mean_bytes, end_byte],
             "data_offsets",
         ),
     ];
@@ -120,7 +129,7 @@ pub(crate) fn load_after_header(
     }
     let dtype = Precision::Float32.dtype();
     let mean = read_values(&mut source, dtype, bins)?;
-    let transitions = read_values(&mut source, dtype, rows * bins)?;
+    let transitions = read_values(&mut source, dtype, values)?;
     end(&mut source)?;
     Ok(Model {
         id: manifest.model_id,

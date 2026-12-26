@@ -33,7 +33,12 @@ pub fn train(model: &mut Model, frames: &Frames) -> Result<(), SpectralError> {
             sum / total
         })
         .collect();
-    let mut transitions = vec![0.0; sampling.pairs * bins];
+    let length = sampling
+        .pairs
+        .checked_mul(bins)
+        .ok_or(SpectralError::Memory)?;
+    let mut transitions =
+        hmmly_compute_cpu::zeroed_f32(length).map_err(|_| SpectralError::Memory)?;
     for (pair, out) in transitions.chunks_exact_mut(bins).enumerate() {
         let first = pair * sampling.stride;
         if first + 1 >= count {
@@ -61,7 +66,7 @@ fn hash(mut x: u32) -> u32 {
 /// The generated magnitudes, `frames` frames one after the other.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "at most 110000 frames and 8192 transitions"
+    reason = "the seed wraps, and transitions beyond u32 do not fit in memory"
 )]
 fn spectra(
     model: &Model,
