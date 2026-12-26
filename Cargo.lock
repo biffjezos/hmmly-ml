@@ -432,6 +432,15 @@ version = "0.1.0"
 source = "git+https://github.com/biffjezos/hmmly-media?rev=8ddced3e99316275cd0769789a7a2df47f9dcf26#8ddced3e99316275cd0769789a7a2df47f9dcf26"
 
 [[package]]
+name = "hmmly-codec-tokens"
+version = "0.1.0"
+source = "git+https://github.com/biffjezos/hmmly-media?rev=8ddced3e99316275cd0769789a7a2df47f9dcf26#8ddced3e99316275cd0769789a7a2df47f9dcf26"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hmmly-compute"
 version = "0.1.0"
 dependencies = [
@@ -494,6 +503,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "hmmly-audio",
+ "hmmly-codec-tokens",
  "hmmly-compute",
  "hmmly-compute-cpu",
  "hmmly-ml-artifact",

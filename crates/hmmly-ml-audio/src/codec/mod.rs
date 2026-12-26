@@ -6,11 +6,13 @@
 //! per frame and channel. An application runs the CPU and the GPUs through
 //! [`SegmentEncoder`] and [`SegmentDecoder`]. [`SegmentDecoder::decode`] cuts a song into
 //! segments; `hmmly-audio` (`hmmly-media`) scales and joins them, overlapping
-//! by 1%.
+//! by 1%. [`Tokenization`] turns a whole recording into the token file it is
+//! trained from.
 
 mod encoder;
 mod net;
 mod ops;
+mod tokenize;
 mod weights;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +29,7 @@ pub use encoder::EncodecEncoder;
 pub use net::{DecoderNet, Down, EncoderNet, Ops, Residual, Up};
 use ops::Cpu;
 pub use ops::{Conv, ConvShape, Lstm, NORM_EPS, Norm, Signal, UpShape, Upsample};
+pub use tokenize::{INPUT_VERSION, Tokenization, TokenizeError};
 pub use weights::{WEIGHTS_BYTES, WEIGHTS_SHA256, WeightsError};
 
 /// Frames in a full segment: one second.
