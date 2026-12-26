@@ -10,10 +10,11 @@ use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_cuda::{Matmul, Step, Stored, shape::partial_sums};
 use hmmly_ml_llm::config::{LayerLayout, ModelConfig};
 use hmmly_ml_llm::gpu::check_training;
+use hmmly_ml_llm::gpu::{batch_means, step_factor};
 use hmmly_ml_llm::model::place::{self, ATTN_GAIN, GATE, MLP_GAIN, UP, WK, WO, WQ, WV};
 use hmmly_ml_llm::model::{ModelError, ModelWeights, RMS_EPS, check_vocabulary};
 use hmmly_ml_llm::train::{StepReport, TrainConfig, check_batch, depth_rng};
-use hmmly_ml_ops::{AdamW, PseudoRandom, bias_corrections_for, clip_factor};
+use hmmly_ml_ops::{AdamW, PseudoRandom, bias_corrections_for};
 
 use crate::CudaError;
 use crate::kernels::Kernels;
@@ -734,9 +735,8 @@ impl CudaTrainer {
         if !loss.is_finite() || !norm.is_finite() {
             return Err(ModelError::Diverged.into());
         }
-        #[expect(clippy::cast_precision_loss, reason = "windows in a batch")]
-        let mean = 1.0 / (inputs.len() / self.net.sizes.rows) as f32;
-        let factor = clip_factor(norm, train.grad_clip) * mean;
+        let windows = inputs.len() / self.net.sizes.rows;
+        let factor = step_factor(norm, train.grad_clip, windows);
         self.broken = true;
         self.update(lr, factor, settings.beta2, settings.weight_decay)?;
         self.broken = false;
@@ -875,7 +875,7 @@ impl CudaTrainer {
                 [rows, vocab, hidden],
             )?;
         }
-        let mut squares = 0.0f64;
+        let mut squares = Vec::new();
         for gradient in &self.grads {
             let count = partial_sums(gradient.len());
             let mut partial = self.sums.slice_mut(0..count);
@@ -885,16 +885,9 @@ impl CudaTrainer {
             let sums = stream
                 .clone_dtoh(&self.sums.slice(0..count))
                 .map_err(failed)?;
-            squares += sums.iter().map(|&v| f64::from(v)).sum::<f64>();
+            squares.extend(sums);
         }
-        #[expect(clippy::cast_precision_loss, reason = "windows in a batch")]
-        let mean = 1.0 / windows as f32;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a norm in the gradient's type"
-        )]
-        let norm = squares.sqrt() as f32;
-        Ok((loss * mean, norm * mean))
+        Ok(batch_means(loss, &squares, windows))
     }
 
     /// Updates the weights with the gradients times `factor`.

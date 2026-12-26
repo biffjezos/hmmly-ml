@@ -234,7 +234,7 @@ fn tensors(source: impl Read) -> Result<Tensors, WeightsError> {
         return Err(WeightsError::Hash);
     }
     let mut rest = file.as_slice();
-    let header = read_header_bytes(&mut rest)?;
+    let header = read_header_bytes(&mut rest).map_err(ArtifactError::from)?;
     let entries =
         serde_json::from_slice(&header).map_err(|e| ArtifactError::Header(e.to_string()))?;
     let data = rest.to_vec();

@@ -13,7 +13,9 @@ use hmmly_ml_audio::train::{
     Chunk, LossScale, TrainEngine, TrainError, batch_weights, check_chunk, counted,
     embedding_gradient, resumed, row_weights, targets, update_factor,
 };
-use hmmly_ml_ops::{ADAM_BETA2, ADAM_WEIGHT_DECAY, AdamW, bias_corrections, stored_second};
+use hmmly_ml_ops::{
+    ADAM_BETA2, ADAM_WEIGHT_DECAY, AdamW, bias_corrections, norm_of_squares, stored_second,
+};
 
 use crate::Matmul;
 use crate::forward::{BlockCache, BlockWeights, Sizes, Work, attend, feed_forward};
@@ -690,13 +692,7 @@ impl<'a, R: Real> Core<'a, R> {
             .squares(&self.gradient.as_view(), &mut self.sums.as_view_mut())
             .map_err(device)?;
         let sums = self.runtime.read(&self.sums.as_view()).map_err(device)?;
-        let squares: f64 = sums.iter().map(|&v| f64::from(v)).sum();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a norm in the gradient's type"
-        )]
-        let norm = squares.sqrt() as f32;
-        Ok(norm)
+        Ok(norm_of_squares(&sums))
     }
 
     /// Updates the weights with the gradient buffer times `factor`.

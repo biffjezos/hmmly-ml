@@ -20,7 +20,6 @@ struct Params {
 @group(0) @binding(2) var<storage, read> w: array<u32>;
 @group(0) @binding(3) var<storage, read_write> y: array<f32>;
 
-const TILE: u32 = 64u;
 const DEPTH: u32 = 16u;
 const PER: u32 = 8u;
 

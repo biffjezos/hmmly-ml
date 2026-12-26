@@ -2,6 +2,7 @@
 //! an app can ask before it offers the GPU.
 
 use hmmly_ml_ops::wgsl::MAX_HEAD_DIM;
+use hmmly_ml_ops::{clip_factor, norm_of_squares};
 
 use crate::config::ModelConfig;
 
@@ -44,9 +45,38 @@ pub fn supports_training(config: &ModelConfig) -> bool {
     check_training(config).is_ok()
 }
 
+/// A batch's mean loss and the norm of its mean gradient, from what a GPU
+/// trainer adds up over its `windows`: the losses and the partial sums of the
+/// summed gradient's squares.
+#[must_use]
+pub fn batch_means(loss_sum: f32, squares: &[f32], windows: usize) -> (f32, f32) {
+    let mean = per_window(windows);
+    (loss_sum * mean, norm_of_squares(squares) * mean)
+}
+
+/// What a GPU trainer multiplies the gradient summed over `windows` by: the
+/// mean, clipped so that its norm `norm` is at most `max_norm`.
+#[must_use]
+pub fn step_factor(norm: f32, max_norm: f32, windows: usize) -> f32 {
+    clip_factor(norm, max_norm) * per_window(windows)
+}
+
+#[expect(clippy::cast_precision_loss, reason = "windows in a batch")]
+fn per_window(windows: usize) -> f32 {
+    1.0 / windows as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_is_the_mean_of_its_windows() {
+        let (loss, norm) = batch_means(6.0, &[9.0, 27.0], 2);
+        assert!((loss - 3.0).abs() < 1e-6 && (norm - 3.0).abs() < 1e-6);
+        assert!((step_factor(norm, 1.5, 2) - 0.25).abs() < 1e-6);
+        assert!((step_factor(norm, 10.0, 2) - 0.5).abs() < 1e-6);
+    }
 
     #[test]
     fn per_layer_embeddings_write_but_do_not_train() {

@@ -1,10 +1,14 @@
-//! Model artifact envelope: header + opaque payload, with a content hash.
+//! Model artifact envelope: header + opaque payload, with a content hash; and
+//! the [`optimizer`] state every trainer saves, over bounded [`stream`]s.
 //!
 //! The payload is opaque; model plugins own its meaning. The envelope only
 //! guarantees identity (id, version, kind) and integrity (SHA-256).
 //!
 //! Wire format: `HMLA` | u32 LE format version | u32 LE header length |
 //! header JSON | payload.
+
+pub mod optimizer;
+pub mod stream;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

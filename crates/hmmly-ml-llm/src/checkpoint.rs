@@ -1,13 +1,12 @@
 //! A model in the artifact envelope of `hmmly-ml-artifact`: its shape, its
 //! tokenizer and its weights in one file, so that weights are never run with
-//! another vocabulary. The optimizer's state is a second artifact, tied to the
+//! another vocabulary. The optimizer's state is a second file, tied to the
 //! model it belongs to.
 //!
 //! The envelope hashes the payload, so everything read back is in the payload:
 //!
 //! ```text
-//! model      u32 LE n | n bytes of JSON | tokenizer (.tok) | weights
-//! optimizer  u32 LE n | n bytes of JSON | first moment | second moment
+//! model  u32 LE n | n bytes of JSON | tokenizer (.tok) | weights
 //! ```
 //!
 //! Every field is required and nothing unknown is accepted.
@@ -18,9 +17,9 @@ mod tests;
 mod wire;
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 
-use hmmly_compute_cpu::reserve_f32;
-use hmmly_ml_artifact::{ModelArtifact, content_hash};
+use hmmly_ml_artifact::{ModelArtifact, content_hash, optimizer};
 use hmmly_ml_ops::AdamW;
 use hmmly_ml_ops::number::{DType, decode, encode, size};
 use hmmly_tokenizer::Tokenizer;
@@ -32,8 +31,6 @@ use crate::model::ModelWeights;
 
 /// The artifact kind of a model.
 pub const MODEL_KIND: &str = "hmmly-llm";
-/// The artifact kind of an optimizer state.
-pub const OPTIMIZER_KIND: &str = "hmmly-llm-optimizer";
 
 /// Room left before a payload for the envelope, so that
 /// [`ModelArtifact::into_bytes`] does not copy it.
@@ -140,61 +137,42 @@ pub fn unpack_model(artifact: &ModelArtifact) -> Result<Checkpoint, CheckpointEr
     })
 }
 
-/// Packs the optimizer's state of `model`, in f32. It is twice the weights, so
-/// it is not part of the model's file.
+/// Writes the optimizer's state of `model`, in f32, as
+/// [`hmmly_ml_artifact::optimizer`] has it. It is twice the weights, so it is
+/// not part of the model's file.
 ///
 /// # Errors
-/// [`CheckpointError`] if the moments differ in length or the payload cannot
-/// be allocated.
-pub fn pack_optimizer(
-    id: &str,
-    version: u32,
+/// [`CheckpointError`] if the moments differ in length or writing fails.
+pub fn save_optimizer(
+    state: &AdamW,
     model: &ModelArtifact,
-    optimizer: &AdamW,
-) -> Result<ModelArtifact, CheckpointError> {
-    let count = optimizer.first.len();
-    if optimizer.second.len() != count {
+    sink: impl Write,
+) -> Result<(), CheckpointError> {
+    if state.second.len() != state.first.len() {
         return Err(CheckpointError::Length);
     }
-    let header = wire::optimizer_header(optimizer.step, count, &model.header().content_hash)?;
-    let values = count.checked_mul(2).ok_or(CheckpointError::Length)?;
-    let mut payload = payload(&header, &[], values, DType::F32)?;
-    for &value in optimizer.first.iter().chain(&optimizer.second) {
-        encode(DType::F32, value, &mut payload);
-    }
-    Ok(artifact(id, version, OPTIMIZER_KIND, payload))
+    Ok(optimizer::save(
+        state,
+        DType::F32,
+        &model.header().content_hash,
+        sink,
+    )?)
 }
 
 /// Reads the optimizer's state saved for `model`.
 ///
 /// # Errors
-/// [`CheckpointError`] for another kind of artifact, a state of another model,
-/// or moments of another size or not finite.
-pub fn unpack_optimizer(
-    artifact: &ModelArtifact,
-    model: &ModelArtifact,
-) -> Result<AdamW, CheckpointError> {
-    let (header, stored) = split(artifact, OPTIMIZER_KIND)?;
-    let header = wire::read_optimizer_header(header)?;
-    if header.model != content_hash(model.payload()) {
-        return Err(CheckpointError::OtherModel);
-    }
-    if header.parameters.checked_mul(8) != Some(stored.len()) {
-        return Err(CheckpointError::Length);
-    }
-    let (first, second) = stored.split_at(stored.len() / 2);
-    let moment = |bytes: &[u8]| -> Result<Vec<f32>, CheckpointError> {
-        let mut values = reserve_f32(header.parameters)?;
-        for value in bytes.chunks_exact(4) {
-            values.push(finite(decode(DType::F32, value))?);
-        }
-        Ok(values)
-    };
-    Ok(AdamW {
-        step: header.step,
-        first: moment(first)?,
-        second: moment(second)?,
-    })
+/// [`CheckpointError`] for a `model` that is not one, a state of another model,
+/// or moments of another size, damaged or not finite.
+pub fn load_optimizer(model: &ModelArtifact, source: impl Read) -> Result<AdamW, CheckpointError> {
+    let (header, _) = split(model, MODEL_KIND)?;
+    let count = ModelWeights::count(&wire::read_model_header(header)?.config)?;
+    Ok(optimizer::load(
+        &content_hash(model.payload()),
+        count,
+        DType::F32,
+        source,
+    )?)
 }
 
 /// The header and `between`, with room for `values` values after them.

@@ -72,3 +72,12 @@ jobs:
       # hmmly-ml-store-sqlite links bundled C (SQLite) and uses files; miri
       # cannot run either. Its logic is covered by its normal tests.
       - run: cargo +nightly-2026-12-01 miri test --workspace --exclude hmmly-ml-store-sqlite --all-features --locked
+  # The one check the branch's ruleset requires: every job above passed.
+  ci:
+    needs: [checks, msrv, deny, audit, miri]
+    if: ${{ always() }} # a skipped required check would count as passed
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: test "$FAILED" = false

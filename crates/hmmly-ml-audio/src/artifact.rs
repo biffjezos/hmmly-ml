@@ -5,6 +5,7 @@
 
 use std::io::{Read, Write};
 
+use hmmly_ml_ops::number::safetensors_name;
 use hmmly_ml_ops::number::{round, size};
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +77,7 @@ impl MusicTransformer {
     pub fn save(&self, mut sink: impl Write) -> Result<(), ArtifactError> {
         let count = self.weights.len();
         let precision = self.config.precision;
-        let (dtype, name) = (precision.dtype(), precision.tensor_name());
+        let (dtype, name) = (precision.dtype(), safetensors_name(precision.dtype()));
         let manifest = Manifest {
             format: "safetensors".to_owned(),
             format_version: FORMAT_VERSION,
@@ -256,7 +257,7 @@ pub fn inspect(mut source: impl Read) -> Result<ModelInfo, ArtifactError> {
     }
     let (manifest, count) = parse_manifest(&header)?;
     let dtype = manifest.config.precision.dtype();
-    read_payload(
+    read_payload::<ArtifactError>(
         &mut source,
         dtype,
         count,
@@ -296,7 +297,7 @@ pub fn rename(
     model_id.clone_into(&mut manifest.model_id);
     write_manifest(&mut sink, &manifest)?;
     let dtype = manifest.config.precision.dtype();
-    read_payload(
+    read_payload::<ArtifactError>(
         &mut source,
         dtype,
         count,
@@ -356,7 +357,7 @@ fn write_manifest(sink: &mut impl Write, manifest: &Manifest) -> Result<(), Arti
             "data_offsets": [0, manifest.payload_bytes],
         },
     });
-    write_header(sink, &header)
+    Ok(write_header(sink, &header)?)
 }
 
 /// Checks the manifest against itself, the configuration and the tensor
@@ -381,7 +382,7 @@ fn check(manifest: &Manifest, tensor: &Tensor) -> Result<usize, ArtifactError> {
         ),
         (manifest.tensor_name == TENSOR_NAME, "tensor_name"),
         (
-            manifest.tensor_dtype == precision.tensor_name(),
+            manifest.tensor_dtype == safetensors_name(precision.dtype()),
             "tensor_dtype",
         ),
         (manifest.tensor_shape == [count], "tensor_shape"),
@@ -393,7 +394,7 @@ fn check(manifest: &Manifest, tensor: &Tensor) -> Result<usize, ArtifactError> {
                 .is_none_or(|s| s.is_finite() && s > 0.0),
             "decode_scale",
         ),
-        (tensor.dtype == precision.tensor_name(), "dtype"),
+        (tensor.dtype == safetensors_name(precision.dtype()), "dtype"),
         (tensor.shape == [count], "shape"),
         (tensor.data_offsets == [0, bytes], "data_offsets"),
     ];
@@ -406,10 +407,7 @@ fn check(manifest: &Manifest, tensor: &Tensor) -> Result<usize, ArtifactError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::hex;
     use crate::test_support::smallest;
-    use hmmly_ml_ops::number::DType;
-    use sha2::{Digest, Sha256};
 
     /// The first bytes of fahrstuhlmusik's golden fixture: the header length
     /// and the header, without the 555648 bytes of weights.
@@ -564,32 +562,6 @@ mod tests {
         let huge = u64::MAX.to_le_bytes();
         assert!(matches!(load(&huge[..]), Err(ArtifactError::Header(_))));
         assert!(matches!(load(&[1, 2, 3][..]), Err(ArtifactError::Io(_))));
-    }
-
-    #[test]
-    fn weights_must_be_complete_finite_and_match_their_hash() {
-        let bytes: Vec<u8> = [1.0f32, -2.0]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let sha256 = hex(&Sha256::digest(&bytes));
-        assert_eq!(
-            read_weights(&mut &bytes[..], DType::F32, 2, &sha256).unwrap(),
-            [1.0, -2.0]
-        );
-        assert!(matches!(
-            read_weights(&mut &bytes[..7], DType::F32, 2, &sha256),
-            Err(ArtifactError::Io(_))
-        ));
-        assert!(matches!(
-            read_weights(&mut &bytes[..], DType::F32, 2, "0"),
-            Err(ArtifactError::Hash)
-        ));
-        let nan = f32::NAN.to_le_bytes();
-        assert!(matches!(
-            read_weights(&mut &nan[..], DType::F32, 1, ""),
-            Err(ArtifactError::NotFinite)
-        ));
     }
 
     #[test]

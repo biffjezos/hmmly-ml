@@ -7,12 +7,11 @@ use hmmly_compute::ComputeError;
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_llm::config::{LayerLayout, ModelConfig};
 use hmmly_ml_llm::gpu::check_training;
+use hmmly_ml_llm::gpu::{batch_means, step_factor};
 use hmmly_ml_llm::model::{ModelError, ModelWeights, check_vocabulary};
 use hmmly_ml_llm::train::{StepReport, Teacher, TrainConfig, check_batch, depth_rng};
 use hmmly_ml_ops::number::DType;
-use hmmly_ml_ops::{
-    ADAM_BETA1, ADAM_EPS, AdamW, PseudoRandom, bias_corrections_for, clip_factor, wgsl,
-};
+use hmmly_ml_ops::{ADAM_BETA1, ADAM_EPS, AdamW, PseudoRandom, bias_corrections_for, wgsl};
 use hmmly_ml_wgpu::{
     ELEMENTS_PER_DISPATCH, Gpu, STRETCH, Stored, Update, Values, padded, pieces, pipeline, shape,
     words,
@@ -332,9 +331,8 @@ impl WgpuTrainer {
         if !loss.is_finite() || !norm.is_finite() {
             return Err(ModelError::Diverged.into());
         }
-        #[expect(clippy::cast_precision_loss, reason = "windows in a batch")]
-        let mean = 1.0 / (inputs.len() / self.config.context_len) as f32;
-        let factor = clip_factor(norm, train.grad_clip) * mean;
+        let windows = inputs.len() / self.config.context_len;
+        let factor = step_factor(norm, train.grad_clip, windows);
         self.broken = true;
         gpu.guarded(WgpuError::Device, async {
             self.update(lr, factor, settings.beta2, settings.weight_decay)?;
@@ -511,15 +509,7 @@ impl WgpuTrainer {
         let losses = gpu.download(&losses).await?;
         let sums = gpu.download(&self.sums).await?;
         self.lap(&mut timer, |p| &mut p.readback).await?;
-        let squares: f64 = sums.iter().map(|&v| f64::from(v)).sum();
-        #[expect(clippy::cast_precision_loss, reason = "windows in a batch")]
-        let mean = 1.0 / windows as f32;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a norm in the gradient's type"
-        )]
-        let norm = squares.sqrt() as f32;
-        Ok((losses.iter().sum::<f32>() * mean, norm * mean))
+        Ok(batch_means(losses.iter().sum(), &sums, windows))
     }
 
     pub(crate) fn pass(&self) -> Pass<'_> {

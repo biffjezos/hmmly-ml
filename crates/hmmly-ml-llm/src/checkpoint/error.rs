@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use hmmly_ml_artifact::stream::StreamError;
 use hmmly_ml_ops::OpError;
 use hmmly_tokenizer::TokenizerError;
 
@@ -34,6 +35,8 @@ pub enum CheckpointError {
     OtherModel,
     /// Out of memory.
     Allocation,
+    /// The optimizer's state cannot be read or written, or is damaged.
+    Optimizer(StreamError),
     /// The model refuses the configuration or the weights.
     Model(ModelError),
     /// The tokenizer is not readable.
@@ -55,6 +58,7 @@ impl fmt::Display for CheckpointError {
             Self::NotFinite => write!(f, "a stored value is not finite"),
             Self::OtherModel => write!(f, "the optimizer's state belongs to another model"),
             Self::Allocation => write!(f, "out of memory"),
+            Self::Optimizer(error) => write!(f, "the optimizer's state: {error}"),
             Self::Model(error) => write!(f, "{error}"),
             Self::Tokenizer(error) => write!(f, "{error}"),
         }
@@ -78,5 +82,16 @@ impl From<TokenizerError> for CheckpointError {
 impl From<OpError> for CheckpointError {
     fn from(_: OpError) -> Self {
         Self::Allocation
+    }
+}
+
+impl From<StreamError> for CheckpointError {
+    fn from(error: StreamError) -> Self {
+        match error {
+            StreamError::OtherWeights => Self::OtherModel,
+            StreamError::NotFinite => Self::NotFinite,
+            StreamError::Memory => Self::Allocation,
+            error => Self::Optimizer(error),
+        }
     }
 }

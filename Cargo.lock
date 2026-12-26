@@ -481,6 +481,7 @@ version = "0.1.0"
 name = "hmmly-ml-artifact"
 version = "0.1.0"
 dependencies = [
+ "hmmly-ml-ops",
  "serde",
  "serde_json",
  "sha2",
@@ -495,6 +496,7 @@ dependencies = [
  "hmmly-audio",
  "hmmly-compute",
  "hmmly-compute-cpu",
+ "hmmly-ml-artifact",
  "hmmly-ml-ops",
  "pollster",
  "serde",
