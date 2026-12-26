@@ -12,8 +12,8 @@ mod bench;
 mod machine;
 
 pub use bench::{
-    BenchConfig, BenchError, BenchResult, Benchmark, MAX_ID_BYTES, MAX_ITERATIONS, MAX_SHAPE_DIMS,
-    Throughput, is_valid_id, median_ms,
+    BenchResult, MATCH_TOLERANCE, MAX_ID_BYTES, SWITCH_MARGIN, chosen_variant, is_valid_id,
+    mark_selected, median_ms, to_json,
 };
 pub use machine::{
     AdapterKind, BackendCaps, DeviceFeature, DeviceLimits, DeviceReport, HostInfo, MachineReport,

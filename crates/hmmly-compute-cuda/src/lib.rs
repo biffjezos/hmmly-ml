@@ -10,15 +10,9 @@
 //! A plugin may also list several candidate entry files for a class
 //! ([`KernelOption`]). Each option belongs to exactly one class: a newer
 //! class does not inherit an older class's options and gets its default
-//! entry. [`KernelSources::select`] picks one from stored benchmark results
-//! for one shape (lowest median among results that match the reference; a
-//! later-listed option must be more than 2% faster to replace an earlier
-//! one); [`KernelSources::chosen_option`] picks the one option to use across
-//! all measured shapes (the option that wins the most shapes; providers that
-//! are not kernel sources of the set, such as cuBLAS, are passed as
-//! `external` ids). With no usable
-//! result the default is used. [`CudaRuntime::compile_selected`] compiles
-//! the choice.
+//! entry. Which option runs is measured: benchmark results are
+//! [`hmmly_compute::BenchResult`]s and [`hmmly_compute::chosen_variant`] names
+//! one. [`CudaRuntime::compile_selected`] compiles it.
 //!
 //! Seeded from scriptonait's `hmmly-compute-cuda` (ee412d26). Differences:
 //! the device reports its data types (`dtypes`), and nothing here ever falls
@@ -40,7 +34,7 @@ use hmmly_compute::{ComputeBackend, ComputeDevice, ComputeError, DType, DeviceIn
 pub use class::{GpuClass, arch_option};
 pub use detect::detect;
 pub use launch::{Grid, launched};
-pub use source::{KernelOption, KernelSources, Selection, SourceFile, TIE_MARGIN};
+pub use source::{KernelOption, KernelSources, SourceFile};
 
 /// A plugin's kernels compiled for one device.
 pub struct CompiledKernels {
@@ -111,7 +105,7 @@ pub fn check_every_class(sources: &[KernelSources]) -> Result<(), ComputeError> 
     Ok(())
 }
 
-/// Compiles the chosen candidate (see [`KernelSources::select`]) of `class`
+/// Compiles the chosen candidate (see [`hmmly_compute::chosen_variant`]) of `class`
 /// for compute capability `major.minor`, or the class's default entry when
 /// `option` is `None`.
 ///
@@ -256,8 +250,8 @@ impl CudaRuntime {
     }
 
     /// Like [`Self::compile_kernels`], but compiles candidate `option` of
-    /// this device's class (see [`KernelSources::select`]); `None` is the
-    /// class's default entry.
+    /// this device's class (see [`hmmly_compute::chosen_variant`]); `None`
+    /// is the class's default entry.
     pub fn compile_selected(
         &self,
         sources: &KernelSources,

@@ -1,31 +1,29 @@
-//! The benchmark contract: how a kernel option is measured on a device.
+//! Benchmark results, in one shape for every backend.
 //!
-//! A benchmark runs **only on request**, never at startup. Its result is
-//! stored once per device and later used to pick a kernel option; the
-//! option names and kernels belong to the model plugin or backend crate,
-//! this crate only fixes the shape of the question and the answer.
+//! A benchmark runs **only on request**, never at startup. Its results are
+//! stored once per device and later used to pick a kernel option
+//! ([`mark_selected`], [`chosen_variant`]). The cases, the options and the
+//! kernels belong to the crate that measures them; this crate only fixes the
+//! answer. Nothing here is padded: a number that was not measured is absent.
 //!
-//! A result says which option was measured on which device, for which
-//! problem shape, how fast it was (median of the measured runs) and how far
-//! its output was from the CPU reference. Nothing here is padded: a number
-//! that was not measured is absent.
+//! Privacy: results describe the machine they were measured on. They leave it
+//! only to the server the user chose, and are never logged.
 //!
-//! Privacy: a [`BenchResult`] names the device it ran on, so it identifies a
-//! machine. It leaves the machine only to the server the user chose, and it
-//! is never logged.
+//! Taken over from scriptonait's `llm-core`.
 
-use serde::{Deserialize, Serialize};
-
-use crate::{ComputeDevice, ComputeError, DeviceInfo};
-
-/// The most runs one benchmark may measure.
-pub const MAX_ITERATIONS: u32 = 10_000;
-
-/// The most dimensions a problem shape may have.
-pub const MAX_SHAPE_DIMS: usize = 8;
+use std::fmt::Write as _;
 
 /// The most bytes an id (benchmark, kernel option or device class) may have.
 pub const MAX_ID_BYTES: usize = 64;
+
+/// Largest difference from the reference an option may show and still be
+/// chosen.
+pub const MATCH_TOLERANCE: f32 = 1e-2;
+
+/// A later-listed option replaces the current best only when it takes less
+/// than this share of its time, so a choice does not flip between runs on
+/// noise.
+pub const SWITCH_MARGIN: f64 = 0.98;
 
 /// Whether `id` is a well-formed id: 1 to [`MAX_ID_BYTES`] bytes, each a
 /// lower-case ASCII letter, a digit or `_`. This is the one definition for
@@ -38,167 +36,6 @@ pub fn is_valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-/// Why a [`BenchConfig`] or [`BenchResult`] was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BenchError {
-    /// The shape is empty, has too many dimensions or a zero dimension.
-    BadShape,
-    /// The iteration counts are zero or above [`MAX_ITERATIONS`].
-    BadIterations,
-    /// A number is not finite, or not positive where a positive number is
-    /// required (or negative where a non-negative one is).
-    BadNumber,
-    /// A benchmark id, option id or device class is not a well-formed id
-    /// (see [`is_valid_id`]).
-    BadId,
-}
-
-impl std::fmt::Display for BenchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::BadShape => write!(f, "bad problem shape"),
-            Self::BadIterations => write!(f, "bad iteration count"),
-            Self::BadNumber => write!(
-                f,
-                "a number is not finite, or not positive where a positive number is required"
-            ),
-            Self::BadId => write!(f, "an id is empty, too long or has a bad character"),
-        }
-    }
-}
-
-impl std::error::Error for BenchError {}
-
-impl From<BenchError> for ComputeError {
-    fn from(error: BenchError) -> Self {
-        Self::Unsupported(error.to_string())
-    }
-}
-
-fn valid_shape(shape: &[u64]) -> bool {
-    !shape.is_empty() && shape.len() <= MAX_SHAPE_DIMS && shape.iter().all(|&dim| dim > 0)
-}
-
-/// What to measure. The meaning of the shape dimensions belongs to the
-/// benchmark (for a matrix multiply, `[m, n, k]`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BenchConfig {
-    /// The kernel option to measure, by its id; `None` measures the
-    /// benchmark's default option.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub option: Option<String>,
-    /// The problem shape.
-    pub shape: Vec<u64>,
-    /// Runs before measuring, to warm caches and clocks.
-    pub warmup_iterations: u32,
-    /// Measured runs; the result reports their median.
-    pub measured_iterations: u32,
-}
-
-impl BenchConfig {
-    /// Checks the settings. Zero measured runs, a missing or zero shape,
-    /// more than [`MAX_ITERATIONS`] runs, or a malformed option id
-    /// are refused.
-    pub fn validate(&self) -> Result<(), BenchError> {
-        if self.option.as_deref().is_some_and(|id| !is_valid_id(id)) {
-            return Err(BenchError::BadId);
-        }
-        if !valid_shape(&self.shape) {
-            return Err(BenchError::BadShape);
-        }
-        if self.measured_iterations == 0
-            || self.measured_iterations > MAX_ITERATIONS
-            || self.warmup_iterations > MAX_ITERATIONS
-        {
-            return Err(BenchError::BadIterations);
-        }
-        Ok(())
-    }
-}
-
-/// How fast a run was, in the unit that fits the work.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Throughput {
-    /// Compute-bound work: billions of floating point operations per second.
-    Gflops(f64),
-    /// Memory-bound work: gigabytes moved per second.
-    GigabytesPerSecond(f64),
-}
-
-impl Throughput {
-    fn value(self) -> f64 {
-        match self {
-            Self::Gflops(value) | Self::GigabytesPerSecond(value) => value,
-        }
-    }
-}
-
-/// What one benchmark measured.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BenchResult {
-    /// The benchmark (its [`Benchmark::id`]).
-    pub benchmark: String,
-    /// The kernel option that was measured.
-    pub option: String,
-    /// The device it ran on.
-    pub device: DeviceInfo,
-    /// The device class, if the backend has one: the string
-    /// `GpuClass::name()` returns (for example `pascal`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gpu_class: Option<String>,
-    /// The problem shape that was run.
-    pub shape: Vec<u64>,
-    /// Median time of the measured runs, in milliseconds.
-    pub median_ms: f64,
-    /// Achieved throughput.
-    pub throughput: Throughput,
-    /// The largest absolute difference from the CPU reference output, or
-    /// `None` if parity was not checked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parity_error: Option<f64>,
-}
-
-impl BenchResult {
-    /// Checks a result before it is stored or used: a result read from
-    /// disk is not trusted. The ids (benchmark, option and, if present,
-    /// device class) must satisfy [`is_valid_id`],
-    /// the shape must be valid, the median and the throughput positive and
-    /// finite, and the parity error finite and not negative.
-    pub fn validate(&self) -> Result<(), BenchError> {
-        if !is_valid_id(&self.benchmark)
-            || !is_valid_id(&self.option)
-            || self.gpu_class.as_deref().is_some_and(|id| !is_valid_id(id))
-        {
-            return Err(BenchError::BadId);
-        }
-        if !valid_shape(&self.shape) {
-            return Err(BenchError::BadShape);
-        }
-        let positive = |value: f64| value.is_finite() && value > 0.0;
-        if !positive(self.median_ms) || !positive(self.throughput.value()) {
-            return Err(BenchError::BadNumber);
-        }
-        if let Some(error) = self.parity_error
-            && !(error.is_finite() && error >= 0.0)
-        {
-            return Err(BenchError::BadNumber);
-        }
-        Ok(())
-    }
-
-    /// Whether the output matched the CPU reference within `tolerance`.
-    /// A result whose parity was not checked, or that is not valid, never
-    /// qualifies: an option must not be chosen on unverified output.
-    #[must_use]
-    pub fn within(&self, tolerance: f64) -> bool {
-        self.validate().is_ok()
-            && tolerance.is_finite()
-            && tolerance >= 0.0
-            && self.parity_error.is_some_and(|error| error <= tolerance)
-    }
 }
 
 /// The median of `samples` (milliseconds), or `None` if there are none or
@@ -219,260 +56,231 @@ pub fn median_ms(samples: &[f64]) -> Option<f64> {
     })
 }
 
-/// A measurement of one kind of work (matrix multiply, attention, a memory
-/// copy) on a device. Implemented next to the kernels it measures; run on
-/// request only, never at startup.
-pub trait Benchmark: Send + Sync {
-    /// A stable id for this benchmark (for example `gemm_f32`).
-    fn id(&self) -> &str;
+/// One measured case.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchResult {
+    /// Where it ran: `cpu`, `cuda`, `webgpu`.
+    pub backend: String,
+    /// What was measured, such as `linear_fwd`.
+    pub id: String,
+    /// The kernel option measured, when the backend has several.
+    pub variant: Option<String>,
+    /// The problem's size in words, such as `128x256x256`.
+    pub shape: String,
+    /// The median time of the measured runs.
+    pub median_ms: f64,
+    /// Work per second, in `unit`.
+    pub rate: f64,
+    /// The unit of `rate`, such as `GFLOP/s`, `GB/s` or `Mrows/s`.
+    pub unit: String,
+    /// Largest difference from the reference, where one was checked.
+    pub max_error: Option<f32>,
+    /// Set by [`mark_selected`]: the option to prefer on this shape.
+    pub selected: bool,
+}
 
-    /// Runs the benchmark on `device`. Implementations validate `config`
-    /// first, measure `config.measured_iterations` runs after the warm-up,
-    /// check the output against the CPU reference and return a result that
-    /// passes [`BenchResult::validate`].
-    fn run(
-        &self,
-        device: &dyn ComputeDevice,
-        config: &BenchConfig,
-    ) -> Result<BenchResult, ComputeError>;
+impl BenchResult {
+    /// A result of `work`, counted in the unit's own measure (10⁹ operations
+    /// for `GFLOP/s`), that took `median_ms`. It has no option, is unchecked
+    /// and not selected.
+    #[must_use]
+    pub fn new(
+        backend: &str,
+        id: &str,
+        shape: String,
+        work: f64,
+        unit: &str,
+        median_ms: f64,
+    ) -> Self {
+        Self {
+            backend: backend.to_owned(),
+            id: id.to_owned(),
+            variant: None,
+            shape,
+            median_ms,
+            rate: work / (median_ms.max(1e-9) / 1000.0),
+            unit: unit.to_owned(),
+            max_error: None,
+            selected: false,
+        }
+    }
+}
+
+/// In each (backend, case, shape) group of options, marks the one to prefer:
+/// among those that matched the reference, the earliest listed, unless a later
+/// one is at least 2% faster than the best so far.
+pub fn mark_selected(results: &mut [BenchResult]) {
+    for result in results.iter_mut() {
+        result.selected = false;
+    }
+    let mut best: Vec<usize> = Vec::new();
+    for (index, result) in results.iter().enumerate() {
+        let matched = result.max_error.is_some_and(|e| e <= MATCH_TOLERANCE);
+        if result.variant.is_none() || !matched {
+            continue;
+        }
+        let group = |r: &BenchResult| {
+            r.backend == result.backend && r.id == result.id && r.shape == result.shape
+        };
+        match best.iter_mut().find(|at| group(&results[**at])) {
+            None => best.push(index),
+            Some(at) => {
+                if result.median_ms < results[*at].median_ms * SWITCH_MARGIN {
+                    *at = index;
+                }
+            }
+        }
+    }
+    for at in best {
+        results[at].selected = true;
+    }
+}
+
+/// The variant to run for `backend` and case `id`: the one selected on the
+/// most shapes, ties going to the lower total time. `None` when no option
+/// matched the reference.
+#[must_use]
+pub fn chosen_variant(results: &[BenchResult], backend: &str, id: &str) -> Option<String> {
+    let mut tally: Vec<(&str, usize, f64)> = Vec::new();
+    for result in results
+        .iter()
+        .filter(|r| r.backend == backend && r.id == id)
+    {
+        let Some(variant) = result.variant.as_deref() else {
+            continue;
+        };
+        match tally.iter_mut().find(|t| t.0 == variant) {
+            Some(t) => {
+                t.1 += usize::from(result.selected);
+                t.2 += result.median_ms;
+            }
+            None => tally.push((variant, usize::from(result.selected), result.median_ms)),
+        }
+    }
+    tally.retain(|t| t.1 > 0);
+    tally.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.total_cmp(&b.2)));
+    tally.first().map(|t| t.0.to_owned())
+}
+
+/// `text` as a JSON string.
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c < ' ' => {
+                // Writing to a `String` cannot fail.
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A number JSON can hold, or `null`.
+fn json_number<T: std::fmt::Display + Into<f64> + Copy>(value: T) -> String {
+    if value.into().is_finite() {
+        value.to_string()
+    } else {
+        "null".to_owned()
+    }
+}
+
+/// `results` as a JSON array, the form an app's page and server both read.
+#[must_use]
+pub fn to_json(results: &[BenchResult]) -> String {
+    let rows: Vec<String> = results
+        .iter()
+        .map(|r| {
+            let variant = r.variant.as_deref().map_or("null".to_owned(), json_string);
+            let error = r.max_error.map_or("null".to_owned(), json_number);
+            format!(
+                "{{\"backend\":{},\"id\":{},\"variant\":{variant},\"shape\":{},\"medianMs\":{},\"rate\":{},\"unit\":{},\"maxError\":{error},\"selected\":{}}}",
+                json_string(&r.backend),
+                json_string(&r.id),
+                json_string(&r.shape),
+                json_number(r.median_ms),
+                json_number(r.rate),
+                json_string(&r.unit),
+                r.selected
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
-    use crate::ComputeBackend;
 
-    fn info() -> DeviceInfo {
-        DeviceInfo {
-            backend: ComputeBackend::Cuda,
-            ordinal: 0,
-            name: "GTX 1080".to_owned(),
-            total_memory_bytes: Some(8_u64 << 30),
-        }
-    }
-
-    fn result() -> BenchResult {
+    fn result(variant: &str, shape: &str, ms: f64, error: f32) -> BenchResult {
         BenchResult {
-            benchmark: "gemm_f32".to_owned(),
-            option: "tile_64x64_4x4".to_owned(),
-            device: info(),
-            gpu_class: Some("pascal".to_owned()),
-            shape: vec![1024, 1024, 1024],
-            median_ms: 2.5,
-            throughput: Throughput::Gflops(859.0),
-            parity_error: Some(1e-5),
-        }
-    }
-
-    fn config() -> BenchConfig {
-        BenchConfig {
-            option: None,
-            shape: vec![256, 256, 256],
-            warmup_iterations: 3,
-            measured_iterations: 10,
+            variant: Some(variant.to_owned()),
+            max_error: Some(error),
+            ..BenchResult::new("cuda", "linear_fwd", shape.to_owned(), 1.0, "GFLOP/s", ms)
         }
     }
 
     #[test]
-    fn a_result_round_trips_and_leaves_unmeasured_values_out() {
-        let full = result();
-        let value = serde_json::to_value(&full).unwrap();
-        assert_eq!(value["throughput"], json!({"gflops": 859.0}));
-        let back: BenchResult = serde_json::from_value(value).unwrap();
-        assert_eq!(back, full);
-        let mut bare = result();
-        bare.gpu_class = None;
-        bare.parity_error = None;
-        let value = serde_json::to_value(&bare).unwrap();
-        assert!(value.get("gpu_class").is_none() && value.get("parity_error").is_none());
-        assert_eq!(serde_json::from_value::<BenchResult>(value).unwrap(), bare);
+    fn selection_prefers_the_earlier_option_within_two_percent_and_never_a_wrong_one() {
+        let mut rows = vec![
+            result("a", "s1", 10.0, 0.0),
+            result("b", "s1", 9.9, 0.0), // 1% faster: not enough to switch
+            result("c", "s1", 5.0, 0.5), // faster but wrong
+            result("a", "s2", 10.0, 0.0),
+            result("b", "s2", 9.0, 0.0), // 10% faster: switches
+        ];
+        mark_selected(&mut rows);
+        let picked: Vec<_> = rows
+            .iter()
+            .filter(|r| r.selected)
+            .map(|r| (r.variant.as_deref().unwrap(), r.shape.as_str()))
+            .collect();
+        assert_eq!(picked, [("a", "s1"), ("b", "s2")]);
+        // One shape each; the total time breaks the tie.
+        assert_eq!(
+            chosen_variant(&rows, "cuda", "linear_fwd").as_deref(),
+            Some("b")
+        );
+        assert_eq!(chosen_variant(&rows, "cuda", "attention_fwd"), None);
+        let mut nan = vec![result("a", "s", 1.0, f32::NAN)];
+        mark_selected(&mut nan);
+        assert!(!nan[0].selected, "a NaN error does not match");
     }
 
     #[test]
-    fn a_result_that_is_not_sane_is_refused() {
-        assert_eq!(result().validate(), Ok(()));
-        for (name, change) in [
-            (
-                "zero median",
-                Box::new(|r: &mut BenchResult| r.median_ms = 0.0) as Box<dyn Fn(&mut BenchResult)>,
-            ),
-            ("negative median", Box::new(|r| r.median_ms = -1.0)),
-            ("nan median", Box::new(|r| r.median_ms = f64::NAN)),
-            (
-                "inf throughput",
-                Box::new(|r| r.throughput = Throughput::Gflops(f64::INFINITY)),
-            ),
-            (
-                "zero throughput",
-                Box::new(|r| r.throughput = Throughput::GigabytesPerSecond(0.0)),
-            ),
-            ("negative parity", Box::new(|r| r.parity_error = Some(-1.0))),
-            ("nan parity", Box::new(|r| r.parity_error = Some(f64::NAN))),
-        ] {
-            let mut bad = result();
-            change(&mut bad);
-            assert_eq!(bad.validate(), Err(BenchError::BadNumber), "{name}");
-        }
-        for shape in [vec![], vec![4, 0], vec![1; MAX_SHAPE_DIMS + 1]] {
-            let mut bad = result();
-            bad.shape = shape;
-            assert_eq!(bad.validate(), Err(BenchError::BadShape));
-        }
+    fn json_escapes_text_and_says_null_for_what_it_cannot_hold() {
+        let mut row = result("a", "4 \"x\"\n", 2.0, f32::NAN);
+        row.variant = None;
+        assert_eq!(
+            to_json(&[row]),
+            "[{\"backend\":\"cuda\",\"id\":\"linear_fwd\",\"variant\":null,\
+             \"shape\":\"4 \\\"x\\\"\\u000a\",\"medianMs\":2,\"rate\":500,\"unit\":\"GFLOP/s\",\
+             \"maxError\":null,\"selected\":false}]"
+        );
+        assert_eq!(to_json(&[]), "[]");
     }
 
     #[test]
-    fn ids_read_from_disk_are_bounded() {
-        let long = "x".repeat(MAX_ID_BYTES + 1);
-        let at_limit = "x".repeat(MAX_ID_BYTES);
-        let mut ok = result();
-        ok.benchmark.clone_from(&at_limit);
-        ok.option.clone_from(&at_limit);
-        ok.gpu_class = Some(at_limit.clone());
-        assert_eq!(ok.validate(), Ok(()), "the limit itself is allowed");
-        for bad_id in [
-            String::new(),
-            long.clone(),
-            "Tile".to_owned(),
-            "tile-64".to_owned(),
-            "tile 64".to_owned(),
-            "caf\u{e9}".to_owned(),
-        ] {
-            let mut r = result();
-            r.benchmark.clone_from(&bad_id);
-            assert_eq!(r.validate(), Err(BenchError::BadId), "benchmark");
-            let mut r = result();
-            r.option.clone_from(&bad_id);
-            assert_eq!(r.validate(), Err(BenchError::BadId), "option");
-            let mut r = result();
-            r.gpu_class = Some(bad_id.clone());
-            assert_eq!(r.validate(), Err(BenchError::BadId), "gpu_class");
-            let mut c = config();
-            c.option = Some(bad_id);
-            assert_eq!(c.validate(), Err(BenchError::BadId), "config option");
-            assert!(!r.within(1.0), "a bad id never qualifies");
-        }
-        let mut c = config();
-        c.option = Some(at_limit);
-        assert_eq!(c.validate(), Ok(()));
-    }
-
-    #[test]
-    fn the_id_grammar_is_lower_case_ascii_digits_and_underscore() {
-        for good in ["a", "gemm_f32", "tile_64x64_4x4_bk8", "_", "0"] {
-            assert!(is_valid_id(good), "{good}");
-        }
-        for bad in [
-            "",
-            "A",
-            "a-b",
-            "a b",
-            "a.b",
-            "caf\u{e9}",
-            &"x".repeat(MAX_ID_BYTES + 1),
-        ] {
-            assert!(!is_valid_id(bad), "{bad}");
-        }
-        assert!(is_valid_id(&"x".repeat(MAX_ID_BYTES)));
-    }
-
-    #[test]
-    fn errors_convert_and_say_what_is_true() {
-        let error = ComputeError::from(BenchError::BadNumber);
-        assert!(matches!(&error, ComputeError::Unsupported(m) if m.contains("positive")));
-        assert!(matches!(
-            ComputeError::from(BenchError::BadId),
-            ComputeError::Unsupported(_)
-        ));
-    }
-
-    #[test]
-    fn an_option_is_only_chosen_on_verified_output() {
-        let mut r = result();
-        assert!(r.within(1e-4));
-        assert!(!r.within(1e-6), "error above the tolerance");
-        r.parity_error = None;
-        assert!(!r.within(1.0), "parity not checked never qualifies");
-        r.parity_error = Some(0.0);
-        assert!(r.within(0.0));
-        assert!(!r.within(f64::NAN) && !r.within(-1.0));
-        r.median_ms = 0.0;
-        assert!(!r.within(1.0), "an invalid result never qualifies");
-    }
-
-    #[test]
-    fn a_config_is_validated() {
-        assert_eq!(config().validate(), Ok(()));
-        let mut c = config();
-        c.measured_iterations = 0;
-        assert_eq!(c.validate(), Err(BenchError::BadIterations));
-        c.measured_iterations = MAX_ITERATIONS + 1;
-        assert_eq!(c.validate(), Err(BenchError::BadIterations));
-        c = config();
-        c.warmup_iterations = MAX_ITERATIONS + 1;
-        assert_eq!(c.validate(), Err(BenchError::BadIterations));
-        c = config();
-        c.warmup_iterations = 0;
-        assert_eq!(c.validate(), Ok(()), "no warm-up is allowed");
-        c.shape = vec![];
-        assert_eq!(c.validate(), Err(BenchError::BadShape));
-        c.shape = vec![8, 0];
-        assert_eq!(c.validate(), Err(BenchError::BadShape));
-    }
-
-    #[test]
-    fn the_median_is_exact_and_refuses_bad_samples() {
-        assert_eq!(median_ms(&[3.0]), Some(3.0));
-        assert_eq!(median_ms(&[5.0, 1.0, 3.0]), Some(3.0));
-        assert_eq!(median_ms(&[4.0, 1.0, 3.0, 2.0]), Some(2.5));
+    fn the_median_refuses_what_is_not_a_time() {
+        assert_eq!(median_ms(&[3.0, 1.0, 2.0]), Some(2.0));
+        assert_eq!(median_ms(&[4.0, 2.0]), Some(3.0));
         assert_eq!(median_ms(&[]), None);
         assert_eq!(median_ms(&[1.0, f64::NAN]), None);
-        assert_eq!(median_ms(&[1.0, -2.0]), None);
-        assert_eq!(median_ms(&[1.0, f64::INFINITY]), None);
-    }
-
-    struct Fixed;
-    struct NoDevice(DeviceInfo);
-
-    impl ComputeDevice for NoDevice {
-        fn info(&self) -> &DeviceInfo {
-            &self.0
-        }
-    }
-
-    impl Benchmark for Fixed {
-        fn id(&self) -> &'static str {
-            "fixed"
-        }
-
-        fn run(
-            &self,
-            device: &dyn ComputeDevice,
-            config: &BenchConfig,
-        ) -> Result<BenchResult, ComputeError> {
-            config.validate()?;
-            let mut out = result();
-            out.benchmark = self.id().to_owned();
-            out.device = device.info().clone();
-            out.shape.clone_from(&config.shape);
-            Ok(out)
-        }
+        assert_eq!(median_ms(&[-1.0]), None);
     }
 
     #[test]
-    fn a_benchmark_runs_through_the_trait_object() {
-        let benchmark: Box<dyn Benchmark> = Box::new(Fixed);
-        let device = NoDevice(info());
-        let out = benchmark.run(&device, &config()).unwrap();
-        assert_eq!(out.benchmark, "fixed");
-        assert_eq!(out.shape, [256, 256, 256]);
-        assert_eq!(out.validate(), Ok(()));
-        let mut bad = config();
-        bad.shape = vec![];
-        assert!(matches!(
-            benchmark.run(&device, &bad),
-            Err(ComputeError::Unsupported(_))
-        ));
+    fn ids_are_bounded() {
+        assert!(is_valid_id("tile_64x64_4x4"));
+        assert!(is_valid_id(&"x".repeat(MAX_ID_BYTES)));
+        assert!(!is_valid_id(&"x".repeat(MAX_ID_BYTES + 1)));
+        for bad in ["", "A", "a b", "a-b"] {
+            assert!(!is_valid_id(bad), "{bad}");
+        }
     }
 }
