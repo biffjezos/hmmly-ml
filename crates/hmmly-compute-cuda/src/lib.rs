@@ -92,7 +92,8 @@ pub fn compile_ptx_for(
     compile_text(text, entry, entry_class, (major, minor))
 }
 
-/// Compiles each of `sources` for every class. Needs only NVRTC, not a
+/// Compiles each of `sources` for every class, its default entry and every
+/// option. Needs only NVRTC, not a
 /// device: it is how a kernel crate checks its CUDA where there is no card.
 ///
 /// # Errors
@@ -101,6 +102,10 @@ pub fn check_every_class(sources: &[KernelSources]) -> Result<(), ComputeError> 
     for set in sources {
         for class in GpuClass::ALL {
             compile_ptx_for(set, class, class.base_capability())?;
+            for option in set.options_for(class) {
+                let id = Some(option.id);
+                compile_ptx_for_option(set, class, class.base_capability(), id)?;
+            }
         }
     }
     Ok(())
