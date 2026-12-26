@@ -5,7 +5,7 @@
 use std::sync::atomic::AtomicBool;
 
 use hmmly_audio::Planar;
-use hmmly_ml_ops::Rng;
+use hmmly_ml_ops::PseudoRandom;
 
 use crate::artifact::MusicTransformer;
 use crate::codec::{SAMPLES_PER_FRAME, SEGMENT_FRAMES};
@@ -134,7 +134,7 @@ pub fn model(
         precision,
     };
     let (d, f) = (case.hidden, case.ffn);
-    let mut rng = Rng::seed_from_u64(1);
+    let mut rng = PseudoRandom::seed_from_u64(1);
     let mut weights = Vec::new();
     let mut random = |weights: &mut Vec<f32>, len: usize| {
         let spread = 2.0 / u16::try_from(d).map_or(1.0, |d| f32::from(d).sqrt());
@@ -278,7 +278,7 @@ where
         fft_size: 256,
         hop_size: 64,
     };
-    let mut rng = Rng::seed_from_u64(7);
+    let mut rng = PseudoRandom::seed_from_u64(7);
     let bytes: Vec<u8> = (0..40 * preprocessing.bins()?)
         .flat_map(|_| rng.next_f32().to_le_bytes())
         .collect();

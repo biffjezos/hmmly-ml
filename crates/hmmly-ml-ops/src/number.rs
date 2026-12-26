@@ -4,7 +4,7 @@
 use half::{bf16, f16};
 pub use hmmly_compute::DType;
 
-use crate::Rng;
+use crate::PseudoRandom;
 
 /// The bytes of one value.
 #[must_use]
@@ -111,7 +111,7 @@ pub fn round_stochastic(dtype: DType, value: f32, unit: f32) -> f32 {
 #[must_use]
 pub fn unit(step: u64, array: u32, index: usize) -> f32 {
     let seed = (step << 32) ^ (u64::from(array) << 29) ^ index as u64;
-    Rng::seed_from_u64(seed).next_f32()
+    PseudoRandom::seed_from_u64(seed).next_f32()
 }
 
 #[cfg(test)]

@@ -4,8 +4,8 @@
 
 use hmmly_ml_ops::number::DType;
 use hmmly_ml_ops::{
-    Activation, AttentionGrad, AttentionShape, HeadLayout, Rng, attention_bwd, attention_fwd,
-    attention_step, cross_entropy, distill_loss, wgsl,
+    Activation, AttentionGrad, AttentionShape, HeadLayout, PseudoRandom, attention_bwd,
+    attention_fwd, attention_step, cross_entropy, distill_loss, wgsl,
 };
 use pollster::block_on;
 
@@ -135,7 +135,7 @@ impl Device {
 }
 
 fn values(seed: u64, len: usize) -> Vec<f32> {
-    let mut rng = Rng::seed_from_u64(seed);
+    let mut rng = PseudoRandom::seed_from_u64(seed);
     (0..len).map(|_| rng.next_gaussian() * 0.5).collect()
 }
 

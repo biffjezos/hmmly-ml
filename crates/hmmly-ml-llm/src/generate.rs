@@ -15,7 +15,7 @@ mod text;
 
 use std::sync::Arc;
 
-use hmmly_ml_ops::{Rng, SampleFilter, sample};
+use hmmly_ml_ops::{PseudoRandom, SampleFilter, sample};
 use hmmly_tokenizer::{EOS, Tokenizer};
 
 pub use decoder::{Advance, CpuDecoder, Decoder, prompt_window, restart_window};
@@ -81,7 +81,7 @@ impl Sampling {
         &self,
         logits: &[f32],
         recent: &[u32],
-        rng: &mut Rng,
+        rng: &mut PseudoRandom,
     ) -> Result<u32, GenerateError> {
         let penalty = self.repetition_penalty;
         if !(penalty.is_finite() && penalty > 0.0) {
@@ -151,7 +151,7 @@ pub struct Generation<'a, D> {
     decoder: D,
     tokenizer: &'a Tokenizer,
     sampling: Sampling,
-    rng: Rng,
+    rng: PseudoRandom,
     max_tokens: usize,
     guard: LengthGuard,
     tokens: Vec<u32>,
@@ -179,7 +179,7 @@ impl<'a, D: Decoder> Generation<'a, D> {
         sampling.filter.check()?;
         let guard = LengthGuard::new(limits.target_words);
         Ok(Self {
-            rng: Rng::seed_from_u64(sampling.seed),
+            rng: PseudoRandom::seed_from_u64(sampling.seed),
             max_tokens: limits.max_tokens.unwrap_or_else(|| guard.token_budget()),
             decoder,
             tokenizer,

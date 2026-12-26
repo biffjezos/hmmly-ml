@@ -8,7 +8,7 @@
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hmmly_ml_ops::{Rng, SampleFilter};
+use hmmly_ml_ops::{PseudoRandom, SampleFilter};
 
 use crate::artifact::MusicTransformer;
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, FRAME_RATE, GeneratorConfig};
@@ -192,7 +192,7 @@ async fn song(
     let config = engine.model().config().clone();
     let (d, memory) = (config.hidden_size, config.memory_tokens);
     let max_history = max_history(&config);
-    let mut rng = Rng::seed_from_u64(options.seed);
+    let mut rng = PseudoRandom::seed_from_u64(options.seed);
     let mut history: Vec<Frame> = Vec::new();
     let mut state: Option<Vec<f32>> = None;
 
@@ -238,7 +238,7 @@ fn sample(
     logits: &[f32],
     temperature: f32,
     top_k: usize,
-    rng: &mut Rng,
+    rng: &mut PseudoRandom,
 ) -> Result<u16, GenerateError> {
     // The model forbids no token, so minus infinity is a fault too.
     if logits.iter().any(|l| !l.is_finite()) {
@@ -366,7 +366,7 @@ mod tests {
     fn sampling_follows_the_seed_and_keeps_to_the_top_k() {
         let logits = [0.0, 3.0, 2.9, -1.0];
         let draw = |top_k, seed| {
-            let mut rng = Rng::seed_from_u64(seed);
+            let mut rng = PseudoRandom::seed_from_u64(seed);
             (0..32)
                 .map(|_| sample(&logits, 1.0, top_k, &mut rng).unwrap())
                 .collect::<Vec<_>>()
@@ -375,7 +375,7 @@ mod tests {
         assert_ne!(draw(0, 7), draw(0, 8));
         assert!(draw(2, 7).iter().all(|&id| id == 1 || id == 2));
         assert!(draw(1, 7).iter().all(|&id| id == 1));
-        let mut rng = Rng::seed_from_u64(0);
+        let mut rng = PseudoRandom::seed_from_u64(0);
         assert_eq!(
             sample(&[f32::NAN], 1.0, 0, &mut rng),
             Err(GenerateError::NotFinite)

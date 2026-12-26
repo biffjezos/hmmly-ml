@@ -13,7 +13,7 @@ use hmmly_ml_llm::gpu::check_training;
 use hmmly_ml_llm::model::place::{self, ATTN_GAIN, GATE, MLP_GAIN, UP, WK, WO, WQ, WV};
 use hmmly_ml_llm::model::{ModelError, ModelWeights, RMS_EPS, check_vocabulary};
 use hmmly_ml_llm::train::{StepReport, TrainConfig, check_batch, depth_rng};
-use hmmly_ml_ops::{AdamW, Rng, bias_corrections_for, clip_factor};
+use hmmly_ml_ops::{AdamW, PseudoRandom, bias_corrections_for, clip_factor};
 
 use crate::CudaError;
 use crate::kernels::Kernels;
@@ -614,7 +614,7 @@ pub struct CudaTrainer {
     sums: Buffer,
     /// Steps of the optimizer.
     updates: u64,
-    rng: Rng,
+    rng: PseudoRandom,
     step: u64,
     /// Set while the weights are updated, and left set if that failed.
     broken: bool,
