@@ -154,6 +154,20 @@ fn lengths(config: &ModelConfig) -> Result<Lengths, ModelError> {
     })
 }
 
+impl Lengths {
+    /// Values in a model with `layers` distinct sets of layer weights.
+    fn total(&self, layers: usize) -> Option<usize> {
+        let layer = self
+            .layer
+            .iter()
+            .try_fold(0_usize, |a, &b| a.checked_add(b))?;
+        layer
+            .checked_mul(layers)?
+            .checked_add(self.embed)?
+            .checked_add(self.hidden)
+    }
+}
+
 /// A model's weights; also the shape of its gradients.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelWeights {
@@ -169,6 +183,16 @@ pub struct ModelWeights {
 pub type Gradients = ModelWeights;
 
 impl ModelWeights {
+    /// Scalar values a model of this shape holds; allocates nothing.
+    ///
+    /// # Errors
+    /// An invalid configuration, or a count that does not fit.
+    pub fn count(config: &ModelConfig) -> Result<usize, ModelError> {
+        lengths(config)?
+            .total(config.unique_layer_count())
+            .ok_or(ModelError::Shape)
+    }
+
     /// All zeros, the start of a gradient sum.
     ///
     /// # Errors
