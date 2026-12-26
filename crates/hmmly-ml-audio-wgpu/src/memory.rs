@@ -10,10 +10,7 @@ use hmmly_ml_audio::generate::chunk_positions;
 use hmmly_ml_audio::layout::Ranges;
 
 use crate::train::fields;
-use hmmly_ml_wgpu::words_of;
-
-/// Elements one partial sum of squares covers.
-pub(crate) const STRETCH: usize = 4096;
+use hmmly_ml_wgpu::{STRETCH, words_of};
 
 /// The sizes the estimates are made of.
 struct Figures {

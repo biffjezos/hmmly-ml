@@ -499,22 +499,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// `x += y` over the first `len` values with the shared kernel `add`.
-    pub fn add(
-        &self,
-        add: &wgpu::ComputePipeline,
-        x: &Values,
-        y: &Values,
-        len: usize,
-    ) -> Result<(), ComputeError> {
-        for [first, count] in pieces(len, 1, ELEMENTS_PER_DISPATCH) {
-            let groups = shape::elementwise(&[x.len, y.len], [first, count])?;
-            let p = params(&[first, count], 0.0)?;
-            self.dispatch(add, &p, &[(1, x), (2, y)], groups);
-        }
-        Ok(())
-    }
-
     /// Runs `work` and turns a validation or memory error of the device into
     /// an error, instead of wgpu's panic.
     pub async fn guarded<T, E>(

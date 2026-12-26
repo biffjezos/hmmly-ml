@@ -94,18 +94,27 @@ pub fn attention(
     [q, keys, values, out]: [usize; 4],
     [first, count]: [usize; 2],
     past: usize,
-    [heads, head_dim]: [usize; 2],
+    [heads, kv_heads, head_dim]: [usize; 3],
 ) -> Result<[u32; 2], ComputeError> {
     let rows = end(first, count)?;
     let seen = end(past, rows)?;
+    heads_fit([heads, kv_heads, head_dim])?;
+    holds(q, &[rows, heads, head_dim])?;
+    holds(keys, &[seen, kv_heads, head_dim])?;
+    holds(values, &[seen, kv_heads, head_dim])?;
+    holds(out, &[rows, heads, head_dim])?;
+    two([heads, count])
+}
+
+/// Query heads share key heads evenly, none wider than the kernels hold.
+fn heads_fit([heads, kv_heads, head_dim]: [usize; 3]) -> Result<(), ComputeError> {
     if head_dim == 0 || head_dim > MAX_HEAD_DIM {
         return Err(refused("attention heads too wide"));
     }
-    holds(q, &[rows, heads, head_dim])?;
-    holds(keys, &[seen, heads, head_dim])?;
-    holds(values, &[seen, heads, head_dim])?;
-    holds(out, &[rows, heads, head_dim])?;
-    two([heads, count])
+    if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+        return Err(refused("query heads not a multiple of key heads"));
+    }
+    Ok(())
 }
 
 /// `dy`, `x`, `dx` and `per_row` are `[rows, dim]`, `gain` is `[dim]`.
@@ -135,40 +144,79 @@ pub fn cross_entropy(
     two([count, 1])
 }
 
-/// The query rows `[first, first + count)`: `q`, `keys`, `values`, `out`,
-/// `d_out` and `dq` are `[rows, heads, head_dim]`, `stats` is
-/// `[rows, heads, 3]`.
+/// The query rows `[first, first + count)`: `q`, `out`, `d_out` and `dq` are
+/// `[rows, heads, head_dim]`, the keys and values `[rows, kv_heads,
+/// head_dim]`, `stats` is `[rows, heads, 3]`.
 pub fn attention_dq(
     [q, keys, values, out, d_out, stats, dq]: [usize; 7],
     [first, count]: [usize; 2],
-    [heads, head_dim]: [usize; 2],
+    [heads, kv_heads, head_dim]: [usize; 3],
 ) -> Result<[u32; 2], ComputeError> {
     let rows = end(first, count)?;
+    attention(
+        [q, keys, values, out],
+        [first, count],
+        0,
+        [heads, kv_heads, head_dim],
+    )?;
     holds(d_out, &[rows, heads, head_dim])?;
     holds(dq, &[rows, heads, head_dim])?;
     holds(stats, &[rows, heads, 3])?;
-    attention([q, keys, values, out], [first, count], 0, [heads, head_dim])
+    two([heads.div_ceil(8), count.div_ceil(4)])
 }
 
-/// The key rows `[first, first + count)` of `rows`: every buffer but `stats`,
-/// `[rows, heads, 3]`, is `[rows, heads, head_dim]`.
+/// The key rows `[first, first + count)` of `rows`: `q` and `d_out` are
+/// `[rows, heads, head_dim]`, `keys`, `values`, `dk` and `dv`
+/// `[rows, kv_heads, head_dim]`, `stats` is `[rows, heads, 3]`.
 pub fn attention_dkv(
     [q, keys, values, d_out, stats, dk, dv]: [usize; 7],
     [first, count]: [usize; 2],
     rows: usize,
-    [heads, head_dim]: [usize; 2],
+    [heads, kv_heads, head_dim]: [usize; 3],
 ) -> Result<[u32; 2], ComputeError> {
     if end(first, count)? > rows {
         return Err(refused("key rows past the end"));
     }
-    if head_dim == 0 || head_dim > MAX_HEAD_DIM {
-        return Err(refused("attention heads too wide"));
-    }
-    for len in [q, keys, values, d_out, dk, dv] {
+    heads_fit([heads, kv_heads, head_dim])?;
+    for len in [q, d_out] {
         holds(len, &[rows, heads, head_dim])?;
     }
+    for len in [keys, values, dk, dv] {
+        holds(len, &[rows, kv_heads, head_dim])?;
+    }
     holds(stats, &[rows, heads, 3])?;
-    two([heads.div_ceil(8), count.div_ceil(4)])
+    two([kv_heads.div_ceil(8), count.div_ceil(4)])
+}
+
+/// The entries of one row of the table of attention weights.
+#[must_use]
+pub fn band(window: usize, rows: usize) -> usize {
+    window.min(rows)
+}
+
+/// The workgroups of the kernels that keep or read the table, `(heads, rows)`:
+/// `tables` are `[rows, heads, band]`, `wide` `[rows, heads, head_dim]` and
+/// `narrow` `[rows, kv_heads, head_dim]`.
+pub fn attention_cached(
+    [wide, narrow, tables]: [&[usize]; 3],
+    [first, count]: [usize; 2],
+    [rows, band]: [usize; 2],
+    [heads, kv_heads, head_dim]: [usize; 3],
+) -> Result<[u32; 2], ComputeError> {
+    if end(first, count)? > rows || band == 0 || band > rows {
+        return Err(refused("rows past the end"));
+    }
+    heads_fit([heads, kv_heads, head_dim])?;
+    for &len in wide {
+        holds(len, &[rows, heads, head_dim])?;
+    }
+    for &len in narrow {
+        holds(len, &[rows, kv_heads, head_dim])?;
+    }
+    for &len in tables {
+        holds(len, &[rows, heads, band])?;
+    }
+    two([heads, count])
 }
 
 /// The words `[first, first + count)` of a matrix of `len` values, `per_word`
@@ -244,9 +292,9 @@ mod tests {
         assert!(rms_norm([8, 3, 8], [0, 2], 4).is_err());
         assert!(rope([16, 20], [0, 2], [2, 4], 3).is_ok());
         assert!(rope([16, 19], [0, 2], [2, 4], 3).is_err());
-        assert!(attention([16, 32, 32, 16], [0, 2], 2, [2, 4]).is_ok());
-        assert!(attention([16, 31, 32, 16], [0, 2], 2, [2, 4]).is_err());
-        assert!(attention([600, 600, 600, 600], [0, 1], 0, [2, 300]).is_err());
+        assert!(attention([16, 32, 32, 16], [0, 2], 2, [2, 2, 4]).is_ok());
+        assert!(attention([16, 31, 32, 16], [0, 2], 2, [2, 2, 4]).is_err());
+        assert!(attention([600, 600, 600, 600], [0, 1], 0, [2, 2, 300]).is_err());
         assert!(elementwise(&[4, 4], [2, 2]).is_ok());
         assert!(elementwise(&[4, 3], [2, 2]).is_err());
     }
@@ -266,16 +314,16 @@ mod tests {
             assert!(cross_entropy(lens, [0, 2], 3).is_err());
         }
         let dq = [16, 16, 16, 16, 16, 12, 16];
-        assert!(attention_dq(dq, [0, 2], [2, 4]).is_ok());
-        assert!(attention_dkv(dq_to_dkv(dq), [0, 2], 2, [2, 4]).is_ok());
-        assert!(attention_dkv(dq_to_dkv(dq), [1, 2], 2, [2, 4]).is_err());
+        assert!(attention_dq(dq, [0, 2], [2, 2, 4]).is_ok());
+        assert!(attention_dkv(dq_to_dkv(dq), [0, 2], 2, [2, 2, 4]).is_ok());
+        assert!(attention_dkv(dq_to_dkv(dq), [1, 2], 2, [2, 2, 4]).is_err());
         for short in 0..7 {
             let mut lens = dq;
             lens[short] -= 1;
-            assert!(attention_dq(lens, [0, 2], [2, 4]).is_err());
+            assert!(attention_dq(lens, [0, 2], [2, 2, 4]).is_err());
             let mut lens = dq_to_dkv(dq);
             lens[short] -= 1;
-            assert!(attention_dkv(lens, [0, 2], 2, [2, 4]).is_err());
+            assert!(attention_dkv(lens, [0, 2], 2, [2, 2, 4]).is_err());
         }
     }
 

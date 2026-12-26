@@ -23,12 +23,11 @@ use hmmly_ml_ops::{
     wgsl,
 };
 
-use crate::memory::{STRETCH, training_bytes};
+use crate::memory::training_bytes;
 use crate::shape;
 use crate::transformer::{Cache, Pass, Sizes, Weights};
 use hmmly_ml_wgpu::{
-    self as gpu, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, padded, params, per_word, pieces,
-    words,
+    self as gpu, ELEMENTS_PER_DISPATCH, Gpu, STRETCH, Stored, Update, Values, padded, pieces, words,
 };
 
 struct Kernels {
@@ -419,28 +418,11 @@ impl Core {
 
     fn cross_entropy(&self, rows: usize) -> Result<(), ComputeError> {
         let h = &self.heads;
-        for [first, count] in pieces(rows, 3 * CODEBOOK_SIZE, ELEMENTS_PER_DISPATCH) {
-            let lens = [
-                h.logits.len,
-                h.targets.len,
-                h.weights.len,
-                h.d_logits.len,
-                h.losses.len,
-            ];
-            let groups = shape::cross_entropy(lens, [first, count], CODEBOOK_SIZE)?;
-            let p = padded(words(&[first, count, CODEBOOK_SIZE])?);
-            let storage = [
-                (1, &h.logits),
-                (2, &h.targets),
-                (3, &h.weights),
-                (4, &h.d_logits),
-                (5, &h.losses),
-            ];
-            self.pass
-                .gpu
-                .dispatch(&self.kernels.cross_entropy, &p, &storage, groups);
-        }
-        Ok(())
+        let buffers = [&h.logits, &h.targets, &h.weights, &h.d_logits, &h.losses];
+        let kernel = &self.kernels.cross_entropy;
+        self.pass
+            .gpu
+            .cross_entropy(kernel, buffers, [rows, CODEBOOK_SIZE])
     }
 
     /// The gradient `[out, ins]` of a layer's matrix: from the gradient
@@ -450,17 +432,12 @@ impl Core {
         dy: &Values,
         x: &Values,
         gradient: &Values,
-        [out, rows, ins]: [usize; 3],
+        sizes: [usize; 3],
     ) -> Result<(), ComputeError> {
         let pass = &self.pass;
-        pass.gpu.product(
-            &pass.kernels.matmul,
-            pass.budget,
-            [dy, gradient],
-            (x, x.len),
-            [out, rows, ins],
-            [true, true],
-        )
+        let buffers = [dy, x, gradient];
+        pass.gpu
+            .gradient_of(&pass.kernels.matmul, pass.budget, buffers, sizes)
     }
 
     /// The gradient `dx[rows, ins]` at a layer's input: `dy[rows, out]` times
@@ -470,17 +447,12 @@ impl Core {
         dy: &Values,
         w: &Stored,
         dx: &Values,
-        [rows, out, ins]: [usize; 3],
+        sizes: [usize; 3],
     ) -> Result<(), ComputeError> {
         let pass = &self.pass;
-        pass.gpu.product(
-            &pass.kernels.weighted,
-            pass.budget,
-            [dy, dx],
-            (&w.words, w.len),
-            [rows, out, ins],
-            [false, true],
-        )
+        let kernel = &pass.kernels.weighted;
+        pass.gpu
+            .input_gradient(kernel, pass.budget, dy, w, dx, sizes)
     }
 
     fn rms_norm_bwd(
@@ -490,58 +462,30 @@ impl Core {
         dx: &Values,
         rows: usize,
     ) -> Result<(), ComputeError> {
-        let (dy, per_row) = (&self.back.d_n, &self.back.term);
-        let dim = self.pass.sizes.hidden;
-        for [first, count] in pieces(rows, dim, ELEMENTS_PER_DISPATCH) {
-            let lens = [dy.len, x.len, gain.len, dx.len, per_row.len];
-            let groups = shape::rms_norm_bwd(lens, [first, count], dim)?;
-            let p = params(&[first, count, dim], EPS)?;
-            let storage = [(1, dy), (2, x), (3, &gain.words), (4, dx), (5, per_row)];
-            self.pass
-                .gpu
-                .dispatch(&self.kernels.rms_norm_bwd, &p, &storage, groups);
-        }
-        Ok(())
+        let buffers = [&self.back.d_n, x, dx, &self.back.term];
+        let sizes = [rows, self.pass.sizes.hidden];
+        let kernel = &self.kernels.rms_norm_bwd;
+        self.pass
+            .gpu
+            .rms_norm_bwd(kernel, buffers, gain, sizes, EPS)
     }
 
     /// The gain's gradient: the sum over rows of what
     /// [`Self::rms_norm_bwd`] left in `back.term`.
     fn gain_gradient(&self, gradient: &Values, rows: usize) -> Result<(), ComputeError> {
-        let (x, cols) = (&self.back.term, self.pass.sizes.hidden);
-        let needs: [(usize, &[usize]); 2] = [(x.len, &[rows, cols]), (gradient.len, &[cols])];
-        let groups = shape::grid(&needs, [cols, 1])?;
-        let p = padded(words(&[rows, cols])?);
-        let storage = [(1, x), (2, gradient)];
+        let sizes = [rows, self.pass.sizes.hidden];
+        let buffers = [&self.back.term, gradient];
         self.pass
             .gpu
-            .dispatch(&self.kernels.sum_rows, &p, &storage, groups);
-        Ok(())
+            .sum_rows(&self.kernels.sum_rows, buffers, sizes)
     }
 
     fn swiglu_bwd(&self, len: usize) -> Result<(), ComputeError> {
         let (b, s) = (&self.back, &self.pass.work);
-        for [first, count] in pieces(len, 1, ELEMENTS_PER_DISPATCH) {
-            let lens = [
-                b.d_gated.len,
-                s.gate.len,
-                s.up.len,
-                b.d_gate.len,
-                b.d_up.len,
-            ];
-            let groups = shape::elementwise(&lens, [first, count])?;
-            let p = padded(words(&[first, count])?);
-            let storage = [
-                (1, &b.d_gated),
-                (2, &s.gate),
-                (3, &s.up),
-                (4, &b.d_gate),
-                (5, &b.d_up),
-            ];
-            self.pass
-                .gpu
-                .dispatch(&self.kernels.swiglu_bwd, &p, &storage, groups);
-        }
-        Ok(())
+        let buffers = [&b.d_gated, &s.gate, &s.up, &b.d_gate, &b.d_up];
+        self.pass
+            .gpu
+            .elementwise(&self.kernels.swiglu_bwd, &buffers, len)
     }
 
     /// The gradients at the queries, keys and values from `back.d_attended`,
@@ -562,7 +506,7 @@ impl Core {
                 back.stats.len,
                 back.dq.len,
             ];
-            let groups = shape::attention_dq(lens, [first, count], [heads, head_dim])?;
+            let groups = shape::attention_dq(lens, [first, count], [heads, heads, head_dim])?;
             let p = padded(words(&[first, count, heads, heads, head_dim, rows])?);
             let storage = [
                 (1, q),
@@ -587,7 +531,8 @@ impl Core {
                 back.dk.len,
                 back.dv.len,
             ];
-            let groups = shape::attention_dkv(lens, [first, count], rows, [heads, head_dim])?;
+            let groups =
+                shape::attention_dkv(lens, [first, count], rows, [heads, heads, head_dim])?;
             let p = padded(words(&[first, count, rows, heads, heads, head_dim, rows])?);
             let storage = [
                 (1, q),
@@ -722,15 +667,8 @@ impl Core {
         let gpu = &self.pass.gpu;
         let mut offset = 0;
         for param in &self.params {
-            let len = param.g.len;
-            let blocks = len.div_ceil(STRETCH);
-            let needs: [(usize, &[usize]); 2] =
-                [(param.g.len, &[len]), (self.sums.len, &[offset + blocks])];
-            let groups = shape::grid(&needs, [blocks, 1])?;
-            let p = padded(words(&[blocks, STRETCH, len, offset])?);
-            let storage = [(1, &param.g), (2, &self.sums)];
-            gpu.dispatch(&self.kernels.squares, &p, &storage, groups);
-            offset += blocks;
+            let buffers = [&param.g, &self.sums];
+            offset += gpu.squares(&self.kernels.squares, buffers, offset)?;
         }
         let sums = gpu.download(&self.sums).await?;
         let squares: f64 = sums.iter().map(|&v| f64::from(v)).sum();
@@ -757,35 +695,23 @@ impl Core {
             ADAM_WEIGHT_DECAY,
         ];
         let gpu = &self.pass.gpu;
-        // The rounding's seed holds the low half of the step.
-        let low = usize::try_from(step & u64::from(u32::MAX)).unwrap_or_default();
         let hidden = self.pass.sizes.hidden;
         for param in &self.params {
-            let Param { w, g, m, v, .. } = param;
             let (rows, width) = if param.paired {
                 (&self.paired_rows, hidden)
             } else {
-                (&self.whole, g.len)
+                (&self.whole, param.g.len)
             };
-            for [first, count] in pieces(w.words.len, 1, ELEMENTS_PER_DISPATCH) {
-                let groups = shape::adamw(
-                    [w.words.len, m.words.len, v.words.len],
-                    [g.len, rows.len],
-                    [w.len, per_word(w.dtype), width],
-                    [first, count],
-                )?;
-                let mut p = words(&[first, count, param.range.start, width])?;
-                p.extend(floats.iter().flat_map(|f| f.to_le_bytes()));
-                p.extend(words(&[low, g.len])?);
-                let storage = [
-                    (1, &w.words),
-                    (2, g),
-                    (3, &m.words),
-                    (4, &v.words),
-                    (5, rows),
-                ];
-                gpu.dispatch(&self.kernels.adamw, &padded(p), &storage, groups);
-            }
+            let update = Update {
+                weights: &param.w,
+                gradient: &param.g,
+                first: &param.m,
+                second: &param.v,
+                rows,
+                width,
+                start: param.range.start,
+            };
+            gpu.adamw(&self.kernels.adamw, &update, floats, step)?;
         }
         self.optimizer.step = step;
         let embeddings = &self.params[0];
