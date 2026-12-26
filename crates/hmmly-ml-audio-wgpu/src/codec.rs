@@ -16,7 +16,8 @@ use hmmly_ml_ops::wgsl;
 
 use crate::shape;
 use hmmly_ml_wgpu::{
-    self as gpu, ELEMENTS_PER_DISPATCH, Gpu, Values, WORK_PER_DISPATCH, padded, pieces, words,
+    self as gpu, DISPATCHES_PER_SUBMIT, ELEMENTS_PER_DISPATCH, Gpu, Values, WORK_PER_DISPATCH,
+    padded, pieces, words,
 };
 
 /// Values one block of a sum adds.
@@ -110,6 +111,9 @@ fn times(a: usize, b: usize) -> Result<usize, ComputeError> {
 
 impl Device {
     fn new(gpu: Gpu) -> Self {
+        // A segment is hundreds of small dispatches; alone, each is a
+        // submission, which a browser pays for dearly.
+        gpu.set_batch(DISPATCHES_PER_SUBMIT);
         let source = include_str!("../kernels/encodec.wgsl");
         let own = |entry| gpu::pipeline(gpu.device(), source, entry);
         let shared = |source| gpu::pipeline(gpu.device(), source, "main");
