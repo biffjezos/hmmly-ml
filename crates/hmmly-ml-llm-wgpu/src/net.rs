@@ -344,14 +344,8 @@ impl Net {
                 (keys, values, None)
             }
         };
-        let kernel = if table.is_some() {
-            &self.kernels.attention_kept
-        } else {
-            &self.kernels.attention
-        };
         let buffers = [&acts.q, keys, values, &acts.attended];
-        self.gpu
-            .attention(kernel, self.budget, buffers, table, [rows, past], heads)?;
+        self.attend(buffers, table, [rows, past])?;
         self.matmul(
             &acts.attended,
             place::at(&s.config, group, WO),
@@ -386,6 +380,25 @@ impl Net {
         )?;
         self.gpu.copy(&acts.after, out, 0, wide)?;
         self.add(out, &self.tmp, wide)
+    }
+
+    /// The attention of `rows` queries from position `past` on over the keys
+    /// and values, keeping the weights in `table` where one is given.
+    pub(crate) fn attend(
+        &self,
+        buffers: [&Values; 4],
+        table: Option<&Values>,
+        [rows, past]: [usize; 2],
+    ) -> Result<(), WgpuError> {
+        let kernel = if table.is_some() {
+            &self.kernels.attention_kept
+        } else {
+            &self.kernels.attention
+        };
+        let heads = self.sizes.heads;
+        self.gpu
+            .attention(kernel, self.budget, buffers, table, [rows, past], heads)?;
+        Ok(())
     }
 
     /// The final norm of `x` into `normed` and the tied output head into

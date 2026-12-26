@@ -122,6 +122,8 @@ pub struct Gpu {
     queue: wgpu::Queue,
     batch: Arc<Mutex<Batch>>,
     made: Arc<AtomicU64>,
+    /// Dispatches encoded and command buffers submitted.
+    run: Arc<[AtomicU64; 2]>,
     /// Kept until the last clone is dropped.
     _guard: Option<Guard>,
 }
@@ -169,6 +171,7 @@ impl Gpu {
             queue,
             batch: Arc::new(Mutex::new(batch)),
             made: Arc::default(),
+            run: Arc::default(),
             _guard: guard,
         }
     }
@@ -195,6 +198,12 @@ impl Gpu {
         self.made.clone()
     }
 
+    /// The dispatches encoded and the command buffers submitted so far.
+    #[must_use]
+    pub fn counts(&self) -> [u64; 2] {
+        [0, 1].map(|at| self.run[at].load(Ordering::Relaxed))
+    }
+
     fn batch(&self) -> MutexGuard<'_, Batch> {
         self.batch.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -202,6 +211,7 @@ impl Gpu {
     fn submit(&self, batch: &mut Batch) {
         if let Some(encoder) = batch.encoder.take() {
             self.queue.submit([encoder.finish()]);
+            self.run[1].fetch_add(1, Ordering::Relaxed);
         }
         batch.dispatches = 0;
     }
@@ -405,6 +415,7 @@ impl Gpu {
             pass.dispatch_workgroups(x, y, 1);
         }
         batch.dispatches += 1;
+        self.run[0].fetch_add(1, Ordering::Relaxed);
         self.close(&mut batch);
     }
 
