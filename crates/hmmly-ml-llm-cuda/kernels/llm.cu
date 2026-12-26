@@ -102,9 +102,10 @@ extern "C" __global__ void squared_relu_bwd(const float* __restrict__ dy,
 // key's row is read as one contiguous run, and a dot product is finished with
 // a shuffle. No shared memory and no block barrier; only `__syncwarp`.
 #define WARP 32
-// The largest head dimension a lane's arrays hold is MAX_LANE_ELEMS * WARP,
-// 256; the host refuses a model past it.
-#define MAX_LANE_ELEMS 8
+// A lane's arrays hold MAX_LANE_ELEMS elements of a head, so a head is at most
+// MAX_LANE_ELEMS * WARP wide; anything past that would be left out silently.
+// `kernels.rs` defines it and asserts that every head
+// `hmmly_ml_llm::gpu` lets through fits.
 
 __device__ __forceinline__ float warp_sum(float value) {
     for (int offset = WARP / 2; offset > 0; offset >>= 1)

@@ -5,6 +5,7 @@ use std::ops::Range;
 use hmmly_compute::ComputeError;
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_llm::config::{LayerLayout, ModelConfig};
+use hmmly_ml_llm::gpu::check_training;
 use hmmly_ml_llm::model::{ModelError, ModelWeights, check_vocabulary};
 use hmmly_ml_llm::train::{StepReport, Teacher, TrainConfig, check_batch, depth_rng};
 use hmmly_ml_ops::number::DType;
@@ -144,6 +145,7 @@ impl WgpuTrainer {
         step: u64,
         seed: u64,
     ) -> Result<Self, WgpuError> {
+        check_training(&config).map_err(WgpuError::Unsupported)?;
         let rows = config.context_len;
         let net = Net::new(gpu, &config, weights, rows)?;
         let count = weights.param_count();
@@ -212,6 +214,7 @@ impl WgpuTrainer {
     /// As [`Teacher::check`], or a teacher the device cannot hold.
     pub async fn set_teacher(&mut self, teacher: &Teacher) -> Result<(), WgpuError> {
         teacher.check(&self.config)?;
+        check_training(&teacher.config).map_err(WgpuError::Unsupported)?;
         let gpu = self.net.gpu.clone();
         let rows = self.config.context_len;
         let student = gpu

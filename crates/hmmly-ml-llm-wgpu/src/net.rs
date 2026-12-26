@@ -1,6 +1,7 @@
 //! The model on the device and its forward pass.
 
 use hmmly_ml_llm::config::ModelConfig;
+use hmmly_ml_llm::gpu::check_decoding;
 use hmmly_ml_llm::model::place::{self, ATTN_GAIN, GATE, MLP_GAIN, UP, WK, WO, WQ, WV};
 use hmmly_ml_llm::model::{ModelWeights, RMS_EPS};
 use hmmly_ml_ops::number::DType;
@@ -33,12 +34,7 @@ impl Sizes {
         config
             .validate()
             .map_err(hmmly_ml_llm::model::ModelError::from)?;
-        if config.use_ple {
-            return Err(WgpuError::Unsupported("per-layer embeddings"));
-        }
-        if config.head_dim() > wgsl::MAX_HEAD_DIM || !config.head_dim().is_multiple_of(2) {
-            return Err(WgpuError::Unsupported("this width of attention head"));
-        }
+        check_decoding(config).map_err(WgpuError::Unsupported)?;
         Ok(Self {
             hidden: config.hidden_dim,
             kv: config.kv_dim(),
@@ -232,7 +228,28 @@ impl Net {
 
     /// The embeddings of the `rows` ids in `ids`.
     pub(crate) fn embed(&self, ids: &Values, out: &Values, rows: usize) -> Result<(), WgpuError> {
-        let table = &self.weights[0];
+        self.gather(0, ids, out, rows)
+    }
+
+    /// Adds the layer's own embedding of the one id in `ids` to `x`, if the
+    /// model has them.
+    pub(crate) fn add_ple(&self, group: usize, ids: &Values, x: &Values) -> Result<(), WgpuError> {
+        let Some(table) = place::ple(&self.sizes.config, group) else {
+            return Ok(());
+        };
+        self.gather(table, ids, &self.tmp, 1)?;
+        self.add(x, &self.tmp, self.sizes.hidden)
+    }
+
+    /// The rows of the table at `index` that the `rows` ids name.
+    fn gather(
+        &self,
+        index: usize,
+        ids: &Values,
+        out: &Values,
+        rows: usize,
+    ) -> Result<(), WgpuError> {
+        let table = &self.weights[index];
         let width = self.sizes.hidden;
         for [first, count] in pieces(rows * width, 1, ELEMENTS_PER_DISPATCH) {
             let needs: [(usize, &[usize]); 3] = [

@@ -34,6 +34,8 @@ macro_rules! max_head_dim {
 }
 
 /// The widest head the attention kernels hold.
+/// The CUDA kernels of `hmmly-ml-llm-cuda` must hold it too, which that crate
+/// asserts when it compiles.
 pub const MAX_HEAD_DIM: usize = max_head_dim!();
 
 /// The source of an attention kernel with [`MAX_HEAD_DIM`] declared.

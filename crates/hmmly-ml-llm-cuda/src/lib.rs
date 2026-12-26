@@ -11,5 +11,4 @@ mod train;
 
 pub use error::CudaError;
 pub use hmmly_ml_cuda::{Matmul, variants_for};
-pub use shape::MAX_HEAD_DIM;
 pub use train::{CudaTrainer, Options};

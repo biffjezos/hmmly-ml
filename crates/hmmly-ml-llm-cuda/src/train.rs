@@ -9,6 +9,7 @@ use hmmly_compute::ComputeError;
 use hmmly_compute_cuda::CudaRuntime;
 use hmmly_ml_cuda::{Matmul, Step, Stored, shape::partial_sums};
 use hmmly_ml_llm::config::{LayerLayout, ModelConfig};
+use hmmly_ml_llm::gpu::check_training;
 use hmmly_ml_llm::model::place::{self, ATTN_GAIN, GATE, MLP_GAIN, UP, WK, WO, WQ, WV};
 use hmmly_ml_llm::model::{ModelError, ModelWeights, RMS_EPS, check_vocabulary};
 use hmmly_ml_llm::train::{StepReport, TrainConfig, check_batch, depth_rng};
@@ -16,7 +17,7 @@ use hmmly_ml_ops::{AdamW, Rng, bias_corrections_for, clip_factor};
 
 use crate::CudaError;
 use crate::kernels::Kernels;
-use crate::shape::{Attention, MAX_HEAD_DIM};
+use crate::shape::Attention;
 
 type Buffer = CudaSlice<f32>;
 
@@ -70,13 +71,8 @@ impl Sizes {
         config
             .validate()
             .map_err(hmmly_ml_llm::model::ModelError::from)?;
-        if config.use_ple {
-            return Err(CudaError::Unsupported("per-layer embeddings"));
-        }
+        check_training(config).map_err(CudaError::Unsupported)?;
         let head_dim = config.head_dim();
-        if head_dim > MAX_HEAD_DIM || !head_dim.is_multiple_of(2) {
-            return Err(CudaError::Unsupported("this width of attention head"));
-        }
         let rows = config.context_len;
         Ok(Self {
             rows,

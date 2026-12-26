@@ -5,11 +5,12 @@
 use hmmly_compute_cuda::Grid;
 use hmmly_ml_cuda::shape::{BadShape, holds, int, per_element};
 
-/// The widest attention head the kernels hold per lane.
-pub const MAX_HEAD_DIM: usize = 256;
+// The widest attention head the kernels hold per lane, the same for every
+// GPU: `hmmly_ml_llm::gpu` refuses a model past it.
+use hmmly_ml_ops::wgsl::MAX_HEAD_DIM;
 
 /// Lanes of a warp.
-const WARP: usize = 32;
+pub(crate) const WARP: usize = 32;
 
 /// Threads of an attention block. Each warp works alone, so a smaller block
 /// only finishes its slowest warp sooner.

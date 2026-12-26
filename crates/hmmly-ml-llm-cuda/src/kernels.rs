@@ -1,6 +1,7 @@
 //! The language model's own kernels, beside the shared ones of
 //! `hmmly-ml-cuda`, and the one place that launches them.
 
+use hmmly_ml_ops::wgsl::MAX_HEAD_DIM;
 use std::ops::Deref;
 
 use cudarc::driver::{CudaFunction, CudaSlice, LaunchArgs, PushKernelArg};
@@ -9,14 +10,31 @@ use hmmly_compute_cuda::{CudaRuntime, GpuClass, Grid, KernelSources, SourceFile,
 use hmmly_ml_cuda::{Cublas, Kernels as Shared, Matmul, refused};
 use hmmly_ml_ops::Activation;
 
-use crate::shape::{self, Attention};
+use crate::shape::{self, Attention, WARP};
+
+/// Elements of a head each lane of an attention kernel holds, the
+/// `MAX_LANE_ELEMS` of `llm.cu`.
+macro_rules! max_lane_elems {
+    () => {
+        8
+    };
+}
+
+/// The kernels drop whatever of a head is past what their lanes hold, so no
+/// head that `hmmly_ml_llm::gpu` lets through may be.
+const _: () = assert!(MAX_HEAD_DIM <= max_lane_elems!() * WARP);
 
 const SOURCES: KernelSources = KernelSources {
     entries: &[(
         GpuClass::Pascal,
         SourceFile {
             name: "llm.cu",
-            text: include_str!("../kernels/llm.cu"),
+            text: concat!(
+                "#define MAX_LANE_ELEMS ",
+                max_lane_elems!(),
+                "\n",
+                include_str!("../kernels/llm.cu")
+            ),
         },
     )],
     options: &[],
