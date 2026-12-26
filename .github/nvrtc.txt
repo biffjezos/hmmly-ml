@@ -1,0 +1,3 @@
+# NVIDIA's runtime compiler, used by CI only (NVIDIA's CUDA EULA).
+nvidia-cuda-nvrtc-cu12==12.9.86 \
+    --hash=sha256:210cf05005a447e29214e9ce50851e83fc5f4358df8b453155d5e1918094dcb4
