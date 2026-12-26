@@ -18,7 +18,7 @@ use std::sync::Arc;
 use hmmly_ml_ops::{Rng, SampleFilter, sample};
 use hmmly_tokenizer::{EOS, Tokenizer};
 
-pub use decoder::{Advance, CpuDecoder, Decoder};
+pub use decoder::{Advance, CpuDecoder, Decoder, prompt_window, restart_window};
 pub use error::GenerateError;
 pub use length::LengthGuard;
 pub use text::take_complete_chars;

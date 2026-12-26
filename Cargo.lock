@@ -557,7 +557,6 @@ dependencies = [
  "hmmly-ml-llm",
  "hmmly-ml-ops",
  "hmmly-ml-wgpu",
- "hmmly-tokenizer",
  "pollster",
  "thiserror",
  "wgpu",

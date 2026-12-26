@@ -61,6 +61,25 @@ impl Teacher {
     }
 }
 
+/// Refuses a batch that is not `inputs` and as many `targets`, in whole
+/// windows of `context_len` tokens.
+///
+/// # Errors
+/// [`ModelError::Batch`].
+pub fn check_batch(
+    inputs: &[u32],
+    targets: &[u32],
+    config: &ModelConfig,
+) -> Result<(), ModelError> {
+    if inputs.is_empty()
+        || inputs.len() != targets.len()
+        || !inputs.len().is_multiple_of(config.context_len)
+    {
+        return Err(ModelError::Batch);
+    }
+    Ok(())
+}
+
 /// What draws the depth of a recurrent core, the same for every trainer of a
 /// run with `seed`.
 #[must_use]
@@ -179,13 +198,8 @@ impl Trainer {
         targets: &[u32],
         train: &TrainConfig,
     ) -> Result<StepReport, ModelError> {
+        check_batch(inputs, targets, &self.config)?;
         let window = self.config.context_len;
-        if inputs.is_empty()
-            || inputs.len() != targets.len()
-            || !inputs.len().is_multiple_of(window)
-        {
-            return Err(ModelError::Batch);
-        }
         let lr = train.lr_at(self.step);
         let settings = train.optimizer_settings(lr)?;
         let depth = self.config.sample_core_loops(&mut self.rng);

@@ -5,8 +5,8 @@ use std::ops::Range;
 use hmmly_compute::ComputeError;
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_llm::config::{LayerLayout, ModelConfig};
-use hmmly_ml_llm::model::{ModelError, ModelWeights};
-use hmmly_ml_llm::train::{StepReport, Teacher, TrainConfig, depth_rng};
+use hmmly_ml_llm::model::{ModelError, ModelWeights, check_vocabulary};
+use hmmly_ml_llm::train::{StepReport, Teacher, TrainConfig, check_batch, depth_rng};
 use hmmly_ml_ops::number::DType;
 use hmmly_ml_ops::{ADAM_BETA1, ADAM_EPS, AdamW, Rng, bias_corrections_for, clip_factor, wgsl};
 use hmmly_ml_wgpu::{
@@ -331,26 +331,10 @@ impl WgpuTrainer {
     }
 
     fn check(&self, inputs: &[u32], targets: &[u32]) -> Result<(), WgpuError> {
-        let window = self.config.context_len;
-        if inputs.is_empty()
-            || inputs.len() != targets.len()
-            || !inputs.len().is_multiple_of(window)
-        {
-            return Err(ModelError::Batch.into());
-        }
-        let vocab = self.config.vocab_size;
-        match inputs
-            .iter()
-            .chain(targets)
-            .find(|&&id| usize::try_from(id).is_ok_and(|id| id >= vocab))
-        {
-            Some(&id) => Err(ModelError::Token {
-                id,
-                vocab_size: vocab,
-            }
-            .into()),
-            None => Ok(()),
-        }
+        check_batch(inputs, targets, &self.config)?;
+        check_vocabulary(inputs, &self.config)?;
+        check_vocabulary(targets, &self.config)?;
+        Ok(())
     }
 
     /// Runs a window to its logits.

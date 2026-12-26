@@ -12,7 +12,6 @@ hmmly-compute-wgpu.workspace = true
 hmmly-ml-llm = { path = "../hmmly-ml-llm" }
 hmmly-ml-ops = { path = "../hmmly-ml-ops" }
 hmmly-ml-wgpu = { path = "../hmmly-ml-wgpu" }
-hmmly-tokenizer.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true
 

@@ -3,10 +3,9 @@
 
 use hmmly_compute_wgpu::WgpuDevice;
 use hmmly_ml_llm::config::{LayerLayout, ModelConfig};
-use hmmly_ml_llm::generate::Decoder;
-use hmmly_ml_llm::model::{ModelError, ModelWeights, prefill};
+use hmmly_ml_llm::generate::{Decoder, prompt_window, restart_window};
+use hmmly_ml_llm::model::{ModelWeights, check_vocabulary, prefill};
 use hmmly_ml_wgpu::{Gpu, Values};
-use hmmly_tokenizer::BOS;
 
 use crate::WgpuError;
 use crate::net::{Acts, Attend, Net};
@@ -79,13 +78,7 @@ impl<'a> WgpuDecoder<'a> {
                     weights,
                     config,
                 };
-                let start = prompt.len().saturating_sub(window);
-                let tokens = if prompt.is_empty() {
-                    &[BOS][..]
-                } else {
-                    &prompt[start..]
-                };
-                decoder.read(tokens)?;
+                decoder.read(prompt_window(prompt, window))?;
                 Ok::<_, WgpuError>(decoder)
             })
             .await
@@ -114,22 +107,11 @@ impl<'a> WgpuDecoder<'a> {
     /// A token the model refuses, or what the device refuses; the decoder is
     /// then no longer usable.
     pub async fn advance(&mut self, token: u32) -> Result<(), WgpuError> {
-        let vocab = self.config.vocab_size;
-        if usize::try_from(token).is_ok_and(|id| id >= vocab) {
-            return Err(ModelError::Token {
-                id: token,
-                vocab_size: vocab,
-            }
-            .into());
-        }
+        check_vocabulary(&[token], self.config)?;
         let gpu = self.net.gpu.clone();
         gpu.guarded(WgpuError::Device, async {
-            let window = self.config.context_len;
-            // A cached key carries the rotation of its position, so a full
-            // context cannot slide: it starts again from the newest half.
-            if self.tokens.len() >= window {
-                let keep = (window / 2).max(1);
-                let newest = self.tokens[self.tokens.len() - keep..].to_vec();
+            if let Some(newest) = restart_window(&self.tokens, self.config.context_len) {
+                let newest = newest.to_vec();
                 self.read(&newest)?;
             }
             self.step(token)?;

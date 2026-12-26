@@ -257,6 +257,14 @@ fn check_tokens(tokens: &[u32], config: &ModelConfig) -> Result<(), ModelError> 
             context_len: config.context_len,
         });
     }
+    check_vocabulary(tokens, config)
+}
+
+/// Refuses a token the model has no row for.
+///
+/// # Errors
+/// [`ModelError::Token`] for the first such id.
+pub fn check_vocabulary(tokens: &[u32], config: &ModelConfig) -> Result<(), ModelError> {
     match tokens
         .iter()
         .find(|&&id| usize::try_from(id).is_ok_and(|id| id >= config.vocab_size))
