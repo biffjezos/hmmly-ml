@@ -9,7 +9,9 @@ use hmmly_ml_llm::gpu::check_training;
 use hmmly_ml_llm::model::{ModelError, ModelWeights, check_vocabulary};
 use hmmly_ml_llm::train::{StepReport, Teacher, TrainConfig, check_batch, depth_rng};
 use hmmly_ml_ops::number::DType;
-use hmmly_ml_ops::{ADAM_BETA1, ADAM_EPS, AdamW, Rng, bias_corrections_for, clip_factor, wgsl};
+use hmmly_ml_ops::{
+    ADAM_BETA1, ADAM_EPS, AdamW, PseudoRandom, bias_corrections_for, clip_factor, wgsl,
+};
 use hmmly_ml_wgpu::{
     ELEMENTS_PER_DISPATCH, Gpu, STRETCH, Stored, Update, Values, padded, pieces, pipeline, shape,
     words,
@@ -97,7 +99,7 @@ pub struct WgpuTrainer {
     teacher: Option<Student>,
     /// Steps of the optimizer.
     updates: u64,
-    rng: Rng,
+    rng: PseudoRandom,
     step: u64,
     /// Set while the weights are updated, and left set if that failed.
     broken: bool,

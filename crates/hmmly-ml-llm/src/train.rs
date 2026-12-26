@@ -8,7 +8,9 @@ mod schedule;
 #[cfg(test)]
 mod tests;
 
-use hmmly_ml_ops::{AdamW, AdamWPart, Rng, clip_factor, cross_entropy, distill_loss, grad_norm_of};
+use hmmly_ml_ops::{
+    AdamW, AdamWPart, PseudoRandom, clip_factor, cross_entropy, distill_loss, grad_norm_of,
+};
 
 pub use schedule::{ScheduleKind, TrainConfig, WSD_DECAY_FRACTION};
 
@@ -83,8 +85,8 @@ pub fn check_batch(
 /// What draws the depth of a recurrent core, the same for every trainer of a
 /// run with `seed`.
 #[must_use]
-pub fn depth_rng(seed: u64) -> Rng {
-    Rng::seed_from_u64(seed ^ 0xA5A5_A5A5_A5A5_A5A5)
+pub fn depth_rng(seed: u64) -> PseudoRandom {
+    PseudoRandom::seed_from_u64(seed ^ 0xA5A5_A5A5_A5A5_A5A5)
 }
 
 /// A model in training on the CPU.
@@ -95,7 +97,7 @@ pub struct Trainer {
     /// Reused across steps.
     gradients: Gradients,
     /// Draws the depth of a recurrent core.
-    rng: Rng,
+    rng: PseudoRandom,
     teacher: Option<Teacher>,
     step: u64,
 }

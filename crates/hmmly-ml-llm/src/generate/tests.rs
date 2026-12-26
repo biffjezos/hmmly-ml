@@ -121,7 +121,7 @@ fn only_allowed_tokens_and_the_end_are_drawn() {
         allowed: Some(allowed.into()),
         ..Sampling::default()
     };
-    let mut rng = Rng::seed_from_u64(1);
+    let mut rng = PseudoRandom::seed_from_u64(1);
     let logits = [0.0; 300];
     for _ in 0..50 {
         let token = sampling.pick(&logits, &[], &mut rng).unwrap();
@@ -159,7 +159,7 @@ fn the_penalty_moves_a_recent_token_down() {
         repetition_penalty: 1.5,
         ..Sampling::greedy()
     };
-    let mut rng = Rng::seed_from_u64(1);
+    let mut rng = PseudoRandom::seed_from_u64(1);
     assert_eq!(greedy.pick(&logits, &[], &mut rng).unwrap(), 0);
     assert_eq!(greedy.pick(&logits, &[0], &mut rng).unwrap(), 1);
 }

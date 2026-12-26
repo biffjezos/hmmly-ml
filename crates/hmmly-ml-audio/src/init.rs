@@ -1,6 +1,6 @@
 //! The starting weights of a new model.
 
-use hmmly_ml_ops::Rng;
+use hmmly_ml_ops::PseudoRandom;
 
 use crate::artifact::{ArtifactError, MusicTransformer};
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, GeneratorConfig};
@@ -33,7 +33,7 @@ impl MusicTransformer {
         };
         #[expect(clippy::cast_precision_loss, reason = "a width of at most 4096")]
         let scale = (2.0 / d as f32).sqrt();
-        let mut random = Rng::seed_from_u64(seed);
+        let mut random = PseudoRandom::seed_from_u64(seed);
         let mut weights = Vec::new();
         weights
             .try_reserve_exact(count)

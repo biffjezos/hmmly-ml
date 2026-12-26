@@ -10,7 +10,7 @@ publish.workspace = true
 half.workspace = true
 hmmly-compute = { path = "../hmmly-compute" }
 hmmly-compute-cpu.workspace = true
-hmmly-random.workspace = true
+hmmly-pseudorandom.workspace = true
 
 [lib]
 crate-type = ["rlib"]

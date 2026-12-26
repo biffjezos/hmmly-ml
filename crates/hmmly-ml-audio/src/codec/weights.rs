@@ -10,7 +10,7 @@ use thiserror::Error;
 use super::net::{DecoderNet, Down, EncoderNet, Residual, Up};
 use super::ops::{Conv, Lstm, Norm, Upsample};
 use super::{EMBEDDING, EncodecDecoder, EncodecEncoder};
-use hmmly_ml_ops::Rng;
+use hmmly_ml_ops::PseudoRandom;
 
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS};
 use crate::stream::{ArtifactError, hex, read_header_bytes};
@@ -50,7 +50,7 @@ struct Tensors {
 /// Made-up weights of the right sizes, for comparing devices and timing them
 /// without the model's file.
 struct Random {
-    rng: std::cell::RefCell<Rng>,
+    rng: std::cell::RefCell<PseudoRandom>,
 }
 
 impl Source for Random {
@@ -215,7 +215,7 @@ trait Source {
 
 fn random(seed: u64) -> Random {
     Random {
-        rng: std::cell::RefCell::new(Rng::seed_from_u64(seed)),
+        rng: std::cell::RefCell::new(PseudoRandom::seed_from_u64(seed)),
     }
 }
 

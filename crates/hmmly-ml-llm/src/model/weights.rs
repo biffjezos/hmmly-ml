@@ -1,7 +1,7 @@
 //! The weights of a model, their shapes and their fresh values.
 
 use hmmly_compute_cpu::{reserve_f32, zeroed_f32};
-use hmmly_ml_ops::Rng;
+use hmmly_ml_ops::PseudoRandom;
 
 use super::ModelError;
 use crate::config::ModelConfig;
@@ -106,7 +106,7 @@ enum Fill {
 }
 
 impl Fill {
-    fn tensor(self, len: usize, rng: &mut Rng) -> Result<Vec<f32>, ModelError> {
+    fn tensor(self, len: usize, rng: &mut PseudoRandom) -> Result<Vec<f32>, ModelError> {
         let mut tensor = reserve_f32(len)?;
         match self {
             Self::Constant(value) => tensor.resize(len, value),
@@ -224,7 +224,7 @@ impl ModelWeights {
     )]
     pub fn init(config: &ModelConfig, seed: u64) -> Result<Self, ModelError> {
         let lengths = lengths(config)?;
-        let mut rng = Rng::seed_from_u64(seed);
+        let mut rng = PseudoRandom::seed_from_u64(seed);
         let inverse_root = |width: usize| 1.0 / (width as f32).sqrt();
         let from_hidden = Fill::Normal(inverse_root(config.hidden_dim));
         // The two projections that write into the residual stream are

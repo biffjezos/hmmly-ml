@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::{OpError, Rng, argmax};
+use crate::{OpError, PseudoRandom, argmax};
 
 /// Which tokens may be drawn, and how flat their distribution is. The
 /// default is the plain distribution at temperature 1.
@@ -81,7 +81,11 @@ impl SampleFilter {
 /// # Errors
 /// [`SampleError`] for a setting out of range or logits without a
 /// distribution.
-pub fn sample(logits: &[f32], filter: &SampleFilter, rng: &mut Rng) -> Result<usize, SampleError> {
+pub fn sample(
+    logits: &[f32],
+    filter: &SampleFilter,
+    rng: &mut PseudoRandom,
+) -> Result<usize, SampleError> {
     filter.check()?;
     if logits.iter().any(|&l| l.is_nan() || l == f32::INFINITY) {
         return Err(SampleError::NotFinite);
@@ -140,7 +144,7 @@ mod tests {
 
     /// Which of the indices 200 draws hit.
     fn drawn(logits: &[f32], filter: &SampleFilter) -> Vec<bool> {
-        let mut rng = Rng::seed_from_u64(3);
+        let mut rng = PseudoRandom::seed_from_u64(3);
         let mut seen = vec![false; logits.len()];
         for _ in 0..200 {
             seen[sample(logits, filter, &mut rng).unwrap()] = true;
@@ -191,7 +195,7 @@ mod tests {
 
     #[test]
     fn bad_settings_and_logits_are_refused() {
-        let mut rng = Rng::seed_from_u64(1);
+        let mut rng = PseudoRandom::seed_from_u64(1);
         let plain = SampleFilter::default();
         for logits in [&[][..], &[f32::NAN], &[f32::INFINITY], &[f32::NEG_INFINITY]] {
             assert_eq!(

@@ -903,7 +903,7 @@ mod tests {
         CASES, COARSE_TOLERANCE, HALVES, TOLERANCE, compare_training, model,
     };
     use hmmly_ml_audio::config::Precision;
-    use hmmly_ml_ops::Rng;
+    use hmmly_ml_ops::PseudoRandom;
     use pollster::block_on;
 
     use super::*;
@@ -970,7 +970,7 @@ mod tests {
             state.step = 70_000;
             let mut trainer =
                 block_on(WgpuTrainer::on(gpu(), model.clone(), Some(state.clone()))).unwrap();
-            let mut rng = Rng::seed_from_u64(7);
+            let mut rng = PseudoRandom::seed_from_u64(7);
             let mut gradient = vec![0.0; count];
             for param in &trainer.core.params {
                 let part = &mut gradient[param.range.clone()];

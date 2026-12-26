@@ -17,7 +17,6 @@ mod loss;
 mod num;
 pub mod number;
 mod optim;
-mod rng;
 mod rope;
 mod sample;
 mod softmax;
@@ -31,6 +30,7 @@ pub use attention::{
     band_width,
 };
 pub use hmmly_compute_cpu::OpError;
+pub use hmmly_pseudorandom::PseudoRandom;
 pub use linear::{linear_bwd, linear_fwd};
 pub use loss::{LossError, argmax, cross_entropy, distill_loss};
 pub use optim::{
@@ -38,14 +38,13 @@ pub use optim::{
     bias_corrections, bias_corrections_for, clip_factor, clip_grad_norm, grad_norm, grad_norm_of,
     stored_second,
 };
-pub use rng::Rng;
 pub use rope::{ROPE_MAX_POSITIONS, RopeError, rope_apply, rope_apply_at};
 pub use sample::{SampleError, SampleFilter, sample};
 
 /// Helpers shared by the gradient checks of every module.
 #[cfg(test)]
 mod test_support {
-    use crate::Rng;
+    use crate::PseudoRandom;
 
     /// Central-difference numerical gradient of `f` with respect to each
     /// element of `x`.
@@ -80,7 +79,7 @@ mod test_support {
 
     /// Reproducible pseudo-random values, roughly normal with sd 0.5.
     pub(crate) fn seeded_vec(seed: u64, len: usize) -> Vec<f32> {
-        let mut rng = Rng::seed_from_u64(seed);
+        let mut rng = PseudoRandom::seed_from_u64(seed);
         (0..len).map(|_| rng.next_gaussian() * 0.5).collect()
     }
 }

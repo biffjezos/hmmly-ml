@@ -10,7 +10,7 @@
 //!   (a plain vector lookup, no matmul);
 //! - a final RMS norm before the tied output projection.
 
-use hmmly_ml_ops::Rng;
+use hmmly_ml_ops::PseudoRandom;
 use hmmly_tokenizer::BASE_VOCAB_SIZE;
 
 pub use hmmly_ml_ops::Activation;
@@ -346,7 +346,7 @@ impl ModelConfig {
     ///
     /// # Panics
     /// Never: the range sampled from holds at least one value.
-    pub fn sample_core_loops(&self, rng: &mut Rng) -> Option<usize> {
+    pub fn sample_core_loops(&self, rng: &mut PseudoRandom) -> Option<usize> {
         match self.layer_sharing {
             LayerSharing::RecurrentCore {
                 core_loop_min,
@@ -778,7 +778,7 @@ mod tests {
             layer_sharing,
             ..Default::default()
         };
-        let mut rng = Rng::seed_from_u64(7);
+        let mut rng = PseudoRandom::seed_from_u64(7);
         for _ in 0..100 {
             assert!(matches!(cfg.sample_core_loops(&mut rng), Some(2..=4)));
         }
