@@ -25,6 +25,10 @@ jobs:
       # Software Vulkan, for the tests of the wgpu kernels.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       - run: cargo test --workspace --all-features --locked
+      # The CUDA sources compile with NVIDIA's compiler library; no card needed.
+      - run: |
+          python3 -m pip install --break-system-packages --require-hashes --no-deps --target "$RUNNER_TEMP/nvrtc" -r .github/nvrtc.txt
+          LD_LIBRARY_PATH="$RUNNER_TEMP/nvrtc/nvidia/cuda_nvrtc/lib" cargo test --workspace --all-features --locked every_kernel_file_compiles -- --ignored
       # The browser build of the model code and the wgpu device.
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo check -p hmmly-ml-audio-wgpu -p hmmly-ml-llm-wgpu --target wasm32-unknown-unknown --locked

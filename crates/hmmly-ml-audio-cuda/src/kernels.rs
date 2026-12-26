@@ -348,3 +348,14 @@ pub(crate) fn launch(call: &mut LaunchArgs<'_>, grid: Grid) -> Result<(), Comput
     // they alias no input.
     launched(unsafe { call.launch(config) })
 }
+
+#[cfg(test)]
+mod compile {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires NVRTC"]
+    fn every_kernel_file_compiles() {
+        hmmly_compute_cuda::check_every_class(&[SOURCES_F32, SOURCES_F16, SOURCES_BF16]).unwrap();
+    }
+}

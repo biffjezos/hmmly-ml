@@ -190,3 +190,14 @@ impl CodecKernels {
         launch(&mut call, grid)
     }
 }
+
+#[cfg(test)]
+mod compile {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires NVRTC"]
+    fn every_kernel_file_compiles() {
+        hmmly_compute_cuda::check_every_class(&[SOURCES]).unwrap();
+    }
+}

@@ -92,6 +92,20 @@ pub fn compile_ptx_for(
     compile_text(text, entry, entry_class, (major, minor))
 }
 
+/// Compiles each of `sources` for every class. Needs only NVRTC, not a
+/// device: it is how a kernel crate checks its CUDA where there is no card.
+///
+/// # Errors
+/// The first failure, as [`compile_ptx_for`].
+pub fn check_every_class(sources: &[KernelSources]) -> Result<(), ComputeError> {
+    for set in sources {
+        for class in GpuClass::ALL {
+            compile_ptx_for(set, class, class.base_capability())?;
+        }
+    }
+    Ok(())
+}
+
 /// Compiles the chosen candidate (see [`KernelSources::select`]) of `class`
 /// for compute capability `major.minor`, or the class's default entry when
 /// `option` is `None`.
