@@ -170,20 +170,21 @@ fn the_optimizer_comes_back_only_for_its_model() {
     state.step = 7;
     state.first[3] = 0.5;
     state.second[4] = 0.25;
-    let file = pack_optimizer("m", 1, &model, &state)
-        .unwrap()
-        .into_bytes()
-        .unwrap();
-    let stored = ModelArtifact::decode(&file).unwrap();
-    assert_eq!(unpack_optimizer(&stored, &model).unwrap(), state);
+    let mut file = Vec::new();
+    save_optimizer(&state, &model, &mut file).unwrap();
+    assert_eq!(load_optimizer(&model, &file[..]).unwrap(), state);
     let other = pack(&config(), DType::Bf16);
     assert!(matches!(
-        unpack_optimizer(&stored, &other),
+        load_optimizer(&other, &file[..]),
         Err(CheckpointError::OtherModel)
     ));
     assert!(matches!(
-        unpack_optimizer(&model, &model),
-        Err(CheckpointError::Kind)
+        load_optimizer(&model, &file[..file.len() - 1]),
+        Err(CheckpointError::Optimizer(_))
     ));
-    assert!(matches!(unpack_model(&stored), Err(CheckpointError::Kind)));
+    state.second.pop();
+    assert!(matches!(
+        save_optimizer(&state, &model, &mut file),
+        Err(CheckpointError::Length)
+    ));
 }

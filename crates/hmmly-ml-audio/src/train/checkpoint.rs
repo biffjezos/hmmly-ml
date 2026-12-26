@@ -3,65 +3,30 @@
 
 use std::io::{Read, Write};
 
+use hmmly_ml_artifact::optimizer;
+use hmmly_ml_artifact::stream::StreamError;
 use hmmly_ml_ops::AdamW;
-use hmmly_ml_ops::number::{DType, size};
-use serde::Deserialize;
 
 use crate::artifact::MusicTransformer;
-use crate::stream::{
-    ArtifactError, digest, read_header_bytes, read_weights, write_header, write_values,
-};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Header {
-    #[serde(rename = "__metadata__")]
-    metadata: Metadata,
-    #[serde(rename = "first")]
-    _first: serde_json::Value,
-    #[serde(rename = "second")]
-    _second: serde_json::Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Metadata {
-    step: String,
-    weights_sha256: String,
-    first_sha256: String,
-    second_sha256: String,
-}
+use crate::stream::ArtifactError;
 
 /// Writes `state`, which belongs to `model`'s weights, in the model's
-/// precision; in a half format the second moment is its square root.
+/// precision, as [`hmmly_ml_artifact::optimizer`] has it.
 ///
 /// # Errors
 /// [`ArtifactError::Io`] if writing fails.
 pub fn save_optimizer(
     state: &AdamW,
     model: &MusicTransformer,
-    mut sink: impl Write,
+    sink: impl Write,
 ) -> Result<(), ArtifactError> {
-    let precision = model.config().precision;
-    let (dtype, name) = (precision.dtype(), precision.tensor_name());
-    let bytes = state.first.len() * size(dtype);
-    let second: Vec<f32> = match dtype {
-        DType::F32 => state.second.clone(),
-        DType::F16 | DType::Bf16 => state.second.iter().map(|v| v.sqrt()).collect(),
-    };
-    let header = serde_json::json!({
-        "__metadata__": {
-            "step": state.step.to_string(),
-            "weights_sha256": model.weights_sha256(),
-            "first_sha256": digest(dtype, &state.first),
-            "second_sha256": digest(dtype, &second),
-        },
-        "first": {"dtype": name, "shape": [state.first.len()], "data_offsets": [0, bytes]},
-        "second": {"dtype": name, "shape": [state.second.len()], "data_offsets": [bytes, 2 * bytes]},
-    });
-    write_header(&mut sink, &header)?;
-    write_values(&mut sink, dtype, &state.first)?;
-    write_values(&mut sink, dtype, &second)
+    let dtype = model.config().precision.dtype();
+    Ok(optimizer::save(
+        state,
+        dtype,
+        &model.weights_sha256(),
+        sink,
+    )?)
 }
 
 /// Reads the state saved for `model`.
@@ -69,41 +34,17 @@ pub fn save_optimizer(
 /// # Errors
 /// [`ArtifactError`] if the file is damaged, has another size or belongs to
 /// other weights.
-pub fn load_optimizer(
-    model: &MusicTransformer,
-    mut source: impl Read,
-) -> Result<AdamW, ArtifactError> {
-    let header: Header = serde_json::from_slice(&read_header_bytes(&mut source)?)
-        .map_err(|e| ArtifactError::Header(e.to_string()))?;
-    let metadata = header.metadata;
-    if metadata.weights_sha256 != model.weights_sha256() {
-        return Err(ArtifactError::Manifest("weights_sha256"));
-    }
-    let step = metadata
-        .step
-        .parse()
-        .map_err(|_| ArtifactError::Manifest("step"))?;
-    // The size comes from the model, not from the file.
-    let count = model.weights().len();
+pub fn load_optimizer(model: &MusicTransformer, source: impl Read) -> Result<AdamW, ArtifactError> {
     let dtype = model.config().precision.dtype();
-    let first = read_weights(&mut source, dtype, count, &metadata.first_sha256)?;
-    let mut second = read_weights(&mut source, dtype, count, &metadata.second_sha256)?;
-    if dtype != DType::F32 {
-        for value in &mut second {
-            *value *= *value;
-            // A finite root can have a square that is not.
-            if !value.is_finite() {
-                return Err(ArtifactError::NotFinite);
-            }
-        }
-    }
-    if source.read(&mut [0; 1])? != 0 {
-        return Err(ArtifactError::Trailing);
-    }
-    Ok(AdamW {
-        step,
-        first,
-        second,
+    optimizer::load(
+        &model.weights_sha256(),
+        model.weights().len(),
+        dtype,
+        source,
+    )
+    .map_err(|error| match error {
+        StreamError::Header(why) if why == "step" => ArtifactError::Manifest("step"),
+        error => error.into(),
     })
 }
 

@@ -45,6 +45,19 @@ pub fn grad_norm_of<'a>(tensors: impl IntoIterator<Item = &'a [f32]>) -> f32 {
     norm
 }
 
+/// The norm of a gradient from the partial sums of its squares, as the device
+/// trainers read them back.
+#[must_use]
+pub fn norm_of_squares(sums: &[f32]) -> f32 {
+    let squares: f64 = sums.iter().map(|&v| f64::from(v)).sum();
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a norm in the gradient's type"
+    )]
+    let norm = squares.sqrt() as f32;
+    norm
+}
+
 /// Scales `gradient` so that its norm is at most `max_norm`, and returns the
 /// norm it had.
 pub fn clip_grad_norm(gradient: &mut [f32], max_norm: f32) -> f32 {

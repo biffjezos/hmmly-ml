@@ -68,7 +68,7 @@ impl Model {
         write_header(&mut sink, &header)?;
         let dtype = Precision::Float32.dtype();
         write_values(&mut sink, dtype, &self.mean)?;
-        write_values(&mut sink, dtype, &self.transitions)
+        Ok(write_values(&mut sink, dtype, &self.transitions)?)
     }
 
     /// Loads a model from `source`, which must end where the weights end.

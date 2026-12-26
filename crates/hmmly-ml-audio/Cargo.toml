@@ -11,6 +11,7 @@ async-trait.workspace = true
 hmmly-audio.workspace = true
 hmmly-compute.workspace = true
 hmmly-compute-cpu = { path = "../hmmly-compute-cpu" }
+hmmly-ml-artifact.workspace = true
 hmmly-ml-ops = { path = "../hmmly-ml-ops" }
 serde.workspace = true
 serde_json.workspace = true

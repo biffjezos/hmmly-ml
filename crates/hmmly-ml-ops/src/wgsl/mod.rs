@@ -62,10 +62,25 @@ macro_rules! lanes {
     };
 }
 
+macro_rules! matmul_tile {
+    () => {
+        64
+    };
+}
+
+/// The rows and columns of the tile one workgroup of [`MATMUL`] computes: a
+/// matrix whose sides are not multiples of it leaves invocations idle.
+pub const MATMUL_TILE: usize = matmul_tile!();
+
 /// `y[rows, cols] = x[rows, inner] * w[cols, inner]^T`, a 64 x 64 tile to a
 /// workgroup of `(8, 8)`. Parameters: first row, rows, inner, cols, then the
 /// strides of `x` (row, inner) and of `w` (column, inner); then `x`, `w`, `y`.
-pub const MATMUL: &str = include_str!("matmul.wgsl");
+pub const MATMUL: &str = concat!(
+    "const TILE: u32 = ",
+    matmul_tile!(),
+    "u;\n",
+    include_str!("matmul.wgsl")
+);
 /// Root mean square normalisation, one row to a thread, workgroup 64.
 /// Parameters: first row, rows, dim, epsilon (`f32` in the eighth word);
 /// then `x`, `gain`, `y`.

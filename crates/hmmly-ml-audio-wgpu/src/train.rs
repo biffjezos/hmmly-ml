@@ -19,8 +19,8 @@ use hmmly_ml_audio::train::{
     row_weights, targets, update_factor,
 };
 use hmmly_ml_ops::{
-    ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY, AdamW, bias_corrections, stored_second,
-    wgsl,
+    ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_WEIGHT_DECAY, AdamW, bias_corrections, norm_of_squares,
+    stored_second, wgsl,
 };
 
 use crate::memory::training_bytes;
@@ -671,13 +671,7 @@ impl Core {
             offset += gpu.squares(&self.kernels.squares, buffers, offset)?;
         }
         let sums = gpu.download(&self.sums).await?;
-        let squares: f64 = sums.iter().map(|&v| f64::from(v)).sum();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a norm in the gradient's type"
-        )]
-        let norm = squares.sqrt() as f32;
-        Ok(norm)
+        Ok(norm_of_squares(&sums))
     }
 
     /// Updates the weights with the gradients times `factor`.

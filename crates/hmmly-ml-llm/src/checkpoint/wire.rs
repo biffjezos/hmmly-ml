@@ -52,16 +52,6 @@ enum Sharing {
     },
 }
 
-/// What the optimizer's header holds.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Optimizer {
-    pub step: u64,
-    pub parameters: usize,
-    /// The content hash of the model the state belongs to.
-    pub model: String,
-}
-
 /// What the model's header holds.
 pub(super) struct ModelHeader {
     pub config: ModelConfig,
@@ -170,22 +160,6 @@ pub(super) fn read_model_header(bytes: &[u8]) -> Result<ModelHeader, CheckpointE
         dtype: dtype.0,
         tokenizer_bytes: header.tokenizer_bytes,
     })
-}
-
-pub(super) fn optimizer_header(
-    step: u64,
-    parameters: usize,
-    model: &str,
-) -> Result<Vec<u8>, CheckpointError> {
-    write(&Optimizer {
-        step,
-        parameters,
-        model: model.to_owned(),
-    })
-}
-
-pub(super) fn read_optimizer_header(bytes: &[u8]) -> Result<Optimizer, CheckpointError> {
-    read(bytes)
 }
 
 fn write(header: &impl Serialize) -> Result<Vec<u8>, CheckpointError> {
