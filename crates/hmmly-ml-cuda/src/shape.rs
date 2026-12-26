@@ -7,8 +7,6 @@ use hmmly_compute_cuda::Grid;
 /// Threads of the one-dimensional blocks. A power of two: the kernels reduce
 /// within a block by halving.
 pub const BLOCK: u32 = 256;
-/// Side of the matrix product's output tile.
-const TILE: u32 = 16;
 
 /// The largest count a kernel holds in an `int`, with room for one block.
 pub const MAX_INT: usize = (i32::MAX - 1024) as usize;
@@ -43,20 +41,22 @@ pub fn blocks(items: usize, per_block: u32) -> Result<u32, BadShape> {
     u32::try_from(items.div_ceil(per_block as usize)).map_err(|_| BadShape("a size is too large"))
 }
 
-/// `y[rows, cols] = x[rows, inner] * w[cols, inner]^T`.
+/// `y[rows, cols] = x[rows, inner] * w[cols, inner]^T`, a block of [`BLOCK`]
+/// threads per tile of `[rows, columns]`.
 pub fn matmul(
     [x, w, y]: [usize; 3],
     rows: usize,
     inner: usize,
     cols: usize,
+    [tile_rows, tile_cols]: [u32; 2],
 ) -> Result<(Grid, [i32; 3]), BadShape> {
     holds(x, &[rows, inner])?;
     holds(w, &[cols, inner])?;
     holds(y, &[rows, cols])?;
     let args = [int(rows)?, int(inner)?, int(cols)?];
     let grid = Grid {
-        grid: (blocks(cols, TILE)?, blocks(rows, TILE)?, 1),
-        block: (TILE, TILE, 1),
+        grid: (blocks(cols, tile_cols)?, blocks(rows, tile_rows)?, 1),
+        block: (BLOCK, 1, 1),
     };
     Ok((grid, args))
 }
@@ -165,14 +165,14 @@ mod tests {
 
     #[test]
     fn every_buffer_of_a_matrix_product_is_checked() {
-        let (grid, args) = matmul([34, 51, 6], 2, 17, 3).unwrap();
+        let (grid, args) = matmul([34, 51, 6], 2, 17, 3, [16, 16]).unwrap();
         assert_eq!((grid.grid, args), ((1, 1, 1), [2, 17, 3]));
-        assert_eq!(matmul([33, 51, 6], 2, 17, 3), Err(SHORT));
-        assert_eq!(matmul([34, 50, 6], 2, 17, 3), Err(SHORT));
-        assert_eq!(matmul([34, 51, 5], 2, 17, 3), Err(SHORT));
-        assert!(matmul([usize::MAX; 3], usize::MAX, 2, 1).is_err());
-        assert!(matmul([1; 3], 0, 1, 1).is_err());
-        let (grid, _) = matmul([33 * 4, 40 * 4, 33 * 40], 33, 4, 40).unwrap();
+        assert_eq!(matmul([33, 51, 6], 2, 17, 3, [16, 16]), Err(SHORT));
+        assert_eq!(matmul([34, 50, 6], 2, 17, 3, [16, 16]), Err(SHORT));
+        assert_eq!(matmul([34, 51, 5], 2, 17, 3, [16, 16]), Err(SHORT));
+        assert!(matmul([usize::MAX; 3], usize::MAX, 2, 1, [16, 16]).is_err());
+        assert!(matmul([1; 3], 0, 1, 1, [16, 16]).is_err());
+        let (grid, _) = matmul([33 * 4, 40 * 4, 33 * 40], 33, 4, 40, [16, 16]).unwrap();
         assert_eq!(grid.grid, (3, 3, 1));
     }
 

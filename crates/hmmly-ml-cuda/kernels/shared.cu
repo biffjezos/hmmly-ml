@@ -1,45 +1,15 @@
 // Kernels every model's Transformer uses. Matrices are row-major.
-// The one code path runs on every class from Pascal (sm_60) on; block sizes are tuned for Pascal.
+// The one code path runs on every class from Pascal (sm_60) on. The entry
+// file defines the matrix product's tile; see matmul.cuh.
 // No includes: NVRTC provides exp and sqrt.
 
 #include "real.cuh"
 #include "reduce.cuh"
 
-#define TILE 16
-#define KSTEP 32
 #define BLOCK 256
 
-// y[rows, cols] = op(a) * op(b), where op(a) is [rows, inner] and op(b) is
-// [inner, cols]; ta and tb say that the stored matrix is the transpose.
-extern "C" __global__ void matmul(const real* __restrict__ a,
-                                  const real* __restrict__ b,
-                                  real* __restrict__ y,
-                                  int rows, int inner, int cols, int ta, int tb) {
-    __shared__ float as[TILE][KSTEP + 1];
-    __shared__ float bs[TILE][KSTEP + 1];
-    const int tr = threadIdx.y, tc = threadIdx.x;
-    const int r = blockIdx.y * TILE + tr, c = blockIdx.x * TILE + tc;
-    const int lane = tr * TILE + tc;  // 256 threads fill 16 x 32 in two loads
-    float sum = 0.0f;
-    for (int k0 = 0; k0 < inner; k0 += KSTEP) {
-        for (int half = 0; half < 2; ++half) {
-            const int row = lane / TILE, col = half * TILE + lane % TILE;
-            const int gr = blockIdx.y * TILE + row, gc = blockIdx.x * TILE + row;
-            const int k = k0 + col;
-            as[row][col] = (gr < rows && k < inner)
-                ? load(a[ta ? (size_t)k * rows + gr : (size_t)gr * inner + k]) : 0.0f;
-            bs[row][col] = (gc < cols && k < inner)
-                ? load(b[tb ? (size_t)gc * inner + k : (size_t)k * cols + gc]) : 0.0f;
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int k = 0; k < KSTEP; ++k) sum += as[tr][k] * bs[tc][k];
-        __syncthreads();
-    }
-    if (r < rows && c < cols) y[(size_t)r * cols + c] = store(sum);
-}
+#include "matmul.cuh"
 
-// y[rows, dim] = x * rsqrt(mean(x^2) + eps) * gain
 extern "C" __global__ void rms_norm(const real* __restrict__ x,
                                     const real* __restrict__ gain,
                                     real* __restrict__ y,

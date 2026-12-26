@@ -10,12 +10,13 @@ use cudarc::driver::{
 };
 use hmmly_compute::{ComputeError, DType};
 use hmmly_compute_cublas::{Factors, MatmulShape, Transpose};
-use hmmly_compute_cuda::{CudaRuntime, GpuClass, Grid, KernelSources, SourceFile, launched};
+use hmmly_compute_cuda::{CudaRuntime, Grid, KernelSources, SourceFile, launched};
 use hmmly_ml_ops::number::{from_bits16, to_bits16};
 use hmmly_ml_ops::{ADAM_BETA1, ADAM_EPS};
 
 use crate::precision::{Cublas, Matmul};
 use crate::shape::{self, BadShape};
+use crate::tiles::{ALTERNATIVES, ENTRIES, tile_of, variants_for};
 
 /// The block reductions, for a kernel file to include.
 pub const REDUCE: SourceFile = SourceFile {
@@ -40,22 +41,25 @@ pub const REAL_BF16: SourceFile = SourceFile {
     text: concat!("#define REAL_BF16\n", include_str!("../kernels/real.cuh")),
 };
 
-/// The shared kernels with one of those headers.
+/// The shared kernels with one of those headers, in every tile.
 macro_rules! sources {
     ($real:ident) => {
         KernelSources {
-            entries: &[(
-                GpuClass::Pascal,
-                SourceFile {
-                    name: "shared.cu",
-                    text: include_str!("../kernels/shared.cu"),
-                },
-            )],
-            options: &[],
-            headers: &[$real, REDUCE],
+            entries: ENTRIES,
+            options: ALTERNATIVES,
+            headers: &[$real, REDUCE, MATMUL, SHARED],
         }
     };
 }
+
+const MATMUL: SourceFile = SourceFile {
+    name: "matmul.cuh",
+    text: include_str!("../kernels/matmul.cuh"),
+};
+const SHARED: SourceFile = SourceFile {
+    name: "shared.cu",
+    text: include_str!("../kernels/shared.cu"),
+};
 
 const SOURCES_F32: KernelSources = sources!(REAL_F32);
 const SOURCES_F16: KernelSources = sources!(REAL_F16);
@@ -122,7 +126,8 @@ impl Real for f32 {
             return kernels.own_matmul(x, w, y, sizes, stored);
         };
         // The same bounds as for the own kernel.
-        shape::matmul([x.len(), w.len(), y.len()], sizes[0], sizes[1], sizes[2])
+        kernels
+            .check_product([x.len(), w.len(), y.len()], sizes)
             .map_err(refused)?;
         kernels.cublas_matmul(cublas, x, w, y, sizes, stored)
     }
@@ -154,7 +159,8 @@ impl Real for u16 {
         let Some(cublas) = &kernels.cublas else {
             return kernels.own_matmul(x, w, y, sizes, stored);
         };
-        shape::matmul([x.len(), w.len(), y.len()], sizes[0], sizes[1], sizes[2])
+        kernels
+            .check_product([x.len(), w.len(), y.len()], sizes)
             .map_err(refused)?;
         kernels.cublas_on_halves(cublas, x, w, y, sizes, stored)
     }
@@ -211,6 +217,9 @@ pub struct Kernels<R = f32> {
     /// The stream every kernel runs on.
     pub stream: Arc<CudaStream>,
     matmul: CudaFunction,
+    /// The `[rows, columns]` of its tile.
+    tile: [u32; 2],
+    variant: &'static str,
     rms_norm: CudaFunction,
     swiglu: CudaFunction,
     add: CudaFunction,
@@ -229,6 +238,17 @@ pub struct Kernels<R = f32> {
 impl<R: Real> Kernels<R> {
     /// The kernels storing `dtype`, which must be a format `R` holds.
     pub fn load_storing(runtime: &CudaRuntime, dtype: DType) -> Result<Self, ComputeError> {
+        Self::load_variant(runtime, dtype, None)
+    }
+
+    /// As [`Self::load_storing`], with the matrix product in the tile
+    /// `variant` of [`variants_for`] the card's class, its default for `None`.
+    /// A tile the class does not have is refused.
+    pub fn load_variant(
+        runtime: &CudaRuntime,
+        dtype: DType,
+        variant: Option<&str>,
+    ) -> Result<Self, ComputeError> {
         if !R::holds(dtype) {
             return Err(ComputeError::Unsupported(format!(
                 "these buffers do not hold {dtype:?}"
@@ -239,7 +259,29 @@ impl<R: Real> Kernels<R> {
             DType::F16 => &SOURCES_F16,
             DType::Bf16 => &SOURCES_BF16,
         };
-        let module = runtime.compile_kernels(sources)?.module;
+        let class = runtime.class()?;
+        let tiles = variants_for(class);
+        let chosen = match variant {
+            None => tiles.first(),
+            Some(id) => tiles.iter().find(|&&tile| tile == id),
+        };
+        let chosen = *chosen.ok_or_else(|| {
+            ComputeError::Unsupported(format!("this card has no kernel tile {variant:?}"))
+        })?;
+        // The default is the class's entry, not one of its options.
+        let option = (Some(&chosen) != tiles.first()).then_some(chosen);
+        let entry = match option {
+            None => sources.entry_for(class)?.1,
+            Some(id) => {
+                let listed = sources.option(class, id);
+                let listed = listed
+                    .ok_or_else(|| ComputeError::Unsupported(format!("no kernel tile {id:?}")))?;
+                listed.entry
+            }
+        };
+        let tile = tile_of(entry)
+            .ok_or_else(|| ComputeError::Compilation(format!("{chosen} defines no tile")))?;
+        let module = runtime.compile_selected(sources, option)?.module;
         let load = |name| {
             module
                 .load_function(name)
@@ -249,6 +291,8 @@ impl<R: Real> Kernels<R> {
             stored: PhantomData,
             stream: runtime.default_stream(),
             matmul: load("matmul")?,
+            tile,
+            variant: chosen,
             rms_norm: load("rms_norm")?,
             swiglu: load("swiglu")?,
             add: load("add")?,
@@ -339,6 +383,18 @@ impl<R: Real> Kernels<R> {
         R::matmul(self, x, w, y, sizes, stored)
     }
 
+    /// The id of the tile the own matrix product runs.
+    #[must_use]
+    pub fn variant(&self) -> &'static str {
+        self.variant
+    }
+
+    /// The bounds of a product, whoever computes it.
+    fn check_product(&self, lens: [usize; 3], sizes: [usize; 3]) -> Result<(), BadShape> {
+        let [rows, inner, cols] = sizes;
+        shape::matmul(lens, rows, inner, cols, self.tile).map(|_| ())
+    }
+
     fn own_matmul(
         &self,
         x: &In<'_, R>,
@@ -349,7 +405,7 @@ impl<R: Real> Kernels<R> {
     ) -> Result<(), ComputeError> {
         let lens = [x.len(), w.len(), y.len()];
         let (grid, [rows, inner, cols]) =
-            shape::matmul(lens, rows, inner, cols).map_err(refused)?;
+            shape::matmul(lens, rows, inner, cols, self.tile).map_err(refused)?;
         let mut call = self.stream.launch_builder(&self.matmul);
         let [ta, tb] = stored
             .transposes()
@@ -602,7 +658,7 @@ impl Kernels {
 )]
 fn launch(call: &mut LaunchArgs<'_>, grid: Grid) -> Result<(), ComputeError> {
     let config = grid.config();
-    // SAFETY: the indexing contract of `shared.cu` is that a kernel reads and
+    // SAFETY: the indexing contract of `shared.cu` and `matmul.cuh` is that a kernel reads and
     // writes only inside the sizes its `shape` function names: matrices of
     // [rows x inner] and [cols x inner], [rows x width] and [len] buffers and
     // one value per block of `squares`. `cross_entropy` indexes a row of
