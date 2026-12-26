@@ -38,12 +38,24 @@ pub const MAX_HEAD_DIM: usize = max_head_dim!();
 
 /// The source of an attention kernel with [`MAX_HEAD_DIM`] declared.
 macro_rules! attention {
-    ($file:literal) => {
+    ($($file:literal),+) => {
         concat!(
             "const MAX_HEAD_DIM: u32 = ",
             max_head_dim!(),
             "u;\n",
-            include_str!($file)
+            $(include_str!($file)),+
+        )
+    };
+}
+
+/// The source of a kernel whose `$lanes` invocations work on one item.
+macro_rules! lanes {
+    ($lanes:literal) => {
+        concat!(
+            "const LANES: u32 = ",
+            $lanes,
+            "u;\n",
+            include_str!("lanes.wgsl")
         )
     };
 }
@@ -63,11 +75,30 @@ pub const RMS_NORM: &str = include_str!("rms_norm.wgsl");
 /// caller computed them with [`crate::rope_apply_at`].
 pub const ROPE: &str = include_str!("rope.wgsl");
 /// Causal attention of the rows after `past` cached positions within a
-/// sliding window, one (head,
-/// row) to a thread, workgroup `(8, 4)`. Parameters: first row, rows, past,
-/// heads, key heads, head width (at most [`MAX_HEAD_DIM`]), window (at least
-/// every position for none); then queries, key cache, value cache, output.
-pub const ATTENTION: &str = attention!("attention.wgsl");
+/// sliding window, one (head, row) to a workgroup of 64: dispatch
+/// `(heads, rows)`. Parameters: first row, rows, past, heads, key heads, head
+/// width (at most [`MAX_HEAD_DIM`]), window (at least every position for
+/// none); then queries, key cache, value cache, output.
+pub const ATTENTION: &str = concat!(lanes!("64"), attention!("unkept.wgsl", "attention.wgsl"));
+/// [`ATTENTION`] that also keeps its weights for
+/// [`ATTENTION_DQ_CACHED`] and [`ATTENTION_DKV_CACHED`], which trade a table
+/// for scores computed again. An eighth parameter: the entries of one row of
+/// the table, the window or the rows, whichever is less. The table,
+/// `[rows, heads, that]`, is the last buffer. Dispatch `(heads, rows)`.
+pub const ATTENTION_CACHED: &str = concat!(lanes!("64"), attention!("kept.wgsl", "attention.wgsl"));
+/// The gradient at the queries from the kept table, one (head, row) to a
+/// workgroup of 64: dispatch `(heads, rows)`. Parameters: first row, rows,
+/// heads, key heads, head width, window, entries of a row of the table; then
+/// keys, values, table, the gradient at the output, `d_scores` (shaped as the
+/// table), `dq`.
+pub const ATTENTION_DQ_CACHED: &str = concat!(lanes!("64"), attention!("attention_dq_cached.wgsl"));
+/// The gradients at the keys and values from the kept table, one (key head,
+/// key row) to a workgroup of 64: dispatch `(kv_heads, rows)`, after
+/// [`ATTENTION_DQ_CACHED`] has run for every row. Parameters: first key row,
+/// count, rows, heads, key heads, head width, window, entries of a row of the
+/// table; then queries, table, the gradient at the output, `d_scores`, `dk`,
+/// `dv`.
+pub const ATTENTION_DKV_CACHED: &str = include_str!("attention_dkv_cached.wgsl");
 /// `out = silu(gate) * up`, workgroup 64. Parameters: first, count; then
 /// `gate`, `up`, `out`.
 pub const SWIGLU: &str = concat!(include_str!("swish.wgsl"), include_str!("gated.wgsl"));
@@ -97,7 +128,7 @@ pub const SQUARED_RELU_BWD: &str = include_str!("squared_relu_bwd.wgsl");
 /// As [`CROSS_ENTROPY`] for [`crate::distill_loss`]. Parameters: first row,
 /// rows, vocabulary, then as `f32` alpha and temperature; then `logits`, the
 /// teacher's logits, `targets`, `weights`, `d_logits`, `losses`.
-pub const DISTILL: &str = include_str!("distill.wgsl");
+pub const DISTILL: &str = concat!(lanes!("256"), include_str!("distill.wgsl"));
 /// An embedding's lookup, `out[row] = table[ids[row]]`, one element to a
 /// thread, workgroup 64. Parameters: first element, count, width; then the
 /// stored table, `ids` (`u32`), `out`.
@@ -108,10 +139,10 @@ pub const GATHER: &str = include_str!("gather.wgsl");
 /// the positions, the table's gradient. All ids are `u32`.
 pub const SCATTER_ADD: &str = include_str!("scatter_add.wgsl");
 /// Each row's weighted cross entropy against its target and the gradient at
-/// its logits, one row to a thread, workgroup 64. Parameters: first row,
-/// rows, vocabulary; then `logits`, `targets` and `weights` (`f32`, one per
-/// row), `d_logits`, `losses`.
-pub const CROSS_ENTROPY: &str = include_str!("cross_entropy.wgsl");
+/// its logits, one row to a workgroup of 256: dispatch `(rows, 1)`.
+/// Parameters: first row, rows, vocabulary; then `logits`, `targets` and
+/// `weights` (`f32`, one per row), `d_logits`, `losses`.
+pub const CROSS_ENTROPY: &str = concat!(lanes!("256"), include_str!("cross_entropy.wgsl"));
 /// The gradient at the queries of causal self-attention, one (head, row) to a
 /// thread, workgroup `(8, 4)`; each row's `(high, total, centre)` is left for
 /// [`ATTENTION_DKV`]. Parameters: first row, rows, heads, key heads, head

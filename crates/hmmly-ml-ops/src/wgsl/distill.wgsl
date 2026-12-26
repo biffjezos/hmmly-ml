@@ -1,7 +1,8 @@
 // The distillation loss of each row of logits[rows, vocab], times the row's
 // weight, and its gradient at the student's logits, as `distill_loss`: cross
 // entropy against the target blended by alpha with the teacher's softened
-// distribution.
+// distribution. A workgroup owns a row and its invocations split the
+// vocabulary.
 struct Params {
     first: u32,
     count: u32,
@@ -18,26 +19,35 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> d_logits: array<f32>;
 @group(0) @binding(6) var<storage, read_write> losses: array<f32>;
 
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= p.count) { return; }
-    let row = p.first + id.x;
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    if (wid.x >= p.count) { return; }
+    let lane = lid.x;
+    let row = p.first + wid.x;
     let start = row * p.vocab;
     let inverse = 1.0 / p.temperature;
-    var high = -3.0e38;
-    var teacher_high = -3.0e38;
-    for (var i = 0u; i < p.vocab; i++) {
-        high = max(high, logits[start + i]);
-        teacher_high = max(teacher_high, teacher[start + i]);
+    var top = -3.0e38;
+    var teacher_top = -3.0e38;
+    for (var i = lane; i < p.vocab; i += LANES) {
+        top = max(top, logits[start + i]);
+        teacher_top = max(teacher_top, teacher[start + i]);
     }
-    var hard_sum = 0.0;
-    var soft_sum = 0.0;
-    var teacher_sum = 0.0;
-    for (var i = 0u; i < p.vocab; i++) {
-        hard_sum += exp(logits[start + i] - high);
-        soft_sum += exp((logits[start + i] - high) * inverse);
-        teacher_sum += exp((teacher[start + i] - teacher_high) * inverse);
+    let high = lanes_max(lane, top);
+    let teacher_high = lanes_max(lane, teacher_top);
+    var hard_part = 0.0;
+    var soft_part = 0.0;
+    var teacher_part = 0.0;
+    for (var i = lane; i < p.vocab; i += LANES) {
+        hard_part += exp(logits[start + i] - high);
+        soft_part += exp((logits[start + i] - high) * inverse);
+        teacher_part += exp((teacher[start + i] - teacher_high) * inverse);
     }
+    let hard_sum = lanes_sum(lane, hard_part);
+    let soft_sum = lanes_sum(lane, soft_part);
+    let teacher_sum = lanes_sum(lane, teacher_part);
     let log_soft = log(soft_sum);
     let log_teacher = log(teacher_sum);
 
@@ -45,7 +55,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let label = u32(targets[row]);
     let weight = weights[row];
     var divergence = 0.0;
-    for (var i = 0u; i < p.vocab; i++) {
+    for (var i = lane; i < p.vocab; i += LANES) {
         let student = (logits[start + i] - high) * inverse - log_soft;
         let wanted = (teacher[start + i] - teacher_high) * inverse - log_teacher;
         // A token the teacher rules out costs nothing.
@@ -58,7 +68,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let soft = exp(student) - exp(wanted);
         d_logits[start + i] = weight * ((1.0 - p.alpha) * hard + p.alpha * p.temperature * soft);
     }
-    let cross = log(hard_sum) + high - logits[start + label];
-    let scaled = p.temperature * p.temperature * divergence;
-    losses[row] = weight * ((1.0 - p.alpha) * cross + p.alpha * scaled);
+    let kl = lanes_sum(lane, divergence);
+    if (lane == 0u) {
+        let cross = log(hard_sum) + high - logits[start + label];
+        let scaled = p.temperature * p.temperature * kl;
+        losses[row] = weight * ((1.0 - p.alpha) * cross + p.alpha * scaled);
+    }
 }

@@ -173,7 +173,7 @@ pub(crate) fn attention(
     holds(keys, &[seen, heads, head_dim])?;
     holds(values, &[seen, heads, head_dim])?;
     holds(out, &[rows, heads, head_dim])?;
-    two([heads.div_ceil(8), count.div_ceil(4)])
+    two([heads, count])
 }
 
 /// `dy`, `x`, `dx` and `per_row` are `[rows, dim]`, `gain` is `[dim]`.
@@ -197,7 +197,10 @@ pub(crate) fn cross_entropy(
     let rows = end(first, count)?;
     holds(logits, &[rows, vocab])?;
     holds(d_logits, &[rows, vocab])?;
-    elementwise(&[targets, weights, losses], [first, count])
+    for len in [targets, weights, losses] {
+        holds(len, &[rows])?;
+    }
+    two([count, 1])
 }
 
 /// The query rows `[first, first + count)`: `q`, `keys`, `values`, `out`,
