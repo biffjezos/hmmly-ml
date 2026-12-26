@@ -7,14 +7,11 @@ use hmmly_ml_llm::model::{ModelWeights, RMS_EPS};
 use hmmly_ml_ops::number::DType;
 use hmmly_ml_ops::{Activation, wgsl};
 use hmmly_ml_wgpu::{
-    ELEMENTS_PER_DISPATCH, Gpu, Heads, Stored, Values, WORK_PER_DISPATCH, pieces, pipeline, shape,
-    turns, words,
+    DISPATCHES_PER_SUBMIT, ELEMENTS_PER_DISPATCH, Gpu, Heads, Stored, Values, WORK_PER_DISPATCH,
+    pieces, pipeline, shape, turns, words,
 };
 
 use crate::WgpuError;
-
-/// Dispatches sent to the device together.
-const DISPATCHES_PER_SUBMIT: usize = 32;
 
 /// What a model's buffers and dispatches are sized by.
 #[derive(Clone, Copy)]

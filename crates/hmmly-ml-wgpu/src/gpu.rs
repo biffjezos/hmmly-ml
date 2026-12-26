@@ -77,6 +77,8 @@ pub fn pieces(rows: usize, cost: usize, budget: usize) -> impl Iterator<Item = [
 /// Multiplications one dispatch does, about, so that a browser's watchdog
 /// lets it finish.
 pub const WORK_PER_DISPATCH: usize = 1 << 27;
+/// Dispatches to hand to [`Gpu::set_batch`] for work of many small ones.
+pub const DISPATCHES_PER_SUBMIT: usize = 32;
 /// Elements one elementwise dispatch changes.
 pub const ELEMENTS_PER_DISPATCH: usize = 1 << 20;
 
@@ -131,13 +133,43 @@ pub struct Gpu {
 /// Something that lives as long as a [`Gpu`].
 type Guard = Arc<dyn std::any::Any + Send + Sync>;
 
-/// Commands not yet submitted, and the uniform buffers they bind, which are
-/// written again after the next submission.
+/// Commands not yet submitted, the uniform buffers they bind, which are
+/// written again after the next submission, and the storage buffers to free
+/// once it is done.
 struct Batch {
     encoder: Option<wgpu::CommandEncoder>,
     dispatches: usize,
     limit: usize,
     uniforms: Vec<wgpu::Buffer>,
+    dropped: Vec<wgpu::Buffer>,
+}
+
+/// A storage buffer, freed when its last [`Values`] goes. A browser's `wgpu`
+/// does not free a dropped buffer itself: it stays on the card until the page
+/// collects its garbage, which does not see the card's memory fill up.
+struct Owned {
+    buffer: wgpu::Buffer,
+    batch: Arc<Mutex<Batch>>,
+}
+
+impl std::ops::Deref for Owned {
+    type Target = wgpu::Buffer;
+
+    fn deref(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let mut batch = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
+        // Commands that wait may still use it.
+        if batch.encoder.is_none() {
+            self.buffer.destroy();
+        } else {
+            batch.dropped.push(self.buffer.clone());
+        }
+    }
 }
 
 /// The bytes of a kernel's parameters, at most.
@@ -147,7 +179,7 @@ const UNIFORM_BYTES: u64 = 64;
 /// buffer.
 #[derive(Clone)]
 pub struct Values {
-    buffer: wgpu::Buffer,
+    buffer: Arc<Owned>,
     /// The values it holds, as the checks of [`crate::shape`] count them.
     pub len: usize,
 }
@@ -165,6 +197,7 @@ impl Gpu {
             dispatches: 0,
             limit: 1,
             uniforms: Vec::new(),
+            dropped: Vec::new(),
         };
         Self {
             device,
@@ -214,6 +247,9 @@ impl Gpu {
             self.run[1].fetch_add(1, Ordering::Relaxed);
         }
         batch.dispatches = 0;
+        for buffer in batch.dropped.drain(..) {
+            buffer.destroy();
+        }
     }
 
     /// Submits what is waiting.
@@ -262,7 +298,10 @@ impl Gpu {
             | wgpu::BufferUsages::COPY_DST;
         self.made.fetch_add(bytes, Ordering::Relaxed);
         Ok(Values {
-            buffer: self.buffer(bytes, usage),
+            buffer: Arc::new(Owned {
+                buffer: self.buffer(bytes, usage),
+                batch: self.batch.clone(),
+            }),
             len,
         })
     }
@@ -480,7 +519,7 @@ impl Gpu {
             .map(|v| f32::from_le_bytes(*v))
             .collect();
         drop(view);
-        staging.unmap();
+        staging.destroy();
         Ok(out)
     }
 
@@ -589,5 +628,19 @@ mod tests {
                     .all(|(a, b)| a.to_bits() == b.to_bits())
             );
         }
+    }
+
+    #[test]
+    fn a_dropped_buffer_is_freed_after_the_commands_that_use_it() {
+        let gpu = gpu();
+        gpu.set_batch(DISPATCHES_PER_SUBMIT);
+        let from = gpu.upload(&[1.0, 2.0]).unwrap();
+        let to = gpu.zeros(2).unwrap();
+        gpu.copy(&from, &to, 0, 2).unwrap();
+        drop(from);
+        assert_eq!(gpu.batch().dropped.len(), 1);
+        let found = block_on(gpu.guarded(|e| e, gpu.download(&to))).unwrap();
+        assert_eq!(found, [1.0, 2.0]);
+        assert!(gpu.batch().dropped.is_empty());
     }
 }

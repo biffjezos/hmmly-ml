@@ -8,7 +8,7 @@ pub mod shape;
 pub mod test_device;
 
 pub use gpu::{
-    ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, WORK_PER_DISPATCH, padded, params, per_word,
-    pieces, pipeline, words, words_of,
+    DISPATCHES_PER_SUBMIT, ELEMENTS_PER_DISPATCH, Gpu, Stored, Values, WORK_PER_DISPATCH, padded,
+    params, per_word, pieces, pipeline, words, words_of,
 };
 pub use kernels::{Heads, STRETCH, Update, turns};
