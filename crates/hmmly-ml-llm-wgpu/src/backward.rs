@@ -101,7 +101,7 @@ pub(crate) struct Pass<'a> {
 impl Pass<'_> {
     /// Adds to the gradient at `index`, `[out, ins]`, what `dy[rows, out]` at
     /// the output and `x[rows, ins]` at the input give.
-    fn matrix(
+    pub(crate) fn matrix(
         &self,
         dy: &Values,
         x: &Values,
@@ -121,7 +121,7 @@ impl Pass<'_> {
 
     /// The gradient `dx[rows, ins]` at the input of the matrix at `index`,
     /// from `dy[rows, out]` at its output.
-    fn input(
+    pub(crate) fn input(
         &self,
         dy: &Values,
         index: usize,
@@ -138,7 +138,13 @@ impl Pass<'_> {
 
     /// From `dy` at a norm's output: the gradient at its input `x` in `dx`,
     /// and its gain's added to the sum.
-    fn norm(&self, dy: &Values, x: &Values, gain: usize, dx: &Values) -> Result<(), WgpuError> {
+    pub(crate) fn norm(
+        &self,
+        dy: &Values,
+        x: &Values,
+        gain: usize,
+        dx: &Values,
+    ) -> Result<(), WgpuError> {
         let (gpu, back) = (&self.net.gpu, self.back);
         let sizes = [self.rows, self.net.sizes.hidden];
         let buffers = [dy, x, dx, &back.term];
@@ -263,36 +269,7 @@ impl Pass<'_> {
             &back.d_attended,
             [hidden, hidden],
         )?;
-        let buffers = [
-            &acts.k,
-            &acts.v,
-            table,
-            &back.d_attended,
-            &back.d_scores,
-            &back.dq,
-        ];
-        net.gpu.attention_dq_cached(
-            &back.kernels.attention_dq,
-            net.budget,
-            buffers,
-            rows,
-            heads,
-        )?;
-        let buffers = [
-            &acts.q,
-            table,
-            &back.d_attended,
-            &back.d_scores,
-            &back.dk,
-            &back.dv,
-        ];
-        net.gpu.attention_dkv_cached(
-            &back.kernels.attention_dkv,
-            net.budget,
-            buffers,
-            rows,
-            heads,
-        )?;
+        self.attention_gradients(acts, table)?;
         net.rotate(&back.dq, [rows, heads.heads], 0, true)?;
         net.rotate(&back.dk, [rows, heads.kv_heads], 0, true)?;
         self.matrix(
@@ -335,6 +312,44 @@ impl Pass<'_> {
             &back.dy,
         )?;
         net.add(&back.dy, &back.between, wide)
+    }
+
+    /// The gradients at the queries, keys and values, before the rotation's,
+    /// from the one at the attention's output in `back.d_attended`.
+    pub(crate) fn attention_gradients(&self, acts: &Acts, table: &Values) -> Result<(), WgpuError> {
+        let (net, back, rows) = (self.net, self.back, self.rows);
+        let heads = net.sizes.heads;
+        let buffers = [
+            &acts.k,
+            &acts.v,
+            table,
+            &back.d_attended,
+            &back.d_scores,
+            &back.dq,
+        ];
+        net.gpu.attention_dq_cached(
+            &back.kernels.attention_dq,
+            net.budget,
+            buffers,
+            rows,
+            heads,
+        )?;
+        let buffers = [
+            &acts.q,
+            table,
+            &back.d_attended,
+            &back.d_scores,
+            &back.dk,
+            &back.dv,
+        ];
+        net.gpu.attention_dkv_cached(
+            &back.kernels.attention_dkv,
+            net.budget,
+            buffers,
+            rows,
+            heads,
+        )?;
+        Ok(())
     }
 
     /// Runs the layers in reverse from the gradient in `back.dy`, then adds

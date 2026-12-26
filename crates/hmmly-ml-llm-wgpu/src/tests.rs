@@ -1,6 +1,8 @@
 //! The device against the CPU reference, on any adapter there is. One test,
 //! so that one device is at work at a time.
 
+use std::time::Instant;
+
 use hmmly_ml_llm::config::{LayerSharing, ModelConfig};
 use hmmly_ml_llm::generate::{Advance, CpuDecoder, Decoder};
 use hmmly_ml_llm::model::ModelWeights;
@@ -96,6 +98,75 @@ fn training(config: &ModelConfig) {
     assert!(loss.is_finite() && loss > 0.0);
 }
 
+/// The timed paths: a profiled step is a training step, and the others change
+/// nothing.
+fn profiling(config: &ModelConfig) {
+    let config = ModelConfig {
+        layer_sharing: LayerSharing::Off,
+        ..*config
+    };
+    let weights = ModelWeights::init(&config, 3).unwrap();
+    let train = TrainConfig {
+        lr: 1e-2,
+        warmup_steps: 1,
+        total_steps: 20,
+        ..TrainConfig::default()
+    };
+    let start = Instant::now();
+    let mut clock = || start.elapsed().as_secs_f64() * 1000.0;
+    let new = || block_on(WgpuTrainer::on(gpu(), config, &weights, None, 0, 5)).unwrap();
+    let (inputs, targets) = batch(&config, 1);
+
+    let mut plain = new();
+    let expected = block_on(plain.train_step(&inputs, &targets, &train)).unwrap();
+    let expected_weights = block_on(plain.weights()).unwrap();
+    let held = plain.allocated_bytes();
+    // The weights, their gradients and two moments, four bytes each, at least.
+    assert!(held >= 16 * weights.param_count() as u64, "{held}");
+    drop(plain);
+
+    let mut timed = new();
+    let ms = block_on(timed.bench_step(&inputs, &targets, &mut clock)).unwrap();
+    assert!(ms > 0.0);
+    let kernels = block_on(timed.profile_kernels(1, &mut clock)).unwrap();
+    assert!(kernels.len() == 14 && kernels.iter().all(|k| k.ms_each >= 0.0));
+    assert_eq!(timed.steps(), 0);
+    assert_eq!(block_on(timed.optimizer()).unwrap().step, 0);
+    assert!(
+        block_on(timed.weights())
+            .unwrap()
+            .tensors()
+            .eq(weights.tensors())
+    );
+    assert_eq!(timed.allocated_bytes(), held);
+
+    let profile = block_on(timed.profile_step(&inputs, &targets, &train, &mut clock)).unwrap();
+    close("profiled loss", profile.report.loss, expected.loss, 1e-6);
+    assert_eq!(timed.steps(), 1);
+    assert!(profile.dispatches > 0 && profile.submits > 0);
+    let p = profile.phases;
+    let parts = p.zero + p.forward + p.loss + p.backward + p.reduce + p.readback + p.adam;
+    assert!((parts - p.total).abs() < 1e-6, "{p:?}");
+    // What the runs before it left behind would show here.
+    let found = block_on(timed.weights()).unwrap();
+    for (found, expected) in found.tensors().zip(expected_weights.tensors()) {
+        for (&found, &expected) in found.iter().zip(expected) {
+            close("weight after the timed runs", found, expected, 1e-6);
+        }
+    }
+
+    block_on(timed.set_teacher(&Teacher {
+        weights: weights.clone(),
+        config,
+        alpha: 0.5,
+        temperature: 2.0,
+    }))
+    .unwrap();
+    assert!(timed.allocated_bytes() > held);
+    timed.clear_teacher();
+    assert_eq!(timed.allocated_bytes(), held);
+}
+
 /// Past the end of the context, so that the cache is rebuilt.
 fn decoding(config: &ModelConfig) {
     let weights = ModelWeights::init(config, 8).unwrap();
@@ -124,6 +195,7 @@ fn the_device_agrees_with_the_cpu() {
         let config = config(activation);
         training(&config);
         decoding(&config);
+        profiling(&config);
     }
     // Per-layer embeddings are written with, not trained.
     let with_ple = ModelConfig {

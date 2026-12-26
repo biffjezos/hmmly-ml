@@ -1,6 +1,7 @@
 //! Training on the device, a step as [`hmmly_ml_llm::train::Trainer`]'s.
 
 use std::ops::Range;
+use std::sync::atomic::Ordering;
 
 use hmmly_compute::ComputeError;
 use hmmly_compute_wgpu::WgpuDevice;
@@ -20,8 +21,9 @@ use hmmly_ml_wgpu::{
 use crate::WgpuError;
 use crate::backward::{Back, Pass};
 use crate::net::{Acts, Attend, Net};
+use crate::profile::{PhaseTimings, Timer};
 
-struct Kernels {
+pub(crate) struct Kernels {
     cross_entropy: wgpu::ComputePipeline,
     distill: wgpu::ComputePipeline,
     squares: wgpu::ComputePipeline,
@@ -29,12 +31,12 @@ struct Kernels {
 }
 
 /// What the loss of a window is computed with.
-struct Loss {
+pub(crate) struct Loss {
     ids: Values,
-    hidden: Values,
-    normed: Values,
-    logits: Values,
-    d_logits: Values,
+    pub(crate) hidden: Values,
+    pub(crate) normed: Values,
+    pub(crate) logits: Values,
+    pub(crate) d_logits: Values,
     targets: Values,
     weights: Values,
     losses: Values,
@@ -69,40 +71,44 @@ struct Student {
     layout: LayerLayout,
     alpha: f32,
     temperature: f32,
+    /// The bytes of the buffers made for it.
+    bytes: u64,
 }
 
 /// One tensor of the model in training.
-struct Param {
+pub(crate) struct Param {
     /// Its place in the file's order.
     range: Range<usize>,
     decays: bool,
-    m: Stored,
-    v: Stored,
+    pub(crate) m: Stored,
+    pub(crate) v: Stored,
 }
 
 /// A model in training on a wgpu device: the weights, the gradients and the
 /// moments stay there, and a step reads back its loss and gradient norm only.
 pub struct WgpuTrainer {
-    config: ModelConfig,
-    net: Net,
-    kernels: Kernels,
-    grads: Vec<Values>,
-    params: Vec<Param>,
+    pub(crate) config: ModelConfig,
+    pub(crate) net: Net,
+    pub(crate) kernels: Kernels,
+    pub(crate) grads: Vec<Values>,
+    pub(crate) params: Vec<Param>,
     /// Each layer's activations and table of attention weights.
-    acts: Vec<(Acts, Values)>,
-    back: Back,
-    loss: Loss,
+    pub(crate) acts: Vec<(Acts, Values)>,
+    pub(crate) back: Back,
+    pub(crate) loss: Loss,
     /// Partial sums of the squared gradient.
-    sums: Values,
+    pub(crate) sums: Values,
     /// The one row of the file a tensor's buffer is.
-    whole: Values,
+    pub(crate) whole: Values,
     teacher: Option<Student>,
     /// Steps of the optimizer.
-    updates: u64,
+    pub(crate) updates: u64,
     rng: PseudoRandom,
     step: u64,
     /// Set while the weights are updated, and left set if that failed.
-    broken: bool,
+    pub(crate) broken: bool,
+    /// The bytes of the buffers made for the model in training.
+    bytes: u64,
 }
 
 impl WgpuTrainer {
@@ -148,6 +154,8 @@ impl WgpuTrainer {
         seed: u64,
     ) -> Result<Self, WgpuError> {
         check_training(&config).map_err(WgpuError::Unsupported)?;
+        let made = gpu.made();
+        let before = made.load(Ordering::Relaxed);
         let rows = config.context_len;
         let net = Net::new(gpu, &config, weights, rows)?;
         let count = weights.param_count();
@@ -190,7 +198,7 @@ impl WgpuTrainer {
             adamw: build(&wgsl::with_format(wgsl::ADAMW, DType::F32)),
         };
         let partials = grads.iter().map(|g| g.len.div_ceil(STRETCH)).sum();
-        Ok(Self {
+        let mut trainer = Self {
             back: Back::new(&net, rows, band)?,
             loss: Loss::new(&net, rows)?,
             sums: gpu.zeros(partials)?,
@@ -204,9 +212,19 @@ impl WgpuTrainer {
             rng: depth_rng(seed),
             step,
             broken: false,
+            bytes: 0,
             config,
             net,
-        })
+        };
+        trainer.bytes = made.load(Ordering::Relaxed) - before;
+        Ok(trainer)
+    }
+
+    /// The bytes of the storage buffers the trainer holds on the device, a
+    /// teacher's included.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> u64 {
+        self.bytes + self.teacher.as_ref().map_or(0, |teacher| teacher.bytes)
     }
 
     /// Learns from `teacher` as well as from the targets, from the next step
@@ -221,8 +239,10 @@ impl WgpuTrainer {
         let rows = self.config.context_len;
         let student = gpu
             .guarded(WgpuError::Device, async {
+                let made = gpu.made();
+                let before = made.load(Ordering::Relaxed);
                 let net = Net::new(gpu.clone(), &teacher.config, &teacher.weights, rows)?;
-                Ok::<_, WgpuError>(Student {
+                let mut student = Student {
                     acts: Acts::new(&gpu, net.sizes, rows)?,
                     normed: gpu.zeros(rows * net.sizes.hidden)?,
                     logits: gpu.zeros(rows * net.sizes.vocab)?,
@@ -230,8 +250,11 @@ impl WgpuTrainer {
                     layout: teacher.config.layer_layout(None),
                     alpha: teacher.alpha,
                     temperature: teacher.temperature,
+                    bytes: 0,
                     net,
-                })
+                };
+                student.bytes = made.load(Ordering::Relaxed) - before;
+                Ok::<_, WgpuError>(student)
             })
             .await?;
         self.teacher = Some(student);
@@ -273,17 +296,38 @@ impl WgpuTrainer {
         targets: &[u32],
         train: &TrainConfig,
     ) -> Result<StepReport, WgpuError> {
+        self.ready(inputs, targets)?;
+        let depth = self.config.sample_core_loops(&mut self.rng);
+        let layout = self.config.layer_layout(depth);
+        self.step_at(inputs, targets, train, &layout, None).await
+    }
+
+    /// Refuses a broken trainer and a batch it cannot take.
+    pub(crate) fn ready(&self, inputs: &[u32], targets: &[u32]) -> Result<(), WgpuError> {
         if self.broken {
             return Err(WgpuError::Broken);
         }
-        self.check(inputs, targets)?;
+        self.check(inputs, targets)
+    }
+
+    /// One step through the layers of `layout`, timed where there is a
+    /// `timer`.
+    pub(crate) async fn step_at(
+        &mut self,
+        inputs: &[u32],
+        targets: &[u32],
+        train: &TrainConfig,
+        layout: &LayerLayout,
+        mut timer: Option<&mut Timer<'_>>,
+    ) -> Result<StepReport, WgpuError> {
         let lr = train.lr_at(self.step);
         let settings = train.optimizer_settings(lr)?;
-        let depth = self.config.sample_core_loops(&mut self.rng);
-        let layout = self.config.layer_layout(depth);
         let gpu = self.net.gpu.clone();
         let (loss, norm) = gpu
-            .guarded(WgpuError::Device, self.gradients(inputs, targets, &layout))
+            .guarded(
+                WgpuError::Device,
+                self.gradients(inputs, targets, layout, timer.as_deref_mut()),
+            )
             .await?;
         if !loss.is_finite() || !norm.is_finite() {
             return Err(ModelError::Diverged.into());
@@ -293,7 +337,8 @@ impl WgpuTrainer {
         let factor = clip_factor(norm, train.grad_clip) * mean;
         self.broken = true;
         gpu.guarded(WgpuError::Device, async {
-            self.update(lr, factor, settings.beta2, settings.weight_decay)
+            self.update(lr, factor, settings.beta2, settings.weight_decay)?;
+            self.lap(&mut timer, |p| &mut p.adam).await
         })
         .await?;
         self.broken = false;
@@ -423,11 +468,12 @@ impl WgpuTrainer {
 
     /// Fills the gradients with the sum over the batch's windows. Returns the
     /// mean loss and the norm of the mean gradient.
-    async fn gradients(
+    pub(crate) async fn gradients(
         &self,
         inputs: &[u32],
         targets: &[u32],
         layout: &LayerLayout,
+        mut timer: Option<&mut Timer<'_>>,
     ) -> Result<(f32, f32), WgpuError> {
         let gpu = &self.net.gpu;
         let window = self.config.context_len;
@@ -436,34 +482,35 @@ impl WgpuTrainer {
             gpu.clear(gradient);
         }
         let losses = gpu.zeros(inputs.len())?;
-        let pass = Pass {
-            net: &self.net,
-            back: &self.back,
-            grads: &self.grads,
-            rows: window,
-        };
+        let pass = self.pass();
+        self.lap(&mut timer, |p| &mut p.zero).await?;
         for (index, (input, target)) in inputs
             .chunks(window)
             .zip(targets.chunks(window))
             .enumerate()
         {
             self.forward(input, target, layout)?;
+            self.lap(&mut timer, |p| &mut p.forward).await?;
             match &self.teacher {
                 None => self.cross_entropy()?,
                 Some(teacher) => self.distill(input, teacher)?,
             }
             gpu.copy(&self.loss.losses, &losses, index * window, window)?;
+            self.lap(&mut timer, |p| &mut p.loss).await?;
             let last = &self.loss.hidden;
             pass.head(&self.loss.d_logits, &self.loss.normed, last)?;
             pass.layers(layout, &self.acts, input)?;
+            self.lap(&mut timer, |p| &mut p.backward).await?;
         }
         let mut offset = 0;
         for gradient in &self.grads {
             let buffers = [gradient, &self.sums];
             offset += gpu.squares(&self.kernels.squares, buffers, offset)?;
         }
+        self.lap(&mut timer, |p| &mut p.reduce).await?;
         let losses = gpu.download(&losses).await?;
         let sums = gpu.download(&self.sums).await?;
+        self.lap(&mut timer, |p| &mut p.readback).await?;
         let squares: f64 = sums.iter().map(|&v| f64::from(v)).sum();
         #[expect(clippy::cast_precision_loss, reason = "windows in a batch")]
         let mean = 1.0 / windows as f32;
@@ -475,8 +522,38 @@ impl WgpuTrainer {
         Ok((losses.iter().sum::<f32>() * mean, norm * mean))
     }
 
+    pub(crate) fn pass(&self) -> Pass<'_> {
+        Pass {
+            net: &self.net,
+            back: &self.back,
+            grads: &self.grads,
+            rows: self.config.context_len,
+        }
+    }
+
+    /// Returns once the device has done all it was given: it reads a value
+    /// back.
+    pub(crate) async fn sync(&self) -> Result<(), WgpuError> {
+        self.net.gpu.download_first(&self.whole, 1).await?;
+        Ok(())
+    }
+
+    /// Waits for the device and counts the time since the last lap to
+    /// `phase`, where there is a `timer`.
+    async fn lap(
+        &self,
+        timer: &mut Option<&mut Timer<'_>>,
+        phase: fn(&mut PhaseTimings) -> &mut f64,
+    ) -> Result<(), WgpuError> {
+        if let Some(timer) = timer {
+            self.sync().await?;
+            timer.lap(phase);
+        }
+        Ok(())
+    }
+
     /// Updates the weights with the gradients times `factor`.
-    fn update(
+    pub(crate) fn update(
         &mut self,
         lr: f32,
         factor: f32,
