@@ -52,7 +52,7 @@ fn weight_bytes(config: &GeneratorConfig) -> Result<u64, ConfigError> {
 }
 
 fn tokens(config: &GeneratorConfig) -> u64 {
-    (config.context_frames + config.memory_tokens) as u64
+    (config.context_frames as u64).saturating_add(config.memory_tokens as u64)
 }
 
 /// Attention workspace for the worst case of a full score matrix.

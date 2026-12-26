@@ -14,17 +14,12 @@ use crate::artifact::MusicTransformer;
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, FRAME_RATE, GeneratorConfig};
 use crate::model::{BOS, Cache, ForwardError, Frame, next_state};
 
-/// The lowest sampling temperature.
-pub const MIN_TEMPERATURE: f32 = 0.05;
-/// The highest sampling temperature.
-pub const MAX_TEMPERATURE: f32 = 2.0;
-
 /// How to generate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GenerateOptions {
     /// Length in seconds; 0 runs until cancelled.
     pub seconds: u32,
-    /// From [`MIN_TEMPERATURE`] to [`MAX_TEMPERATURE`].
+    /// Above 0; 1 leaves the scores as they are.
     pub temperature: f32,
     /// Sample among this many most likely tokens; 0 means all of them.
     pub top_k: usize,
@@ -149,7 +144,7 @@ pub async fn generate(
     cancel: &AtomicBool,
     on_chunk: impl AsyncFnMut(&[Frame]) -> ControlFlow<()>,
 ) -> Result<(), GenerateError> {
-    if !(MIN_TEMPERATURE..=MAX_TEMPERATURE).contains(&options.temperature) {
+    if !(options.temperature.is_finite() && options.temperature > 0.0) {
         return Err(GenerateError::Option("temperature"));
     }
     if options.top_k > CODEBOOK_SIZE {
@@ -365,8 +360,9 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        assert_eq!(refused(|o| o.temperature = 0.01), "temperature");
+        assert_eq!(refused(|o| o.temperature = 0.0), "temperature");
         assert_eq!(refused(|o| o.temperature = f32::NAN), "temperature");
+        assert_eq!(refused(|o| o.temperature = f32::INFINITY), "temperature");
         assert_eq!(refused(|o| o.top_k = 1025), "top_k");
     }
 

@@ -84,7 +84,7 @@ pub struct Example {
 pub struct Settings {
     /// Passes over the training data, 1 to 100.
     pub epochs: u32,
-    /// 1e-7 to 1e-2.
+    /// Above 0.
     pub learning_rate: f32,
     /// Steps between checkpoints, 1 to 100000.
     pub checkpoint_every: u32,
@@ -107,7 +107,7 @@ impl Settings {
         let pick = |ok: bool, new, old| if ok { new } else { old };
         Self {
             epochs: pick(requested.epochs >= 1, requested.epochs, self.epochs),
-            learning_rate: if (1e-7..=1e-2).contains(&requested.learning_rate) {
+            learning_rate: if requested.learning_rate.is_finite() && requested.learning_rate > 0.0 {
                 requested.learning_rate
             } else {
                 self.learning_rate
