@@ -106,18 +106,14 @@ impl Settings {
     pub fn updated(self, requested: Self) -> Self {
         let pick = |ok: bool, new, old| if ok { new } else { old };
         Self {
-            epochs: pick(
-                (1..=100).contains(&requested.epochs),
-                requested.epochs,
-                self.epochs,
-            ),
+            epochs: pick(requested.epochs >= 1, requested.epochs, self.epochs),
             learning_rate: if (1e-7..=1e-2).contains(&requested.learning_rate) {
                 requested.learning_rate
             } else {
                 self.learning_rate
             },
             checkpoint_every: pick(
-                (1..=100_000).contains(&requested.checkpoint_every),
+                requested.checkpoint_every >= 1,
                 requested.checkpoint_every,
                 self.checkpoint_every,
             ),

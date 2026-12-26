@@ -447,9 +447,10 @@ pub fn next_state(
     Ok(rmsnorm_fwd(&memory, &vec![1.0; d], rows, d, EPS)?.0)
 }
 
-/// A frame count, at most `MAX_CONTEXT_FRAMES`, as a float.
+/// A frame count as a float.
+#[expect(clippy::cast_precision_loss, reason = "only the divisor of a mean")]
 fn count_as_f32(count: usize) -> f32 {
-    f32::from(u16::try_from(count).unwrap_or(u16::MAX))
+    count as f32
 }
 
 pub(crate) fn add(to: &mut [f32], from: &[f32]) {

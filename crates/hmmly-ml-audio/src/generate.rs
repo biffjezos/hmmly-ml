@@ -14,8 +14,6 @@ use crate::artifact::MusicTransformer;
 use crate::config::{CODEBOOK_SIZE, CODEBOOKS, FRAME_RATE, GeneratorConfig};
 use crate::model::{BOS, Cache, ForwardError, Frame, next_state};
 
-/// The longest song of a fixed length: one hour.
-pub const MAX_SECONDS: u32 = 3600;
 /// The lowest sampling temperature.
 pub const MIN_TEMPERATURE: f32 = 0.05;
 /// The highest sampling temperature.
@@ -24,7 +22,7 @@ pub const MAX_TEMPERATURE: f32 = 2.0;
 /// How to generate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GenerateOptions {
-    /// Length in seconds, at most [`MAX_SECONDS`]; 0 runs until cancelled.
+    /// Length in seconds; 0 runs until cancelled.
     pub seconds: u32,
     /// From [`MIN_TEMPERATURE`] to [`MAX_TEMPERATURE`].
     pub temperature: f32,
@@ -151,18 +149,17 @@ pub async fn generate(
     cancel: &AtomicBool,
     on_chunk: impl AsyncFnMut(&[Frame]) -> ControlFlow<()>,
 ) -> Result<(), GenerateError> {
-    if options.seconds > MAX_SECONDS {
-        return Err(GenerateError::Option("seconds"));
-    }
     if !(MIN_TEMPERATURE..=MAX_TEMPERATURE).contains(&options.temperature) {
         return Err(GenerateError::Option("temperature"));
     }
     if options.top_k > CODEBOOK_SIZE {
         return Err(GenerateError::Option("top_k"));
     }
-    // At most 3600 * 150, which fits every usize this builds for.
-    let frames = (options.seconds > 0)
-        .then(|| usize::try_from(options.seconds * FRAME_RATE).unwrap_or(usize::MAX));
+    // A song longer than a `usize` of frames has no end that can be reached.
+    let frames = (options.seconds > 0).then(|| {
+        let frames = u64::from(options.seconds) * u64::from(FRAME_RATE);
+        usize::try_from(frames).unwrap_or(usize::MAX)
+    });
     song(engine, frames, options, cancel, on_chunk).await
 }
 
@@ -198,13 +195,16 @@ async fn song(
 
     while left != Some(0) {
         let count = left.map_or(config.chunk_frames, |n| n.min(config.chunk_frames));
-        let mut frames = history.clone();
+        let mut frames = Vec::new();
+        room(&mut frames, history.len() + 1)?;
+        frames.extend_from_slice(&history);
         frames.push([BOS; CODEBOOKS]);
         let mut memory_out = engine.start(state.as_deref(), &frames).await?;
         let mut row = memory_out[memory_out.len() - d..].to_vec();
         memory_out.truncate(memory * d);
 
-        let mut chunk = Vec::with_capacity(count);
+        let mut chunk = Vec::new();
+        room(&mut chunk, count)?;
         let mut frame_outputs = Vec::new();
         for _ in 0..count {
             if cancel.load(Ordering::Relaxed) {
@@ -218,10 +218,12 @@ async fn song(
             // The output at the new frame predicts the next one, and the
             // last one still counts towards the memory.
             row = engine.step(frame).await?;
+            room(&mut frame_outputs, row.len())?;
             frame_outputs.extend_from_slice(&row);
         }
 
         state = Some(next_state(memory_out, &frame_outputs, d)?);
+        room(&mut history, chunk.len())?;
         history.extend_from_slice(&chunk);
         history.drain(..history.len().saturating_sub(max_history));
         left = left.map(|n| n - count);
@@ -230,6 +232,13 @@ async fn song(
         }
     }
     Ok(())
+}
+
+/// Makes room for `more` values, refusing instead of aborting when memory is
+/// short.
+fn room<T>(to: &mut Vec<T>, more: usize) -> Result<(), GenerateError> {
+    to.try_reserve(more)
+        .map_err(|_| ForwardError::Memory.into())
 }
 
 /// Draws one token from `logits` at `temperature`, among the `top_k` highest
@@ -356,10 +365,26 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        assert_eq!(refused(|o| o.seconds = 3601), "seconds");
         assert_eq!(refused(|o| o.temperature = 0.01), "temperature");
         assert_eq!(refused(|o| o.temperature = f32::NAN), "temperature");
         assert_eq!(refused(|o| o.top_k = 1025), "top_k");
+    }
+
+    #[test]
+    fn a_chunk_that_cannot_be_held_is_an_error() {
+        let tiny = tiny();
+        let mut config = tiny.config().clone();
+        config.context_frames = usize::MAX / 4;
+        config.chunk_frames = usize::MAX / 4;
+        let weights = tiny.weights().to_vec();
+        let model = MusicTransformer::from_weights("huge", config, weights).unwrap();
+        let run = block_on(model.generate(GREEDY, &AtomicBool::new(false), async |_| {
+            ControlFlow::Break(())
+        }));
+        assert!(
+            matches!(run, Err(GenerateError::Forward(ForwardError::Memory))),
+            "{run:?}"
+        );
     }
 
     #[test]

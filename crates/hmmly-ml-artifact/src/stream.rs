@@ -146,15 +146,14 @@ pub fn read_values(
     dtype: DType,
     count: usize,
 ) -> Result<Vec<f32>, StreamError> {
+    // `count` is a file's word: room is made for what arrives, not for it.
     let mut values = Vec::new();
-    values
-        .try_reserve_exact(count)
-        .map_err(|_| StreamError::Memory)?;
     let mut buffer = vec![0; CHUNK_BYTES];
     while values.len() < count {
         let take = (count - values.len()).min(CHUNK_BYTES / size(dtype));
         let chunk = &mut buffer[..take * size(dtype)];
         source.read_exact(chunk)?;
+        values.try_reserve(take).map_err(|_| StreamError::Memory)?;
         values.extend(chunk.chunks_exact(size(dtype)).map(|v| decode(dtype, v)));
         if values[values.len() - take..].iter().any(|v| !v.is_finite()) {
             return Err(StreamError::NotFinite);
@@ -174,10 +173,10 @@ pub fn read_weights(
     sha256: &str,
 ) -> Result<Vec<f32>, StreamError> {
     let mut weights = Vec::new();
-    weights
-        .try_reserve_exact(count)
-        .map_err(|_| StreamError::Memory)?;
     read_payload::<StreamError>(source, dtype, count, sha256, |_, values| {
+        weights
+            .try_reserve(values.len())
+            .map_err(|_| StreamError::Memory)?;
         weights.extend_from_slice(values);
         Ok(())
     })?;
@@ -209,6 +208,15 @@ pub fn end(source: &mut impl Read) -> Result<(), StreamError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_count_no_file_holds_is_an_error_not_an_allocation() {
+        let mut source: &[u8] = &[0; 8];
+        assert!(matches!(
+            read_values(&mut source, DType::F32, usize::MAX),
+            Err(StreamError::Io(_))
+        ));
+    }
 
     #[test]
     fn weights_must_be_complete_finite_and_match_their_hash() {

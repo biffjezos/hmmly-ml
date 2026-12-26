@@ -31,7 +31,10 @@ impl MusicTransformer {
             (layers..bank).contains(&i) && (i - layers) % block >= matrices
                 || i >= update && i - update >= matrices
         };
-        #[expect(clippy::cast_precision_loss, reason = "a width of at most 4096")]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "only the scale of the initial weights"
+        )]
         let scale = (2.0 / d as f32).sqrt();
         let mut random = PseudoRandom::seed_from_u64(seed);
         let mut weights = Vec::new();
