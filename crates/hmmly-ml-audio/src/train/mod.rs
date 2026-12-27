@@ -82,11 +82,11 @@ pub struct Example {
 /// The settings that may change while a run goes on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
-    /// Passes over the training data, 1 to 100.
+    /// Passes over the training data, at least 1.
     pub epochs: u32,
     /// Above 0.
     pub learning_rate: f32,
-    /// Steps between checkpoints, 1 to 100000.
+    /// Steps between checkpoints, at least 1.
     pub checkpoint_every: u32,
 }
 
