@@ -429,12 +429,12 @@ dependencies = [
 [[package]]
 name = "hmmly-audio"
 version = "0.1.0"
-source = "git+https://github.com/biffjezos/hmmly-media?rev=eacf492fc527d117052a2c74deb3bdcd412bb93d#eacf492fc527d117052a2c74deb3bdcd412bb93d"
+source = "git+https://github.com/biffjezos/hmmly-media?rev=6d725c222d3b691de7ecefe5b999c904f854fa6b#6d725c222d3b691de7ecefe5b999c904f854fa6b"
 
 [[package]]
 name = "hmmly-codec-tokens"
 version = "0.1.0"
-source = "git+https://github.com/biffjezos/hmmly-media?rev=eacf492fc527d117052a2c74deb3bdcd412bb93d#eacf492fc527d117052a2c74deb3bdcd412bb93d"
+source = "git+https://github.com/biffjezos/hmmly-media?rev=6d725c222d3b691de7ecefe5b999c904f854fa6b#6d725c222d3b691de7ecefe5b999c904f854fa6b"
 dependencies = [
  "serde",
  "serde_json",
@@ -673,12 +673,12 @@ dependencies = [
 [[package]]
 name = "hmmly-pseudorandom"
 version = "0.1.0"
-source = "git+https://github.com/biffjezos/hmmly-media?rev=eacf492fc527d117052a2c74deb3bdcd412bb93d#eacf492fc527d117052a2c74deb3bdcd412bb93d"
+source = "git+https://github.com/biffjezos/hmmly-media?rev=6d725c222d3b691de7ecefe5b999c904f854fa6b#6d725c222d3b691de7ecefe5b999c904f854fa6b"
 
 [[package]]
 name = "hmmly-tokenizer"
 version = "0.1.0"
-source = "git+https://github.com/biffjezos/hmmly-media?rev=eacf492fc527d117052a2c74deb3bdcd412bb93d#eacf492fc527d117052a2c74deb3bdcd412bb93d"
+source = "git+https://github.com/biffjezos/hmmly-media?rev=6d725c222d3b691de7ecefe5b999c904f854fa6b#6d725c222d3b691de7ecefe5b999c904f854fa6b"
 dependencies = [
  "hmmly-pseudorandom",
 ]
