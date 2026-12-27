@@ -3,12 +3,13 @@
 //! and `hmmly-codec-tokens` holds them.
 
 use hmmly_audio::AudioError;
-use hmmly_audio::encodec::{Frame as AudioFrame, Framer, InputConverter, SEGMENT};
+use hmmly_audio::encodec::{Frame as AudioSegment, Framer, InputConverter, SEGMENT};
 use hmmly_codec_tokens::{Segment, TokenFile};
 use hmmly_compute::ComputeError;
 use thiserror::Error;
 
 use super::{DeviceCodecError, SegmentEncoder};
+use crate::model::Frame;
 
 /// How audio reaches the encoder. It changes whenever the same recording would
 /// give the encoder other samples, so tokens stored under another version are
@@ -33,6 +34,126 @@ pub enum TokenizeError {
     Broken,
 }
 
+/// A recording being cut into the segments the encoder takes, for a caller
+/// that encodes them elsewhere, such as on several workers: each segment's
+/// `samples` go to [`SegmentEncoder::encode_segment`] on their own, in any
+/// order, and [`Assembly::tokens`] puts the results together. The file is the
+/// one [`Tokenization`] makes.
+pub struct Segmenter {
+    channels: usize,
+    converter: InputConverter,
+    framer: Framer,
+    sample_count: u64,
+    scales: Vec<f64>,
+    broken: bool,
+}
+
+impl Segmenter {
+    /// Starts a recording of `channels` interleaved channels at `source_rate`
+    /// Hz.
+    ///
+    /// # Errors
+    /// [`AudioError`] for a rate or channel count that is not accepted.
+    pub fn new(source_rate: u32, channels: usize) -> Result<Self, AudioError> {
+        Ok(Self {
+            channels,
+            converter: InputConverter::new(source_rate, channels)?,
+            framer: Framer::new(),
+            sample_count: 0,
+            scales: Vec::new(),
+            broken: false,
+        })
+    }
+
+    /// Takes the next piece, of any length in whole frames, and returns the
+    /// segments it completes. A piece with a partial frame or a value that is
+    /// not finite is refused and changes nothing. A long piece's segments are
+    /// all held at once.
+    ///
+    /// # Errors
+    /// [`TokenizeError`].
+    pub fn push(&mut self, interleaved: &[f32]) -> Result<Vec<AudioSegment>, TokenizeError> {
+        self.check(interleaved)?;
+        // Until the whole piece is through, a failure leaves a gap.
+        self.broken = true;
+        let audio = self.converter.push_interleaved(interleaved)?;
+        self.sample_count += audio.frames() as u64;
+        let segments = self.framer.push(&audio)?;
+        self.scales
+            .extend(segments.iter().map(|s| f64::from(s.scale)));
+        self.broken = false;
+        Ok(segments)
+    }
+
+    /// Ends the recording: its last segments, and what turns the codes of all
+    /// of them into the token file.
+    ///
+    /// # Errors
+    /// [`TokenizeError`].
+    pub fn finish(mut self) -> Result<(Vec<AudioSegment>, Assembly), TokenizeError> {
+        if self.broken {
+            return Err(TokenizeError::Broken);
+        }
+        let audio = self.converter.finish()?;
+        self.sample_count += audio.frames() as u64;
+        let mut segments = self.framer.push(&audio)?;
+        segments.extend(self.framer.finish());
+        self.scales
+            .extend(segments.iter().map(|s| f64::from(s.scale)));
+        let assembly = Assembly {
+            sample_count: self.sample_count,
+            scales: self.scales,
+        };
+        Ok((segments, assembly))
+    }
+
+    fn check(&self, interleaved: &[f32]) -> Result<(), TokenizeError> {
+        if self.broken {
+            return Err(TokenizeError::Broken);
+        }
+        if !interleaved.len().is_multiple_of(self.channels) {
+            return Err(AudioError::PartialFrame.into());
+        }
+        if !interleaved.iter().all(|s| s.is_finite()) {
+            return Err(AudioError::NonFinite.into());
+        }
+        Ok(())
+    }
+}
+
+/// What a finished [`Segmenter`] knows of its recording beside the codes.
+#[derive(Debug)]
+pub struct Assembly {
+    sample_count: u64,
+    scales: Vec<f64>,
+}
+
+impl Assembly {
+    /// The number of segments the recording was cut into.
+    #[must_use]
+    pub fn segments(&self) -> usize {
+        self.scales.len()
+    }
+
+    /// The token file, from the codes of every segment in the order the
+    /// segments were handed out.
+    ///
+    /// # Errors
+    /// [`TokenizeError::Broken`] unless there are codes for each of them.
+    pub fn tokens(self, codes: Vec<Vec<Frame>>) -> Result<TokenFile, TokenizeError> {
+        if codes.len() != self.scales.len() {
+            return Err(TokenizeError::Broken);
+        }
+        let segments = (self.scales.into_iter().zip(codes))
+            .map(|(scale, frames)| Segment { scale, frames })
+            .collect();
+        Ok(TokenFile {
+            sample_count: self.sample_count,
+            segments,
+        })
+    }
+}
+
 /// A recording being tokenized, fed piece by piece. The result does not depend
 /// on how the recording is cut into pieces, and only the segment being worked
 /// on is held beside the ids. Its futures are not `Send`.
@@ -41,10 +162,8 @@ pub enum TokenizeError {
 /// next one; returning false stops with [`TokenizeError::Stopped`].
 pub struct Tokenization<E> {
     encoder: E,
-    channels: usize,
-    converter: InputConverter,
-    framer: Framer,
-    tokens: TokenFile,
+    segmenter: Segmenter,
+    codes: Vec<Vec<Frame>>,
     broken: bool,
 }
 
@@ -57,13 +176,8 @@ impl<E: SegmentEncoder> Tokenization<E> {
     pub fn new(encoder: E, source_rate: u32, channels: usize) -> Result<Self, AudioError> {
         Ok(Self {
             encoder,
-            channels,
-            converter: InputConverter::new(source_rate, channels)?,
-            framer: Framer::new(),
-            tokens: TokenFile {
-                sample_count: 0,
-                segments: Vec::new(),
-            },
+            segmenter: Segmenter::new(source_rate, channels)?,
+            codes: Vec::new(),
             broken: false,
         })
     }
@@ -82,19 +196,12 @@ impl<E: SegmentEncoder> Tokenization<E> {
         if self.broken {
             return Err(TokenizeError::Broken);
         }
-        if !interleaved.len().is_multiple_of(self.channels) {
-            return Err(AudioError::PartialFrame.into());
-        }
-        if !interleaved.iter().all(|s| s.is_finite()) {
-            return Err(AudioError::NonFinite.into());
-        }
+        self.segmenter.check(interleaved)?;
         // Until the whole piece is through, a failure leaves a gap.
         self.broken = true;
-        for piece in interleaved.chunks(SEGMENT * self.channels) {
-            let audio = self.converter.push_interleaved(piece)?;
-            self.tokens.sample_count += audio.frames() as u64;
-            for segment in self.framer.push(&audio)? {
-                encode(&self.encoder, &mut self.tokens, segment, &mut progress).await?;
+        for piece in interleaved.chunks(SEGMENT * self.segmenter.channels) {
+            for segment in self.segmenter.push(piece)? {
+                encode(&self.encoder, &mut self.codes, segment, &mut progress).await?;
             }
         }
         self.broken = false;
@@ -112,31 +219,24 @@ impl<E: SegmentEncoder> Tokenization<E> {
         if self.broken {
             return Err(TokenizeError::Broken);
         }
-        let audio = self.converter.finish()?;
-        self.tokens.sample_count += audio.frames() as u64;
-        let mut segments = self.framer.push(&audio)?;
-        segments.extend(self.framer.finish());
+        let (segments, assembly) = self.segmenter.finish()?;
         for segment in segments {
-            encode(&self.encoder, &mut self.tokens, segment, &mut progress).await?;
+            encode(&self.encoder, &mut self.codes, segment, &mut progress).await?;
         }
-        Ok(self.tokens)
+        assembly.tokens(self.codes)
     }
 }
 
 async fn encode(
     encoder: &impl SegmentEncoder,
-    tokens: &mut TokenFile,
-    segment: AudioFrame,
+    codes: &mut Vec<Vec<Frame>>,
+    segment: AudioSegment,
     progress: &mut impl FnMut(usize) -> bool,
 ) -> Result<(), TokenizeError> {
-    if !progress(tokens.segments.len()) {
+    if !progress(codes.len()) {
         return Err(TokenizeError::Stopped);
     }
-    let frames = encoder.encode_segment(&segment.samples).await?;
-    tokens.segments.push(Segment {
-        scale: f64::from(segment.scale),
-        frames,
-    });
+    codes.push(encoder.encode_segment(&segment.samples).await?);
     Ok(())
 }
 
@@ -147,7 +247,6 @@ mod tests {
     use pollster::block_on;
 
     use super::*;
-    use crate::model::Frame;
 
     /// Numbers the ids of each segment, one per 320 samples.
     struct Counting;
@@ -202,6 +301,39 @@ mod tests {
         ));
         assert!(matches!(
             block_on(run.finish(|_| true)),
+            Err(TokenizeError::Broken)
+        ));
+    }
+
+    #[test]
+    fn segments_encoded_apart_and_out_of_order_make_the_same_file() {
+        let audio = vec![0.25; 130_000 * 2];
+        let mut cut = Segmenter::new(48_000, 2).unwrap();
+        let mut segments = Vec::new();
+        for piece in audio.chunks(30_002) {
+            segments.extend(cut.push(piece).unwrap());
+        }
+        let (rest, assembly) = cut.finish().unwrap();
+        segments.extend(rest);
+        assert_eq!(assembly.segments(), segments.len());
+        let mut codes: Vec<_> = segments
+            .iter()
+            .rev()
+            .map(|s| block_on(Counting.encode_segment(&s.samples)).unwrap())
+            .collect();
+        codes.reverse();
+        let file = assembly.tokens(codes).unwrap();
+        assert_eq!(file, tokenize(1, 48_000, 2, 130_000));
+    }
+
+    #[test]
+    fn a_file_needs_the_codes_of_every_segment() {
+        let mut cut = Segmenter::new(48_000, 2).unwrap();
+        cut.push(&[0.0; 200]).unwrap();
+        let (segments, assembly) = cut.finish().unwrap();
+        assert_eq!(segments.len(), 1);
+        assert!(matches!(
+            assembly.tokens(Vec::new()),
             Err(TokenizeError::Broken)
         ));
     }
