@@ -61,8 +61,8 @@ hmmly-compute-wgpu = { path = "crates/hmmly-compute-wgpu" }
 hmmly-ml-artifact = { path = "crates/hmmly-ml-artifact" }
 hmmly-ml-ops = { path = "crates/hmmly-ml-ops" }
 # hmmly-media, pinned to one commit; all lines and deny.toml move together.
-hmmly-audio = { git = "https://github.com/biffjezos/hmmly-media", rev = "eacf492fc527d117052a2c74deb3bdcd412bb93d" }
-hmmly-codec-tokens = { git = "https://github.com/biffjezos/hmmly-media", rev = "eacf492fc527d117052a2c74deb3bdcd412bb93d" }
-hmmly-pseudorandom = { git = "https://github.com/biffjezos/hmmly-media", rev = "eacf492fc527d117052a2c74deb3bdcd412bb93d" }
-hmmly-tokenizer = { git = "https://github.com/biffjezos/hmmly-media", rev = "eacf492fc527d117052a2c74deb3bdcd412bb93d" }
+hmmly-audio = { git = "https://github.com/biffjezos/hmmly-media", rev = "6d725c222d3b691de7ecefe5b999c904f854fa6b" }
+hmmly-codec-tokens = { git = "https://github.com/biffjezos/hmmly-media", rev = "6d725c222d3b691de7ecefe5b999c904f854fa6b" }
+hmmly-pseudorandom = { git = "https://github.com/biffjezos/hmmly-media", rev = "6d725c222d3b691de7ecefe5b999c904f854fa6b" }
+hmmly-tokenizer = { git = "https://github.com/biffjezos/hmmly-media", rev = "6d725c222d3b691de7ecefe5b999c904f854fa6b" }
 hmmly-ml-session = { path = "crates/hmmly-ml-session" }
