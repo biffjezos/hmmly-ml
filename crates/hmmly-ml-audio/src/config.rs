@@ -363,6 +363,23 @@ mod tests {
     }
 
     #[test]
+    fn the_recommended_genre_model_has_about_58_75_million_parameters() {
+        let config = GeneratorConfig::new(
+            Shape {
+                layers: 12,
+                hidden_size: 512,
+                attention_heads: 8,
+                feed_forward_size: 2048,
+                context_frames: 2048,
+                chunk_frames: 512,
+                memory_tokens: 32,
+            },
+            Precision::Bfloat16,
+        );
+        assert_eq!(config.parameter_count(), Ok(58_749_952));
+    }
+
+    #[test]
     fn a_model_of_any_size_is_counted_until_the_numbers_run_out() {
         type Change = fn(&mut GeneratorConfig);
         let mut config = base();
