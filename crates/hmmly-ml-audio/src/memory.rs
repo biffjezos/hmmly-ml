@@ -78,18 +78,20 @@ mod tests {
 
     #[test]
     fn chunk_size_repartitions_context_without_changing_peak_memory_estimates() {
-        let make = |chunk_frames| GeneratorConfig::new(
-            Shape {
-                layers: 12,
-                hidden_size: 512,
-                attention_heads: 8,
-                feed_forward_size: 2048,
-                context_frames: 2048,
-                chunk_frames,
-                memory_tokens: 32,
-            },
-            Precision::Bfloat16,
-        );
+        let make = |chunk_frames| {
+            GeneratorConfig::new(
+                Shape {
+                    layers: 12,
+                    hidden_size: 512,
+                    attention_heads: 8,
+                    feed_forward_size: 2048,
+                    context_frames: 2048,
+                    chunk_frames,
+                    memory_tokens: 32,
+                },
+                Precision::Bfloat16,
+            )
+        };
         let short = make(512);
         let longer = make(1024);
         assert_eq!(tokens(&short), 2080);
