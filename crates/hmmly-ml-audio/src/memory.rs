@@ -51,6 +51,9 @@ fn weight_bytes(config: &GeneratorConfig) -> Result<u64, ConfigError> {
     Ok(config.parameter_count()? * size(config.precision.dtype()) as u64)
 }
 
+// Training and generation each process at most context_frames of audio
+// positions plus the recurrent memory bank. chunk_frames changes how that
+// context is split between history and new frames, not the maximum positions.
 fn tokens(config: &GeneratorConfig) -> u64 {
     (config.context_frames as u64).saturating_add(config.memory_tokens as u64)
 }
@@ -72,6 +75,28 @@ mod tests {
     use crate::config::{Precision, Shape};
 
     use super::*;
+
+    #[test]
+    fn chunk_size_repartitions_context_without_changing_peak_memory_estimates() {
+        let make = |chunk_frames| GeneratorConfig::new(
+            Shape {
+                layers: 12,
+                hidden_size: 512,
+                attention_heads: 8,
+                feed_forward_size: 2048,
+                context_frames: 2048,
+                chunk_frames,
+                memory_tokens: 32,
+            },
+            Precision::Bfloat16,
+        );
+        let short = make(512);
+        let longer = make(1024);
+        assert_eq!(tokens(&short), 2080);
+        assert_eq!(tokens(&longer), 2080);
+        assert_eq!(training_bytes(&short), training_bytes(&longer));
+        assert_eq!(generation_bytes(&short), generation_bytes(&longer));
+    }
 
     /// The figures fahrstuhlmusik showed for its example model.
     #[test]
