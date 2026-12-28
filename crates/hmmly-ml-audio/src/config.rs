@@ -15,7 +15,7 @@ pub const CODEC_FORMAT_VERSION: u32 = 1;
 pub const CODEBOOKS: usize = 4;
 /// Entries per codebook; also the BOS id.
 pub const CODEBOOK_SIZE: usize = 1024;
-/// Codec timing is owned by hmmly-media's EnCodec token-format contract.
+/// Codec timing is owned by hmmly-media's `EnCodec` token-format contract.
 pub use hmmly_codec_tokens::{FRAME_RATE, SAMPLE_RATE};
 
 /// The numeric type the weights are stored in.
