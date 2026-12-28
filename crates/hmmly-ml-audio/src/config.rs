@@ -15,10 +15,8 @@ pub const CODEC_FORMAT_VERSION: u32 = 1;
 pub const CODEBOOKS: usize = 4;
 /// Entries per codebook; also the BOS id.
 pub const CODEBOOK_SIZE: usize = 1024;
-/// Frames per second of audio.
-pub const FRAME_RATE: u32 = 150;
-/// Sample rate of the decoded stereo audio.
-pub const SAMPLE_RATE: u32 = 48_000;
+/// Codec timing is owned by hmmly-media's `EnCodec` token-format contract.
+pub use hmmly_codec_tokens::{FRAME_RATE, SAMPLE_RATE};
 
 /// The numeric type the weights are stored in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +360,23 @@ mod tests {
             config.parameter_count(),
             Err(ConfigError::Unsupported("codec_id"))
         );
+    }
+
+    #[test]
+    fn the_recommended_genre_model_has_about_58_75_million_parameters() {
+        let config = GeneratorConfig::new(
+            Shape {
+                layers: 12,
+                hidden_size: 512,
+                attention_heads: 8,
+                feed_forward_size: 2048,
+                context_frames: 2048,
+                chunk_frames: 512,
+                memory_tokens: 32,
+            },
+            Precision::Bfloat16,
+        );
+        assert_eq!(config.parameter_count(), Ok(58_749_952));
     }
 
     #[test]
